@@ -4,6 +4,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -92,7 +93,7 @@ func (s *SQLiteStewardStore) createSteward(ctx context.Context, record *business
 		return fmt.Errorf("sqlite: %w", err)
 	}
 
-	lastRunJSON, err := business.EncodeStewardRun(record.LastRun)
+	lastRunJSON, removalJSON, err := business.EncodeRegisteredSteward(record)
 	if err != nil {
 		return fmt.Errorf("sqlite: %w", err)
 	}
@@ -112,8 +113,8 @@ func (s *SQLiteStewardStore) createSteward(ctx context.Context, record *business
 				 registered_at, last_seen, last_heartbeat_at,
 				 device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json,
 				 tenant_id, hidden, health_reasons, capabilities, launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-				 launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				 launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run, removal)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			record.ID,
 			record.Hostname,
 			record.Platform,
@@ -141,6 +142,7 @@ func (s *SQLiteStewardStore) createSteward(ctx context.Context, record *business
 			record.LauncherPlacementState,
 			record.LauncherPlacementError,
 			lastRunJSON,
+			removalJSON,
 		)
 		return e
 	})
@@ -208,7 +210,7 @@ func (s *SQLiteStewardStore) GetSteward(ctx context.Context, stewardID string) (
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json,
 		       tenant_id, hidden, health_reasons, capabilities, launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run, removal
 		FROM stewards WHERE id = ?`, stewardID)
 	return scanStewardRow(row)
 }
@@ -230,7 +232,7 @@ func (s *SQLiteStewardStore) GetStewardByDeviceID(ctx context.Context, deviceID 
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json,
 		       tenant_id, hidden, health_reasons, capabilities, launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run, removal
 		FROM stewards WHERE device_id = ? ORDER BY (status = 'deregistered') ASC, id ASC LIMIT 1`, deviceID)
 	return scanStewardRow(row)
 }
@@ -248,7 +250,7 @@ func (s *SQLiteStewardStore) GetStewardByDeviceIDForTenant(ctx context.Context, 
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json,
 		       tenant_id, hidden, health_reasons, capabilities, launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run, removal
 		FROM stewards WHERE device_id = ? AND tenant_id = ? ORDER BY (status = 'deregistered') ASC, id ASC LIMIT 1`,
 		deviceID, tenantID)
 	return scanStewardRow(row)
@@ -261,7 +263,7 @@ func (s *SQLiteStewardStore) ListStewards(ctx context.Context) ([]*business.Stew
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json,
 		       tenant_id, hidden, health_reasons, capabilities, launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run, removal
 		FROM stewards ORDER BY registered_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: failed to list stewards: %w", err)
@@ -277,7 +279,7 @@ func (s *SQLiteStewardStore) ListStewardsByStatus(ctx context.Context, status bu
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json,
 		       tenant_id, hidden, health_reasons, capabilities, launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run, removal
 		FROM stewards WHERE status = ? ORDER BY registered_at ASC`,
 		string(status),
 	)
@@ -498,6 +500,27 @@ func (s *SQLiteStewardStore) RecordRun(ctx context.Context, stewardID string, ru
 	})
 }
 
+// CompareAndSetRemoval replaces the steward's removal when the stored revision is
+// expectRevision.
+//
+//duplication:justified pkg/storage/providers/database/steward_store.go -- SQL dialect twin: each passes its own statements to its own locked column swap
+func (s *SQLiteStewardStore) CompareAndSetRemoval(ctx context.Context, stewardID string, expectRevision int64, next business.StewardRemoval) (*business.StewardRemoval, bool, error) {
+	var stored *business.StewardRemoval
+	applied, err := s.swapStewardColumn(ctx, stewardID, stewardColumnSwap{
+		selectSQL: `SELECT removal, tenant_id FROM stewards WHERE id = ?`,
+		updateSQL: `UPDATE stewards SET removal = ? WHERE id = ?`,
+		noun:      "removal",
+		verb:      "set removal",
+	}, func(existing, tenantID string) (encoded string, applied bool, err error) {
+		encoded, stored, applied, err = business.ApplyStewardRemoval(existing, tenantID, expectRevision, next)
+		return encoded, applied, err
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return stored, applied, nil
+}
+
 // stewardColumnSwap holds the statements of a read of one column with the tenant, and a write of the column, and
 // the words its errors use. updateSQL binds the new value and the ID.
 type stewardColumnSwap struct {
@@ -604,75 +627,69 @@ func (s *SQLiteStewardStore) SetStewardProvenance(ctx context.Context, stewardID
 	return nil
 }
 
-// RebindStewardIdentity replaces the steward's device identity and clears its
-// provenance baseline. A device_id held by another live steward in the tenant
-// is reported as ErrStewardDeviceIDConflict.
+// RebindStewardIdentity replaces the steward's device identity, clears its
+// provenance baseline and ends its removal (StewardRemoval.Rebound). A device_id
+// held by another live steward in the tenant is reported as
+// ErrStewardDeviceIDConflict.
 func (s *SQLiteStewardStore) RebindStewardIdentity(ctx context.Context, stewardID, deviceID string, identityKeyPub []byte, keyProtectionLevel, keyAlgorithm string) error {
-	if identityKeyPub == nil {
-		identityKeyPub = []byte{}
-	}
-	var res sql.Result
-	err := retryOnBusy(ctx, func() error {
-		var e error
-		res, e = s.db.ExecContext(ctx, `
-			UPDATE stewards SET device_id = ?, identity_key_pub = ?, key_protection_level = ?, key_algorithm = ?, last_provenance_json = ''
-			WHERE id = ?`,
-			deviceID, identityKeyPub, keyProtectionLevel, keyAlgorithm, stewardID,
-		)
-		return e
-	})
-	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-			return business.ErrStewardDeviceIDConflict
-		}
-		return fmt.Errorf("sqlite: failed to rebind identity for steward %s: %w", stewardID, err)
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return business.ErrStewardNotFound
-	}
-	return nil
+	return s.rebind(ctx, stewardID, nil, deviceID, identityKeyPub, keyProtectionLevel, keyAlgorithm)
 }
 
 // RebindStewardIdentityIf is RebindStewardIdentity guarded by a compare-and-swap
-// on the stored identity key: the conditional UPDATE is a single statement, so
-// concurrent callers holding the same expected key cannot both match.
+// on the stored identity key: the key is read under the write lock that applies
+// the change, so concurrent callers holding the same expected key cannot both win.
 func (s *SQLiteStewardStore) RebindStewardIdentityIf(ctx context.Context, stewardID string, expectedOldKey []byte, deviceID string, identityKeyPub []byte, keyProtectionLevel, keyAlgorithm string) error {
-	if identityKeyPub == nil {
-		identityKeyPub = []byte{}
-	}
 	if expectedOldKey == nil {
 		expectedOldKey = []byte{}
 	}
-	var res sql.Result
+	return s.rebind(ctx, stewardID, &expectedOldKey, deviceID, identityKeyPub, keyProtectionLevel, keyAlgorithm)
+}
+
+// rebind performs the rebind in one write transaction. A non-nil expectedOldKey
+// makes it conditional on the stored identity key.
+func (s *SQLiteStewardStore) rebind(ctx context.Context, stewardID string, expectedOldKey *[]byte, deviceID string, identityKeyPub []byte, keyProtectionLevel, keyAlgorithm string) error {
+	if identityKeyPub == nil {
+		identityKeyPub = []byte{}
+	}
 	err := retryOnBusy(ctx, func() error {
-		var e error
-		res, e = s.db.ExecContext(ctx, `
-			UPDATE stewards SET device_id = ?, identity_key_pub = ?, key_protection_level = ?, key_algorithm = ?, last_provenance_json = ''
-			WHERE id = ? AND COALESCE(identity_key_pub, x'') = ?`,
-			deviceID, identityKeyPub, keyProtectionLevel, keyAlgorithm, stewardID, expectedOldKey,
-		)
-		return e
+		return sqlitefile.InImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+			removal, err := readReboundRemovalTx(ctx, conn, stewardID, expectedOldKey)
+			if err != nil {
+				return err
+			}
+			_, err = conn.ExecContext(ctx, `
+				UPDATE stewards SET device_id = ?, identity_key_pub = ?, key_protection_level = ?, key_algorithm = ?, last_provenance_json = '', removal = ?
+				WHERE id = ?`,
+				deviceID, identityKeyPub, keyProtectionLevel, keyAlgorithm, removal, stewardID)
+			return err
+		})
 	})
-	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-			return business.ErrStewardDeviceIDConflict
-		}
-		return fmt.Errorf("sqlite: failed to rebind identity for steward %s: %w", stewardID, err)
+	switch {
+	case err == nil, errors.Is(err, business.ErrStewardNotFound), errors.Is(err, business.ErrIdentityKeyChanged):
+		return err
+	case strings.Contains(err.Error(), "UNIQUE constraint failed"):
+		return business.ErrStewardDeviceIDConflict
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		return nil
-	}
-	// No row matched: either the steward is unknown or its key moved on.
-	var one int
-	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM stewards WHERE id = ?`, stewardID).Scan(&one)
+	return fmt.Errorf("sqlite: failed to rebind identity for steward %s: %w", stewardID, err)
+}
+
+// readReboundRemovalTx returns the removal to store with a rebind of stewardID,
+// after checking the stored identity key against a non-nil expectedOldKey.
+func readReboundRemovalTx(ctx context.Context, conn *sql.Conn, stewardID string, expectedOldKey *[]byte) (string, error) {
+	var removal, tenantID string
+	var key []byte
+	err := conn.QueryRowContext(ctx, `SELECT removal, tenant_id, identity_key_pub FROM stewards WHERE id = ?`,
+		stewardID).Scan(&removal, &tenantID, &key)
 	if err == sql.ErrNoRows {
-		return business.ErrStewardNotFound
+		return "", business.ErrStewardNotFound
 	}
 	if err != nil {
-		return fmt.Errorf("sqlite: failed to look up steward %s after rebind miss: %w", stewardID, err)
+		return "", err
 	}
-	return business.ErrIdentityKeyChanged
+	if expectedOldKey != nil && !bytes.Equal(key, *expectedOldKey) {
+		return "", business.ErrIdentityKeyChanged
+	}
+	return business.ReboundStewardRemoval(removal, tenantID, nowUTC())
 }
 
 // DeregisterSteward marks the steward as deregistered. Records are retained for audit.
@@ -687,7 +704,7 @@ func (s *SQLiteStewardStore) GetStewardsSeen(ctx context.Context, since time.Tim
 		       registered_at, last_seen, last_heartbeat_at,
 		       device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json,
 		       tenant_id, hidden, health_reasons, capabilities, launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
-		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run
+		       launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run, removal
 		FROM stewards WHERE last_seen > ? ORDER BY last_seen DESC`,
 		formatTime(since),
 	)
@@ -713,12 +730,12 @@ func (s *SQLiteStewardStore) UpdateStewardTenant(ctx context.Context, stewardID,
 	return err
 }
 
-// moveStewardTx writes the new tenant and strips the last run of what the
-// previous tenant's configuration contained, which the new one must not read.
+// moveStewardTx writes the new tenant and strips the last run and the removal of
+// what the previous tenant wrote, which the new one must not read.
 func moveStewardTx(ctx context.Context, conn *sql.Conn, stewardID, expectedTenantID, newTenantID string) error {
-	var lastRun string
-	err := conn.QueryRowContext(ctx, `SELECT last_run FROM stewards WHERE id = ? AND tenant_id = ?`,
-		stewardID, expectedTenantID).Scan(&lastRun)
+	var lastRun, removal string
+	err := conn.QueryRowContext(ctx, `SELECT last_run, removal FROM stewards WHERE id = ? AND tenant_id = ?`,
+		stewardID, expectedTenantID).Scan(&lastRun, &removal)
 	if err == sql.ErrNoRows {
 		return business.ErrStewardNotFound
 	}
@@ -728,8 +745,11 @@ func moveStewardTx(ctx context.Context, conn *sql.Conn, stewardID, expectedTenan
 	if lastRun, err = business.MovedStewardRun(lastRun); err != nil {
 		return err
 	}
-	_, err = conn.ExecContext(ctx, `UPDATE stewards SET tenant_id = ?, last_run = ? WHERE id = ?`,
-		newTenantID, lastRun, stewardID)
+	if removal, err = business.MovedStewardRemoval(removal, newTenantID, nowUTC()); err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, `UPDATE stewards SET tenant_id = ?, last_run = ?, removal = ? WHERE id = ?`,
+		newTenantID, lastRun, removal, stewardID)
 	return err
 }
 
@@ -746,13 +766,13 @@ func scanStewardRow(row *sql.Row) (*business.StewardRecord, error) {
 	var statusStr, regStr, lastSeenStr, lastHBStr string
 	var keyPub []byte
 	var hiddenInt int
-	var reasonsJSON, capabilitiesJSON, lastRunJSON string
+	var reasonsJSON, capabilitiesJSON, lastRunJSON, removalJSON string
 	err := row.Scan(
 		&r.ID, &r.Hostname, &r.Platform, &r.Arch, &r.Version, &r.IPAddress,
 		&statusStr, &regStr, &lastSeenStr, &lastHBStr,
 		&r.DeviceID, &keyPub, &r.KeyProtectionLevel, &r.KeyAlgorithm, &r.LastProvenanceJSON,
 		&r.TenantID, &hiddenInt, &reasonsJSON, &capabilitiesJSON, &r.LauncherVersion, &r.LauncherSHA256, &r.LauncherChangeState, &r.LauncherChangeVersion,
-		&r.LauncherDeclaredVersion, &r.LauncherPlacementState, &r.LauncherPlacementError, &lastRunJSON,
+		&r.LauncherDeclaredVersion, &r.LauncherPlacementState, &r.LauncherPlacementError, &lastRunJSON, &removalJSON,
 	)
 	if err == sql.ErrNoRows {
 		return nil, business.ErrStewardNotFound
@@ -765,6 +785,7 @@ func scanStewardRow(row *sql.Row) (*business.StewardRecord, error) {
 	r.HealthReasons = decodeHealthReasons(reasonsJSON)
 	r.Capabilities = business.DecodeStewardCapabilities(capabilitiesJSON)
 	r.LastRun = business.DecodeStewardRun(lastRunJSON, r.TenantID)
+	r.Removal = business.DecodeStewardRemoval(removalJSON, r.TenantID)
 	return populateSteward(r, statusStr, regStr, lastSeenStr, lastHBStr), nil
 }
 
@@ -776,13 +797,13 @@ func scanStewardRows(rows *sql.Rows) ([]*business.StewardRecord, error) {
 		var statusStr, regStr, lastSeenStr, lastHBStr string
 		var keyPub []byte
 		var hiddenInt int
-		var reasonsJSON, capabilitiesJSON, lastRunJSON string
+		var reasonsJSON, capabilitiesJSON, lastRunJSON, removalJSON string
 		if err := rows.Scan(
 			&r.ID, &r.Hostname, &r.Platform, &r.Arch, &r.Version, &r.IPAddress,
 			&statusStr, &regStr, &lastSeenStr, &lastHBStr,
 			&r.DeviceID, &keyPub, &r.KeyProtectionLevel, &r.KeyAlgorithm, &r.LastProvenanceJSON,
 			&r.TenantID, &hiddenInt, &reasonsJSON, &capabilitiesJSON, &r.LauncherVersion, &r.LauncherSHA256, &r.LauncherChangeState, &r.LauncherChangeVersion,
-			&r.LauncherDeclaredVersion, &r.LauncherPlacementState, &r.LauncherPlacementError, &lastRunJSON,
+			&r.LauncherDeclaredVersion, &r.LauncherPlacementState, &r.LauncherPlacementError, &lastRunJSON, &removalJSON,
 		); err != nil {
 			return nil, fmt.Errorf("sqlite: failed to scan steward row: %w", err)
 		}
@@ -791,6 +812,7 @@ func scanStewardRows(rows *sql.Rows) ([]*business.StewardRecord, error) {
 		r.HealthReasons = decodeHealthReasons(reasonsJSON)
 		r.Capabilities = business.DecodeStewardCapabilities(capabilitiesJSON)
 		r.LastRun = business.DecodeStewardRun(lastRunJSON, r.TenantID)
+		r.Removal = business.DecodeStewardRemoval(removalJSON, r.TenantID)
 		records = append(records, populateSteward(r, statusStr, regStr, lastSeenStr, lastHBStr))
 	}
 	return records, rows.Err()

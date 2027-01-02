@@ -368,6 +368,8 @@ Get information about a specific steward, including connection state and active 
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
+A steward with a requested removal of its agent carries [`removal`](#remote-removal-of-the-agent), here and in the list. A deregistered steward keeps it.
+
 #### GET /api/v1/stewards/{id}/dna
 
 Get DNA information for a specific steward. Every controller node answers with the DNA that was stored last for the steward, also a node the steward has never connected to.
@@ -1123,13 +1125,16 @@ The proof carries one credential block, never both:
   count, which `sign/finish` has already done.
 
 An envelope whose `expires_at` is past, or more than 5 minutes ahead, is refused, as is one
-whose signed `targets` are not exactly the addressed steward. A refused envelope returns
+whose signed `targets` are not exactly the addressed steward (a
+[removal from many stewards](#post-apiv1stewardsremovals) signs all of them). A refused envelope returns
 `invalid operator signature` with no further detail.
 
 The controller forwards the signed envelope to the steward unchanged and never re-signs or
 strips it. For a WebAuthn proof it also attaches `webauthn_manifest`, a CA-signed roster of
 the credentials authorized for that steward's tenant, so the steward can verify the
-assertion independently. Nonce single-use is enforced by the steward.
+assertion independently. Nonce single-use is enforced by the steward. For a
+[removal of the agent](#remote-removal-of-the-agent) the controller enforces it, and a locked steward as well
+(`409 REMOVAL_SIGNATURE_NONCE_USED`).
 
 ### Steward Identity Clones
 
@@ -1451,6 +1456,186 @@ What an action does:
 
 `POST /api/v1/fleet/resolve` is a read: it returns the deregistered and revoked stewards too, each with its `status`. A client that uses it to preview an action leaves them out itself. The response reports the stewards whose unread DNA or tags left them out: see [Stewards a selector could not decide](#undecided-stewards).
 
+### Remote Removal of the Agent
+
+A person asks for the removal of the CFGMS agent from a device. The controller sends the signed
+command `steward.remove` only to a steward that declares the capability `remote_removal_v1`. The
+steward of this version does not declare it. For a steward without it the removal waits, and
+`reason` says that the steward must be upgraded when the controller has tried to send the command
+and knows what the steward declares.
+
+#### POST /api/v1/stewards/{id}/removal
+
+**Required permission:** `steward:decommission`, at strong assurance.
+
+The request always carries a person's operator envelope over the action `steward.remove` for
+this steward (see [Signed Action Envelope](#signed-action-envelope)). The content to sign comes
+from `actions/prepare`, and the nonce, expiry and targets from
+`POST /api/v1/operator-payload/sign/begin` with selector `id:<steward id>`. The controller
+verifies the envelope before it writes anything.
+
+Body fields: `justification`, `nonce`, `expires_at`, `targets` and exactly one of `signature`
+or `webauthn`, with the rules of the [action routes](#post-apiv1stewardsidservicesnameactions).
+Another field is refused. The request counts against the same per-principal action budget.
+
+**One signature, one request.** The controller claims the envelope's `nonce` durably after it
+has verified the envelope and counted the request against the budget. A second request with the
+same nonce is `409 REMOVAL_SIGNATURE_NONCE_USED`, also when the first one failed after the claim:
+sign the removal again. The nonce records of removals and of run signatures are separate.
+
+The steward does not need to be connected. A request for a steward with an open removal joins it
+and starts its count of sends again, and one after a failed removal takes it up again under the
+same `id`. A request for a steward that may still connect and holds a `finished` removal starts no
+removal: it retires the steward's identity and returns that removal.
+
+Response `202`: `{"data": <removal>}`
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 400 | `INVALID_REQUEST`, `INVALID_TARGETS`, `MISSING_JUSTIFICATION`, `INVALID_JUSTIFICATION`, `MISSING_NONCE`, `INVALID_EXPIRES_AT`, `ENVELOPE_EXPIRED`, `ENVELOPE_TTL_EXCEEDED`, `INVALID_SIGNATURE` | Malformed request; `INVALID_SIGNATURE` here means that it carries two proofs |
+| 401 | | Below strong assurance (step-up challenge) or tenant-crossing challenge |
+| 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this removal |
+| 404 | `STEWARD_NOT_FOUND` | Steward unknown or outside the caller's tenant |
+| 409 | `STEWARD_RETIRED` | The steward's status admits no connection. When it was retired during the request and a command had gone out, the answer is `202` with the ended removal |
+| 409 | `REMOVAL_CONFLICT` | During the request the stored removal kept changing, the steward moved to another tenant, or a finished removal was dropped because the steward's identity moved to another device |
+| 409 | `REMOVAL_SIGNATURE_NONCE_USED` | The signature's nonce was used before |
+| 429 | `ACTION_BUDGET_EXCEEDED` | The action budget is used up |
+| 500 | `INTERNAL_ERROR` | The removal could not be recorded or read. It may be recorded: read the steward before the next request |
+| 503 | `SERVICE_UNAVAILABLE`, `MANIFEST_UNAVAILABLE` | No store or removal service, the nonce could not be checked, or no WebAuthn manifest for a locked steward. No removal is recorded |
+| 503 | `REMOVAL_RETIRE_FAILED` | The agent is removed, but its steward could not be retired. Request the removal again |
+
+#### POST /api/v1/stewards/removals
+
+**Required permission:** `steward:decommission`, at strong assurance.
+
+Asks for the removal of the agent of every steward the signed envelope names, with one tap or
+one signature. The body has the fields of the request for one steward. `targets` is the list from
+`sign/begin`, unchanged, and names each steward once. `POST /api/v1/stewards/removals/prepare`
+(same permission, no body) returns the `content` and `shell` to sign. The signature covers the
+whole list, so another list needs a new signature, and it is no signature for the route of one
+steward.
+
+- **The proof stays on the controller.** The controller verifies it and sends a steward that is
+  not locked the same command as after a request for one steward. A locked steward verifies a
+  person's signature over its own removal, so its removal is recorded as `waiting_signature`:
+  request it for that steward alone. A removal that is `started`, or whose signed command was
+  sent less than a minute ago, stays as it is.
+- **Limit.** The list may be as long as the smallest target bound of the caller's tenant and of
+  the tenants of the stewards it names. Once the proof has verified, every target counts against
+  the per-principal action budget, also one that is not found and also when the budget then
+  refuses the list.
+- **Refused whole.** A tenant that needs a crossing, a list over the limit, a proof that does not
+  verify and a list with no steward the caller may act on refuse the request, and no removal is
+  recorded.
+- **Otherwise each steward has its own result.** The nonce is claimed as for one steward. After
+  that the controller works through the list for up to 5 minutes, also when the caller closes the
+  connection. A steward it did not get to by then has the error `INTERNAL_ERROR`.
+
+Response `202`: `{"data": {"results": [{"steward_id": "...", "removal": <removal>}, {"steward_id": "...", "error": {"code": "...", "message": "..."}}]}}`,
+in the order of `targets`. A result has `removal` or `error`. The `error` codes are
+`STEWARD_NOT_FOUND`, `STEWARD_RETIRED`, `REMOVAL_CONFLICT`, `INTERNAL_ERROR` and
+`REMOVAL_RETIRE_FAILED`, with the meaning they have above.
+
+The whole request is refused with these answers, which mean what they mean above:
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 400 | the codes above | Malformed request; `INVALID_TARGETS` also for an empty list and a steward named twice |
+| 400 | `BLAST_RADIUS_EXCEEDED` | The list is longer than the limit |
+| 401 | | As above |
+| 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this list |
+| 404 | `STEWARD_NOT_FOUND` | The list holds no steward the caller may act on |
+| 409 | `REMOVAL_SIGNATURE_NONCE_USED` | As above |
+| 429 | `ACTION_BUDGET_EXCEEDED` | The list and what was counted before it in the same one minute window are over the limit |
+| 503 | `SERVICE_UNAVAILABLE` | As above |
+
+#### The `removal` object
+
+`id`, `state`, `requested_at`, `requested_by`, `updated_at`, `sent_at`, `started_at`,
+`ended_at`, `reason` and `left` (what stays on the device). Of these, unset ones are omitted,
+except `id`, `state`, `requested_at` and `updated_at`.
+
+| `state` | Meaning |
+|---------|---------|
+| `pending` | No command is known to have reached the steward. The controller sends one when the steward connects, if it declares the capability and is not locked |
+| `waiting_signature` | The steward was locked when the controller last acted on the removal. A person has to send a signed request while it is connected |
+| `sent` | The command is sent, or it is not known whether it was delivered |
+| `started` | The device started the removal job |
+| `finished` | The job reported that the agent is removed. The controller retires the steward's identity |
+| `failed` | The removal did not finish; `reason` says why. A later `finished` report of the same removal replaces this state, as long as the report route still accepts the steward's certificate (it does not once the steward is deregistered, banned, archived or dormant) |
+| `cancelled` | The removal ended and takes no report |
+
+A removal in `pending`, `waiting_signature`, `sent` or `started` is open. These end an open
+removal without the device's report:
+
+- `DELETE /api/v1/stewards/{id}`, `POST /api/v1/stewards/{id}/credentials/rotate` (one that could
+  not revoke the certificates or end the rotation leaves the removal open), a tamper ban,
+  the retirement of a locked copy that is linked to its old identity, and a move to another tenant.
+  When the controller knows that no command for the removal was sent it becomes `cancelled`.
+  Otherwise it becomes `failed`, and `reason` says that what happened on the device is not known.
+- A change of the steward's device identity (`identity/move`, the link of a locked copy, a tamper
+  repair). The removal becomes `cancelled`, also after a send, so that a report cannot retire the
+  machine that now holds the identity. The same change also makes a `failed` removal `cancelled`
+  and drops a `finished` one. It stays so when the controller undoes the change because a later
+  step failed: request the removal again.
+
+A connect acts on an open removal as follows:
+
+- An unlocked steward gets a `sent` command again after 1 minute without an answer, and a
+  `started` one after 15 minutes without a report.
+- A locked steward does not get the command again. A `sent` removal becomes `waiting_signature`
+  after 1 minute without an answer; a `started` one stays `started`.
+- After 10 sends since the last request, a connect that finds the answer overdue ends the
+  removal as `failed`.
+- When the answer is not overdue yet, the controller node that holds the connection looks once more
+  when it is. It looks once more after 1 minute when it is not known whether the steward supports
+  the removal, or when the send failed for another reason than a missing connection.
+
+Only a locked steward receives the person's proof. When a signed request cannot reach a locked
+steward, `reason` says to sign again while the device is connected. A failed or refused answer to
+a command older than the last one sent changes nothing.
+
+A change of state that a request, a send, an answer or a report makes writes one audit event: `steward.removal_requested`, `_waiting_signature`,
+`_sent`, `_started`, `_finished`, `_failed` or `_cancelled`. `_sent` is written only after a
+command went out or may have gone out; a send that leaves the state as it was writes nothing, and
+a send that did not happen writes no `_sent` event. The actor of `_requested` is the person who asked; of an event that a
+person's decommission, ban, rotation, move or link of a locked copy caused, that person;
+the steward for its answer or report; and the controller (`system`) otherwise. The event of a
+removal that a tenant move ended is in the source tenant. A `finished` removal that a change of the
+identity drops writes none. Each accepted request is also audited as
+`steward_action.request` with the justification and the signing credential.
+
+#### POST /api/v1/public/steward-removal-report
+
+The removal job on the device posts its outcome here. The steward's client certificate
+authorizes the request, and its common name names the steward. Requests are limited per source
+address (240 per minute).
+
+Body, at most 16 KiB, no other fields: `execution_id`, `outcome` (`finished` or `failed`),
+`reason` (required for `failed`, absent for `finished`; at most 1000 bytes) and `left` (at most 20
+notes of at most 300 bytes each). Text is UTF-8 without control characters and without invisible
+format characters (Unicode category `Cf`, among them those that change the text direction).
+
+For `finished` the controller deregisters the steward when its status still admits a connection,
+expires its open refresh requests, closes the connection that the answering node holds and writes
+`steward.decommissioned` under the person who asked for the removal (`system` when a tenant move
+cleared that name). A banned or already retired steward keeps its status.
+
+Sending the same report again is of use after a `5xx` or `429` answer, and for a short time after a
+`401`, `403` or `404`, which a rollout or a proxy can cause. It changes no other `4xx` except `408` and `425`.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 204 | | The outcome is recorded, or the removal is `finished` already: it stays so after a `failed` report, and the steward is retired when it was not yet |
+| 400 | `INVALID_REPORT` | The body breaks the rules above |
+| 401 | `AUTHENTICATION_REQUIRED` | No client certificate |
+| 403 | `FORBIDDEN` | The certificate is revoked, or names no steward that may connect |
+| 409 | `UNKNOWN_REMOVAL` | `execution_id` is not the steward's removal, or that removal is `cancelled` |
+| 429 | | Over the per-source limit. The body is plain text, with a `Retry-After` header |
+| 503 | `SERVICE_UNAVAILABLE` | The report or the retirement could not be stored, the certificate could not be checked, or the removal service is not available |
+
+Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
+
 ### Questions about the fleet
 
 A question names one fact kind and filters on its columns. A `stored`
@@ -1462,9 +1647,14 @@ and `cfg query` ask fact kinds. A [raw query](#post-apiv1queryraw) is one SQL `S
 the tables that the query sets of the caller allow. It is always live. The web page and
 `cfg query raw` send it too.
 
-A person or an agent account asks, with the [query sets](#query-sets) and the
+A person or an agent account asks, with its [query sets](#query-sets) and the
 [query limit](#query-limit) of its roles. API keys, automation grants and scripts on devices
 are refused. An assignment with conditions does not count.
+
+The query sets of a caller are the sets of its roles that reach the tenant of the device,
+added up. An account with its [own query set](#own-query-set-of-an-account) has that set
+alone instead, in the same tenants. The query limit comes from the roles in both cases, and
+an account without a role cannot ask.
 
 #### GET /api/v1/query/kinds
 
@@ -1517,11 +1707,7 @@ those that a query may name on at least one of these platforms.
 #### POST /api/v1/query
 
 **Required permission:** `osquery:execute`  
-**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
-request
-
-**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="osquery:execute"` in the challenge.
+**Assurance:** Strong session. No presence tap.
 
 ```json
 {"kind": "os", "filters": [{"column": "name", "op": "contains", "value": "server"}], "selector": "all"}
@@ -1647,11 +1833,7 @@ offline. For `custom_properties` it is the time the tags were last changed. `las
 #### POST /api/v1/query/raw
 
 **Required permission:** `osquery:execute`  
-**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
-request
-
-**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="osquery:execute"` in the challenge.
+**Assurance:** Strong session. No presence tap.
 
 ```json
 {"sql": "SELECT name, version FROM os_version", "selector": "all"}
@@ -1662,9 +1844,11 @@ request
 | `sql` | One `SELECT` of 1 to 8192 bytes that passes the [query check](../architecture/modules/osquery.md#query-check) |
 | `selector`, `devices` | As for `POST /api/v1/query`: give either one |
 
-A person or an agent account that holds the permission may send a raw query when a query set of
-its roles has `allow_raw` and at least one table. The query may read the tables of the sets with `allow_raw` only; a table of
-another set is refused. This is decided for each tenant of the devices, and each device is
+A person or an agent account that holds the permission may send a raw query when a query set that
+counts for it has `allow_raw` and at least one table. Its
+[own query set](#own-query-set-of-an-account) counts alone when it has one, and the sets of its roles
+count otherwise, in both cases in a tenant that a role of it reaches. The query may read the
+tables of the counting sets with `allow_raw` only; a table of another set is refused. This is decided for each tenant of the devices, and each device is
 checked with the tables that are allowed in its own tenant. The steward checks the query again
 before it runs it.
 
@@ -1705,7 +1889,7 @@ answer. The filters, and the text of a raw query, are in the record of every ten
 so its auditors can read them.
 
 `device_count` and `device_ids` are the devices of that tenant in the question for which the
-roles of the account allow it, also when a device is not connected or has no stored fact.
+query sets that count for the account allow it, also when a device is not connected or has no stored fact.
 `refused_count` and `refused_device_ids` are the other ones; for a raw query also those for
 which the query check refuses it. The result is `denied` when all devices of the tenant are
 refused, else `success`. One record holds at most 1000 ids: a tenant with more devices has
@@ -1774,7 +1958,11 @@ re-implements canonicalization. The nonce, expiry and targets come from
 `POST /api/v1/operator-payload/sign/begin` with selector `id:<steward id>`, never from here.
 
 **Required permission:** `steward:service-control` for `target_kind` `service`,
-`steward:process-control` for `process`
+`steward:process-control` for `process`, `steward:decommission` for `steward`
+
+For `target_kind` `steward` the `action` is `remove` and `target_name` is the steward ID in the
+path ([Remote Removal of the Agent](#remote-removal-of-the-agent)). This kind also answers for a
+steward that is not connected.
 
 Response: `{"data": {"content": "<base64 canonical action content>", "shell": "steward-action"}}`
 
@@ -1809,7 +1997,8 @@ Response `202`: `{"data": {"run_id": "..."}}`
 
 The action budget is counted per principal in the cluster-visible rate counter store (a
 node-local counter when none is wired) and only for requests that pass verification; a refused
-request queues nothing. A queued action that is not delivered within 2 minutes ends `expired`.
+request queues nothing. A [removal from many stewards](#post-apiv1stewardsremovals) counts once
+for each steward it names. A queued action that is not delivered within 2 minutes ends `expired`.
 
 #### Run fields for actions
 
@@ -2546,7 +2735,8 @@ caller without a tenant crossing, `401` with the crossing challenge.
 A query set names the fact kinds and osquery tables a caller may ask for, and whether it
 allows raw queries (`allow_raw`). With a set that allows them, a person and an agent account
 alike may write a raw query; API keys and scripts may not. Every role has one set
-(`query_set_id` in the role create, read, list and update bodies).
+(`query_set_id` in the role create, read, list and update bodies), and an account may have
+[its own](#own-query-set-of-an-account).
 [`POST /api/v1/query`](#questions-about-the-fleet) enforces the fact kinds of the sets, and
 [`POST /api/v1/query/raw`](#post-apiv1queryraw) the tables of the sets that allow raw queries.
 A set does not change who holds `osquery:execute`.
@@ -2602,24 +2792,26 @@ because a role may name them: these are `read_only` and show only `id`, `tenant_
 `description`, `fact_kinds`, `tables` and `allow_raw`. `GET /api/v1/rbac/query-sets/{id}`
 returns such a set in the same form; a change or delete of it is `404 QUERY_SET_NOT_FOUND`. A role may name a shipped set, or a custom set of its own
 tenant or of a tenant above it; any other ID is `400 INVALID_QUERY_SET`, with the same text
-as an ID that does not exist. A set that a role uses is not deleted
-(`409 QUERY_SET_IN_USE`). Deleting a tenant deletes its sets.
+as an ID that does not exist. A set that a role or an account uses is not deleted
+(`409 QUERY_SET_IN_USE`); the message is `Query set is in use by N role(s) and M account(s)
+in your scope`, and it counts those in the caller's scope.
+Deleting a tenant deletes its sets.
 
 A create that names a tenant that does not exist is `400 INVALID_QUERY_SET`; a caller whose
 scope does not hold the named ID gets the scope refusal instead.
 
 **People only:** a script relay run and every other automation caller is refused with
 `403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set or changes the set
-of a role, whatever its permission list says.
+of a role or of an account, whatever its permission list says.
 
-**Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
-`role.query_set_change` are stored before the change, with the result `success`. When the
+**Audit:** `query_set.create`, `query_set.update`, `query_set.delete`,
+`role.query_set_change` and `subject.query_set_change` are stored before the change, with the result `success`. When the
 store then refuses the change (for example `409 QUERY_SET_NAME_TAKEN`), a second record of
 the same action follows with the result `failure`: a `failure` record after a `success` record
 of the same change means that nothing was changed. The first record stays as it was stored.
 A set's record lists its fact kinds and tables, and for an update also
-what was added and removed and the previous `allow_raw`. A role's record holds the previous
-set, the new set and the justification. When
+what was added and removed and the previous `allow_raw`. The record of a role or an account
+holds the previous set, the new set and the justification. When
 the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
 changes.
 
@@ -2641,6 +2833,47 @@ request
 
 With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
 `cfg role set-query-set <role-id> --query-set <set-id> --justification <text>`.
+
+#### Own query set of an account
+
+An account may have a query set of its own. It decides what the account may ask, alone, in
+place of the sets of its roles, in every tenant that at least one role of the account
+reaches. It can allow more or less than the roles do. In a tenant that no role reaches it
+grants nothing. An own set that does not exist, or that is a custom set of a tenant that is
+not the account's or above it, grants nothing: the sets of the roles do not apply instead.
+The query limit still comes from the roles.
+
+**`PUT /api/v1/rbac/subjects/{id}/query-set`**, with the account ID and the body
+`{"query_set_id": "<set-id>"}`, sets it; `""` takes it away, and the sets of the roles apply
+again. A body without `query_set_id` is `400 INVALID_QUERY_SET`. The account may name a
+shipped set, or a custom set of its own tenant or of a tenant above it; any other ID is
+`400 INVALID_QUERY_SET`. A subject that is no account is `400 NOT_AN_ACCOUNT`. The tenant
+rules are those of [assigning a role](#accounts-and-rbac-roles), and
+`X-Justification` (10 to 1000 characters) is required. The stored value given again is `200`
+and nothing is written. When the set was changed by someone else in between, the answer is
+`409 VERSION_CONFLICT` and nothing changes. The change is recorded as
+`subject.query_set_change`. No other request body sets this value.
+`cfg account set-query-set <username> --query-set <set-id> --justification <text>` calls it,
+and `--remove` in place of `--query-set` sends `""`. `cfg account show-query-set <username>`
+reads the value.
+
+While nodes of the previous version still run, such a node answers from the sets of the
+roles. An own set limits an account only when every node is upgraded. The own set stays
+when the roles of the account are revoked, and counts again when the account gets a role.
+
+**Required permission:** `rbac:update-role`, as for the query set of a role  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:update-role"` in the challenge.
+
+**`GET /api/v1/rbac/subjects/{id}/query-set`** returns `{"id": "...", "query_set_id": "..."}`,
+empty for none. **Required permission:** `rbac:list-subject-roles`.
+
+An account that moves to another tenant loses its roles and its own set. The audit event
+`account.roles_removed` names the removed roles (`role_ids`) and the removed own set
+(`removed_query_set`), also when the account had no role. Deleting an account removes both.
 
 #### Query limit
 
@@ -5048,20 +5281,39 @@ parameter the engine gives every error workflow (`original_execution_id`,
 `original_workflow`, `error_message`, `error_details`) is refused the same way, so the
 failed run's identity and error text never become a run input.
 
-**Audit:** every fire is recorded in `last_fire` and audited as `trigger.fire` under the
-trigger's tenant: a started fire as a success naming `trigger_id`, `owner`, `runs_as` (`owner` or `grant`),
-`workflow_name`, `workflow_version`, `targets`, `dropped`, `failed_targets`,
-`execution_ids` and `fanout_id`; a refused one as denied with `reason`, and
-`stopped: true` when it stopped the trigger. Each target tenant other than the trigger's
-gets its own `trigger.fire` naming only `trigger_id`, the trigger's tenant,
-`workflow_name`, `workflow_version`, `fanout_id`, that tenant's own `execution_id` and
-`outcome` (`failed` with `reason` for a failed start), and nothing about any other tenant.
-These copies also carry the trigger's name as their resource name and the owner as the
-acting user; the name is free text its owner writes, so do not put another client's name in
-the name of a trigger that runs across clients.
-Each dropped tenant also gets a denied `trigger.fire` under the trigger's tenant only, naming
-`tenant` and `reason`; nothing is filed under a tenant that was dropped. Runs missed while a
-trigger did not fire are never replayed.
+**Audit:** every fire is audited as `trigger.fire`: in full under the trigger's tenant, and as
+a copy under each other tenant it affects, whether it started, was refused or stopped the trigger.
+Nothing is written for a trigger that no longer exists, or for a due time of a schedule that
+`error_handling` has already stopped. A record that cannot be written is logged and does not change
+what started or stopped.
+
+| Under | Record |
+|---|---|
+| the trigger's tenant | One record of the fire: `trigger_id`, `owner`, `runs_as` (`owner` or `grant`), `workflow_name`, `workflow_version`, `outcome`, `targets`, `dropped`, `failed_targets`, `execution_ids` and, for a fan-out, `fanout_id`. A started fire is a success. One that was refused or started no run is denied with `reason`. A refused one names the other tenants it affects in `affected_tenants` |
+| the trigger's tenant | For each dropped tenant, one denied record with `tenant` and `reason` |
+| each target tenant | That tenant's own run: `outcome` `started` with `execution_id`, or `failed` with `reason` |
+| each dropped tenant | Denied, `outcome` `refused`, with the `reason` it was dropped for |
+| each other tenant a refused fire affects | Denied, `outcome` `refused`, with the `reason` the tenant was dropped for, if `dropped` names it, else that of the refusal |
+
+A refused fire affects every tenant a `tenants` scope names, or for `clients` every direct child
+tenant at that moment, suspended ones included. A refused fire for an event mapped to one tenant
+affects only that tenant, if the scope covers it; when it stops the trigger it affects all of them.
+A tenant that got no run and was deleted or moved out of the subtree of the trigger's tenant gets no
+copy. When the affected tenants cannot all be read, the record under the trigger's tenant has
+`affected_incomplete: true`, and only the tenants that were read get their copy; when the clients of
+a `clients` scope cannot be listed, a refused fire has none.
+
+A fire that stopped the trigger has `stopped: true` in the record and in each copy. One that made
+`error_handling` stop the schedule has `schedule_stopped: true` there.
+
+A copy names the trigger (`trigger_id`), its tenant (`trigger_tenant`), `workflow_name`,
+`workflow_version`, and `fanout_id` and `grant_id` when there is one. Of the tenants the trigger runs
+in it names none but its own. It carries the trigger's name as its resource name and the owner, or
+for a grant fire the grant, as the acting user (`system` for a trigger with no owner). A run now has `run_now: true` in the copies; who
+asked for it is only in the record under the trigger's tenant (`run_now_by`). The names of the
+trigger and of its workflow are free text, so do not put a client's name in them when the trigger
+runs across clients. Runs missed while a trigger did not fire are never
+replayed.
 
 Each set-up action (`trigger.create`, `trigger.update`, `trigger.claim`, `trigger.enable`,
 `trigger.disable`, `trigger.revoke`, `trigger.delete`) is audited in full under the trigger's
@@ -6875,7 +7127,7 @@ administrator and admin bundles) gets its subject at the next controller start, 
 subject route first addresses it. A new account holds no role. The subject's
 tenant follows the account's tenant; a root-scope account's subject is in the
 deployment's root tenant. A reset that moves an account to another tenant removes all its
-role assignments, recorded as `account.roles_removed`. Deleting an account removes its
+role assignments and its own query set, recorded as `account.roles_removed`. Deleting an account removes its
 subject and assignments. A reset that keeps the account's tenant goes on when the subject
 cannot be stored: the account event then carries `rbac_subject_store_failed`. A new account
 and a tenant move fail with `500` instead. On a tenant move the roles are removed before the

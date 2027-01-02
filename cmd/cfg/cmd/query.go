@@ -47,7 +47,7 @@ var queryCmd = &cobra.Command{
 	Use:   "query <kind>",
 	Short: "Ask a question about the fleet",
 	Long: `Ask a question about the fleet: a kind of fact with filters. 'cfg query kinds' lists the
-kinds your roles allow in your own tenant and their columns. The controller picks the
+kinds your query sets allow in your own tenant and their columns. The controller picks the
 source by the kind: stored facts come from the DNA and tags it holds, and no device is
 contacted; live facts are asked of the connected devices. A mixed kind, such as software, is
 live on some platforms and stored on others. Notes of the controller follow the first line.
@@ -65,6 +65,10 @@ Name the devices with exactly one of:
 greater and less take a column of numbers or versions, and compare versions part by part
 (1.10 is greater than 1.9).
 
+A question needs a strong sign-in and no presence tap: an admin bundle (--bundle) or a
+session opened with --authenticator. A stored 'cfg login' session can list the kinds and
+cannot ask.
+
 The first line is the summary of the answer. One table holds the rows of all devices,
 with the age of the facts of each device. The blocks after it list the devices that
 answered in part or with no matching rows, and those that gave no facts.
@@ -80,7 +84,7 @@ Examples:
 var queryRawCmd = &cobra.Command{
 	Use:   "raw <sql>",
 	Short: "Ask a raw query in SQL about the fleet",
-	Long: `Ask the connected devices one SELECT over the tables that your roles allow in raw
+	Long: `Ask the connected devices one SELECT over the tables that your query sets allow in raw
 queries. 'cfg query kinds' lists those of your own tenant and their columns. - in place of the SQL reads
 it from standard input.
 
@@ -98,7 +102,7 @@ Examples:
 var queryKindsCmd = &cobra.Command{
 	Use:   "kinds",
 	Short: "List the kinds of fact you may ask for",
-	Long: `List the kinds of fact your roles allow in your own tenant, with the source of each, the
+	Long: `List the kinds of fact your query sets allow in your own tenant, with the source of each, the
 platforms of each live and mixed kind, its columns and the filter operators. Then say
 whether raw queries are allowed there and, when they are, list their tables with platforms and columns.
 
@@ -159,7 +163,7 @@ func runQueryKinds(cmd *cobra.Command, _ []string) error {
 
 func printQueryKinds(out io.Writer, kinds *FleetKinds) error {
 	if len(kinds.Kinds) == 0 {
-		_, _ = fmt.Fprintln(out, "Your roles allow no kind of question in your own tenant.")
+		_, _ = fmt.Fprintln(out, "Your query sets allow no kind of question in your own tenant.")
 	} else {
 		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		_, _ = fmt.Fprintln(w, "NAME\tSOURCE\tPLATFORMS\tCOLUMNS")

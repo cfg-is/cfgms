@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -828,6 +829,329 @@ func TestStewardStoreContract_LastRun(t *testing.T) {
 	t.Run("database", func(t *testing.T) { assertStewardRunRoundTrip(t, newContractDatabaseStewardStoreOrSkip(t)) })
 }
 
+var suffixCount atomic.Int64
+
+// uniqueSuffix returns a text that no other call returns. The clock alone is not enough:
+// two calls within one tick of it read the same time.
+func uniqueSuffix() string {
+	return fmt.Sprintf("%d-%d", time.Now().UnixNano(), suffixCount.Add(1))
+}
+
+// removalRequest returns a valid pending removal with every text field set.
+func removalRequest(id string) business.StewardRemoval {
+	at := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	return business.StewardRemoval{ID: id, State: business.StewardRemovalPending,
+		RequestedBy: "admin-1", RequestedAt: at, UpdatedAt: at, Reason: "waits", Left: []string{"log files"}}
+}
+
+// assertStewardRemovalRoundTrip is the removal contract: CompareAndSetRemoval
+// writes only on the stored revision, is read back by GetSteward and every list
+// path and changes nothing else on the record.
+func assertStewardRemovalRoundTrip(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := uniqueSuffix()
+	tenant, id, device := "tenant-rm-"+suffix, "steward-rm-"+suffix, "dev-rm-"+suffix
+	require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, tenant, device)))
+	before, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Nil(t, before.Removal)
+
+	first := removalRequest("exec-1")
+	stored, applied, err := store.CompareAndSetRemoval(ctx, id, 1, first)
+	require.NoError(t, err)
+	assert.False(t, applied, "no removal is stored, so revision 1 is wrong")
+	assert.Nil(t, stored)
+
+	first.Revision, first.TenantID = 99, "someone-else"
+	stored, applied, err = store.CompareAndSetRemoval(ctx, id, 0, first)
+	require.NoError(t, err)
+	assert.False(t, applied, "the removal names another tenant than the steward's")
+	assert.Nil(t, stored)
+
+	first.TenantID = ""
+	stored, applied, err = store.CompareAndSetRemoval(ctx, id, 0, first)
+	require.NoError(t, err)
+	require.True(t, applied)
+	want := first
+	want.Revision, want.TenantID = 1, tenant
+	assert.Equal(t, &want, stored)
+
+	after, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, &want, after.Removal)
+	after.Removal = nil
+	assert.Equal(t, before, after, "CompareAndSetRemoval must change no other field, last_seen included")
+	assertRemovalListed(t, store, id, device, tenant, before.LastSeen, &want)
+
+	for _, expect := range []int64{0, 2, -1} {
+		stored, applied, err = store.CompareAndSetRemoval(ctx, id, expect, removalRequest("exec-2"))
+		require.NoError(t, err)
+		assert.False(t, applied, "revision %d", expect)
+		assert.Equal(t, &want, stored, "a conflict returns the present removal")
+	}
+
+	sentAt := first.RequestedAt.Add(time.Minute)
+	next := *stored
+	next.State, next.Sends, next.Reason = business.StewardRemovalFinished, 2, ""
+	next.SentAt, next.StartedAt, next.EndedAt = &sentAt, &sentAt, &sentAt
+	next.SentRevision = 1
+	stored, applied, err = store.CompareAndSetRemoval(ctx, id, 1, next)
+	require.NoError(t, err)
+	require.True(t, applied)
+	next.Revision = 2
+	assert.Equal(t, &next, stored)
+	got, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, &next, got.Removal)
+
+	invalid := removalRequest("exec 3")
+	_, applied, err = store.CompareAndSetRemoval(ctx, id, 2, invalid)
+	require.Error(t, err)
+	assert.False(t, applied)
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, &next, got.Removal, "an invalid removal writes nothing")
+
+	_, _, err = store.CompareAndSetRemoval(ctx, "ghost-"+suffix, 0, removalRequest("exec-4"))
+	assert.ErrorIs(t, err, business.ErrStewardNotFound)
+}
+
+func assertRemovalListed(t *testing.T, store business.StewardStore, id, device, tenant string, seenAt time.Time, want *business.StewardRemoval) {
+	t.Helper()
+	ctx := context.Background()
+	byStatus, err := store.ListStewardsByStatus(ctx, business.StewardStatusRegistered)
+	require.NoError(t, err)
+	all, err := store.ListStewards(ctx)
+	require.NoError(t, err)
+	seen, err := store.GetStewardsSeen(ctx, seenAt.Add(-time.Hour))
+	require.NoError(t, err)
+	byDevice, err := store.GetStewardByDeviceID(ctx, device)
+	require.NoError(t, err)
+	forTenant, err := store.GetStewardByDeviceIDForTenant(ctx, device, tenant)
+	require.NoError(t, err)
+	assert.Equal(t, want, byDevice.Removal)
+	assert.Equal(t, want, forTenant.Removal)
+	for name, list := range map[string][]*business.StewardRecord{"by status": byStatus, "all": all, "seen": seen} {
+		found := false
+		for _, r := range list {
+			if r.ID == id {
+				found = true
+				assert.Equal(t, want, r.Removal, name)
+			}
+		}
+		assert.True(t, found, name)
+	}
+}
+
+// assertStewardRemovalOneWriterWins starts concurrent writers on one revision and
+// requires that exactly one applies and the others get what it stored.
+func assertStewardRemovalOneWriterWins(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := uniqueSuffix()
+	id := "steward-rm-race-" + suffix
+	require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, "tenant-"+suffix, "dev-race-"+suffix)))
+
+	type result struct {
+		stored  *business.StewardRemoval
+		applied bool
+		err     error
+	}
+	const writers = 8
+	start, results := make(chan struct{}), make(chan result, writers)
+	for i := range writers {
+		go func() {
+			<-start
+			stored, applied, err := store.CompareAndSetRemoval(ctx, id, 0, removalRequest("exec-"+strconv.Itoa(i)))
+			results <- result{stored, applied, err}
+		}()
+	}
+	close(start)
+	var winners []string
+	seen := map[string]bool{}
+	for range writers {
+		r := <-results
+		require.NoError(t, r.err)
+		require.NotNil(t, r.stored)
+		seen[r.stored.ID] = true
+		if r.applied {
+			winners = append(winners, r.stored.ID)
+		}
+	}
+	require.Len(t, winners, 1)
+	assert.Equal(t, map[string]bool{winners[0]: true}, seen)
+}
+
+// assertStewardRemovalMove moves a steward with a removal in each state: an open
+// one ends, as cancelled when no command was sent and as failed otherwise.
+func assertStewardRemovalMove(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	const moved = "the steward was moved to another tenant"
+	const afterSend = moved + "; what happened on the device is not known"
+	for _, tc := range []struct {
+		state  business.StewardRemovalState
+		sent   bool
+		want   business.StewardRemovalState
+		reason string
+	}{
+		{business.StewardRemovalPending, false, business.StewardRemovalCancelled, moved},
+		{business.StewardRemovalSigning, false, business.StewardRemovalCancelled, moved},
+		{business.StewardRemovalPending, true, business.StewardRemovalFailed, afterSend},
+		{business.StewardRemovalSigning, true, business.StewardRemovalFailed, afterSend},
+		{business.StewardRemovalSent, true, business.StewardRemovalFailed, afterSend},
+		{business.StewardRemovalStarted, true, business.StewardRemovalFailed, afterSend},
+		{business.StewardRemovalFinished, true, business.StewardRemovalFinished, ""},
+		{business.StewardRemovalFailed, true, business.StewardRemovalFailed, ""},
+		{business.StewardRemovalCancelled, false, business.StewardRemovalCancelled, ""},
+	} {
+		got, request, to := movedRemoval(t, store, tc.state, tc.sent)
+		require.NotNil(t, got, tc.state)
+		assert.Equal(t, tc.want, got.State, tc.state)
+		assert.Equal(t, tc.reason, got.Reason, tc.state)
+		assert.Equal(t, tc.reason != "", got.EndedAt != nil, tc.state)
+		assert.Equal(t, int64(2), got.Revision, tc.state)
+		assert.Equal(t, to, got.TenantID, tc.state)
+		assert.Empty(t, got.RequestedBy, tc.state)
+		assert.Empty(t, got.Left, tc.state)
+		assert.True(t, got.UpdatedAt.After(request.UpdatedAt), tc.state)
+		assert.Equal(t, request.ID, got.ID, tc.state)
+	}
+}
+
+// storedRemoval registers a steward with a removal in the given state.
+func storedRemoval(t *testing.T, store business.StewardStore, state business.StewardRemovalState, sent bool) (string, string, business.StewardRemoval) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := uniqueSuffix()
+	id, tenant := "steward-rm-st-"+suffix, "tenant-from-"+suffix
+	record := contractStewardRec(id, tenant, "dev-st-"+suffix)
+	record.IdentityKeyPub = []byte("key-" + suffix)
+	require.NoError(t, store.RegisterSteward(ctx, record))
+	request := removalRequest("exec-st")
+	request.State = state
+	if sent {
+		at := request.RequestedAt.Add(time.Minute)
+		request.SentAt, request.SentRevision, request.Sends = &at, 1, 1
+	}
+	_, applied, err := store.CompareAndSetRemoval(ctx, id, 0, request)
+	require.NoError(t, err)
+	require.True(t, applied)
+	return id, tenant, request
+}
+
+// movedRemoval moves such a steward and returns its removal. A write based on the
+// state before the move must be refused.
+func movedRemoval(t *testing.T, store business.StewardStore, state business.StewardRemovalState,
+	sent bool) (*business.StewardRemoval, business.StewardRemoval, string) {
+	t.Helper()
+	ctx := context.Background()
+	id, from, request := storedRemoval(t, store, state, sent)
+	to := "tenant-to-" + id
+	require.NoError(t, store.UpdateStewardTenant(ctx, id, from, to))
+	got, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	_, applied, err := store.CompareAndSetRemoval(ctx, id, 1, request)
+	require.NoError(t, err)
+	assert.False(t, applied, "a write based on the state before the move is refused")
+	return got.Removal, request, to
+}
+
+// assertStewardRemovalRebind rebinds the identity of a steward with a removal in
+// each state, with both rebind methods: an open or failed removal ends as cancelled,
+// also after a send, a cancelled one stays and a finished one is dropped.
+func assertStewardRemovalRebind(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	for _, guarded := range []bool{false, true} {
+		for _, state := range []business.StewardRemovalState{
+			business.StewardRemovalPending, business.StewardRemovalSigning, business.StewardRemovalSent,
+			business.StewardRemovalStarted, business.StewardRemovalFinished, business.StewardRemovalFailed,
+			business.StewardRemovalCancelled,
+		} {
+			name := fmt.Sprintf("%s guarded=%t", state, guarded)
+			id, _, request := storedRemoval(t, store, state, true)
+			before, err := store.GetSteward(ctx, id)
+			require.NoError(t, err)
+
+			require.ErrorIs(t, store.RebindStewardIdentityIf(ctx, id, []byte("not-the-key"), "dev-x-"+id, []byte("k"), "file", ""),
+				business.ErrIdentityKeyChanged)
+			unchanged, err := store.GetSteward(ctx, id)
+			require.NoError(t, err)
+			assert.Equal(t, before.Removal, unchanged.Removal, name)
+
+			if guarded {
+				require.NoError(t, store.RebindStewardIdentityIf(ctx, id, before.IdentityKeyPub, "dev-new-"+id, []byte("new"), "file", ""))
+			} else {
+				require.NoError(t, store.RebindStewardIdentity(ctx, id, "dev-new-"+id, []byte("new"), "file", ""))
+			}
+			after, err := store.GetSteward(ctx, id)
+			require.NoError(t, err)
+			if state == business.StewardRemovalFinished {
+				assert.Nil(t, after.Removal, name)
+				continue
+			}
+			got := after.Removal
+			require.NotNil(t, got, name)
+			assert.Equal(t, business.StewardRemovalCancelled, got.State, name)
+			assert.Equal(t, int64(2), got.Revision, name)
+			if state == business.StewardRemovalCancelled {
+				assert.Equal(t, before.Removal.Reason, got.Reason, name)
+				continue
+			}
+			assert.Equal(t, "the steward's device identity was changed", got.Reason, name)
+			assert.NotNil(t, got.EndedAt, name)
+			assert.Equal(t, request.RequestedBy, got.RequestedBy, name)
+		}
+	}
+}
+
+// assertStewardRemovalRegistration covers registration: an imported record keeps
+// its removal, registering an existing ID again changes nothing, and a new
+// enrollment of a deregistered device starts without one.
+func assertStewardRemovalRegistration(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := uniqueSuffix()
+	tenant, id, device := "tenant-rm-reg-"+suffix, "steward-rm-reg-"+suffix, "dev-rm-reg-"+suffix
+	imported := contractStewardRec(id, tenant, device)
+	removal := removalRequest("exec-imported")
+	removal.Revision, removal.TenantID = 7, tenant
+	imported.Removal = &removal
+	require.NoError(t, store.RegisterSteward(ctx, imported))
+	got, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, &removal, got.Removal)
+
+	require.NoError(t, store.DeregisterSteward(ctx, id))
+	assert.ErrorIs(t, store.RegisterSteward(ctx, contractStewardRec(id, tenant, device)), business.ErrStewardAlreadyExists)
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, &removal, got.Removal)
+
+	require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id+"-new", tenant, device)))
+	got, err = store.GetSteward(ctx, id+"-new")
+	require.NoError(t, err)
+	assert.Nil(t, got.Removal)
+}
+
+func TestStewardStoreContract_Removal(t *testing.T) {
+	for name, open := range map[string]func(*testing.T) business.StewardStore{
+		"flatfile": newContractFlatFileStewardStore,
+		"sqlite":   newContractSQLiteStewardStore,
+		"database": newContractDatabaseStewardStoreOrSkip,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := open(t)
+			assertStewardRemovalRoundTrip(t, store)
+			assertStewardRemovalOneWriterWins(t, store)
+			assertStewardRemovalMove(t, store)
+			assertStewardRemovalRebind(t, store)
+			assertStewardRemovalRegistration(t, store)
+		})
+	}
+}
+
 func TestStewardRunResult_Incomplete(t *testing.T) {
 	var none *business.StewardRunResult
 	assert.False(t, none.Incomplete())
@@ -1374,8 +1698,12 @@ func assertImportKeepsTimes(t *testing.T, store business.StewardStore) {
 
 	connected := rec("connected")
 	connected.LastHeartbeatAt = heartbeat
+	removal := removalRequest("exec-" + suffix)
+	removal.TenantID, removal.Revision = tenant, 4
+	connected.Removal = &removal
 	require.NoError(t, store.ImportSteward(ctx, connected))
 	got = read(connected.ID)
+	assert.Equal(t, &removal, got.Removal, "a copied steward keeps its agent removal")
 	assert.True(t, heartbeat.Equal(got.LastHeartbeatAt), "last_heartbeat_at: %s", got.LastHeartbeatAt)
 	assert.False(t, got.NeverConnected())
 

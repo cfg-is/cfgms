@@ -1231,7 +1231,8 @@ command:
     controller gates the signing ceremony on. The controller builds the roster from
     accounts holding that permission (root-scope administrators hold every permission),
     and excludes disabled accounts, whose credentials survive the disable by design
-    (Issue #3126).
+    (Issue #3126). A separate grant, `rbac:open-risky-table`, counts only for the
+    [openings of risky tables](#live-query-stream): neither grant allows what the other does.
   - **Tenant.** The entry names its owning account's tenant path, or is marked root
     scope. A steward accepts a root-scope entry fleet-wide, and a tenant-scoped entry
     only when its own tenant path is that tenant or a descendant of it. Without this the
@@ -1573,6 +1574,23 @@ it. The steward checks each one itself, runs it with the installed osquery bundl
 stream lives, sends exactly one answer. One query runs at a time; a second one gets `BUSY` at once,
 and so does a query after 30 in one minute. A request has 9 seconds from its receipt to its answer.
 
+- **Risky tables:** a query that reads a risky table needs an opening for it, the passkey
+  signature of a person over the table, the query set and the tenant that owns the set. The request
+  has a field for the openings (at most 4, one for each table) and one for the signed roster of
+  credentials. Before the query check the steward verifies each opening
+  (`Handler.VerifyTableOpening`): the assertion as for a
+  [passkey-signed script](#operator-payload-signature-verification-issues-369436963697), a roster that
+  chains to its controller CA, is signed with a certificate the steward trusts for commands now and is
+  at most 15 minutes old, and an entry with
+  `rbac:open-risky-table` that covers the steward's tenant and the tenant that owns the set. One
+  opening that does not verify refuses the whole query; the controller learns only the table, and the
+  cause is in the local log. The controller sends no opening, so every query over a risky table is
+  refused today. The roster of a query neither meets nor moves the high-water mark that
+  protects scripts, so a query cannot make the steward refuse a script that waits in the queue. A
+  locked steward accepts no opening. The roster is signed by the controller, so a thief who runs the
+  controller or has its signing key can open a risky table; a closed table is refused in every case.
+  [The osquery module](modules/osquery.md#the-opening-of-a-risky-table) lists what is refused and what
+  the steward cannot check.
 - **Start:** before the first stream the steward removes the work folders that a crashed run left.
 
 - **Reconnect:** a stream that ends is opened again with the back-off of the other client loops

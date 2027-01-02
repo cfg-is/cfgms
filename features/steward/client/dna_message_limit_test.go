@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -231,7 +232,66 @@ func TestBoundDriftRecords_NewestStay(t *testing.T) {
 	old, large, newer, newest := record("a", 300), record("b", maxDriftRecordBytes+1), record("c", 300), record("d", 300)
 	all := [][]byte{old, large, newer, newest}
 
-	assert.Equal(t, [][]byte{newer, newest}, boundDriftRecords(all, 900), "400 bytes each in base64, and quotes")
+	const two = 2 * (400 + len(`"",`)) // 300 bytes are 400 in base64
+	assert.Equal(t, [][]byte{newer, newest}, boundDriftRecords(all, two))
+	assert.Equal(t, [][]byte{newest}, boundDriftRecords(all, two-1))
 	assert.Equal(t, [][]byte{old, newer, newest}, boundDriftRecords(all, 1<<20), "only the one above the controller's limit goes")
 	assert.Empty(t, boundDriftRecords(all, -1))
+
+	big := record("e", 900)
+	assert.Equal(t, [][]byte{newest}, boundDriftRecords([][]byte{old, big, newest}, 900),
+		"no record stays that is older than one without room")
+}
+
+func TestBoundAttributes_CountsTheEncodedSize(t *testing.T) {
+	// "<<<<" is the largest in JSON, though not the longest.
+	attributes := map[string]string{"a": "x", "b": "", `"`: "yy", "c": "<<<<", "d": strings.Repeat("z", 20)}
+	encodedLen := func(m map[string]string) int {
+		b, err := json.Marshal(m)
+		require.NoError(t, err)
+		return len(b)
+	}
+	want := maps.Clone(attributes)
+	for _, next := range []string{"c", "d", `"`, "a", "b"} {
+		limit := encodedLen(want)
+		kept, err := boundAttributes(attributes, limit)
+		require.NoError(t, err)
+		assert.Equal(t, want, kept, "what has exactly the limit fits")
+
+		delete(want, next)
+		kept, err = boundAttributes(attributes, limit-1)
+		require.NoError(t, err)
+		assert.Equal(t, want, kept, "one byte less leaves out the largest")
+	}
+}
+
+func TestMarshalBaseline_FillsTheRequestUpToTheLimit(t *testing.T) {
+	const valueBytes = 200 * 1024
+	for name, test := range map[string]struct {
+		char    string
+		encoded int
+	}{
+		"plain text":       {"x", 1},
+		"quotes":           {`"`, 2},
+		"escaped for HTML": {"<", 6},
+		"control":          {"\x00", 6},
+		"not UTF-8":        {"\xff", 6},
+	} {
+		t.Run(name, func(t *testing.T) {
+			attributes := map[string]string{"os": "linux"}
+			for i := range 50 {
+				attributes[fmt.Sprintf("/srv/large-%02d.content", i)] = strings.Repeat(test.char, valueBytes)
+			}
+
+			baseline, err := marshalBaseline(attributes)
+
+			require.NoError(t, err)
+			assert.LessOrEqual(t, len(baseline), maxStoredFragmentsEncodedBytes)
+			assert.Greater(t, len(baseline), maxStoredFragmentsEncodedBytes-test.encoded*valueBytes-100,
+				"no further value fits")
+			var got map[string]string
+			require.NoError(t, json.Unmarshal(baseline, &got))
+			assert.Equal(t, "linux", got["os"])
+		})
+	}
 }

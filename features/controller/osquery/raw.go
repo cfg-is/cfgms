@@ -108,6 +108,11 @@ func (c *rawChecker) checkAnywhere(targets []RawTarget) {
 	}
 }
 
+// checkUnopened is the query check with no opened table, so it refuses every risky table.
+func checkUnopened(platform string, tables []string, sql string) (*osquerymodule.CheckedQuery, error) {
+	return osquerymodule.CheckQuery(platform, tables, sql)
+}
+
 // CheckRaw checks a raw query for each target with the tables of that target only. The
 // checks are in the order of the targets. passed is the query as it is sent to a device:
 // its text and tables are the same for every target for which it passes.
@@ -120,7 +125,7 @@ func CheckRaw(sql string, targets []RawTarget) (checks []QueryCheck, passed *osq
 	if len(targets) == 0 {
 		return nil, nil, errNoRawTarget
 	}
-	checker := rawChecker{sql: sql, checkQuery: osquerymodule.CheckQuery, done: map[rawPair]QueryCheck{}}
+	checker := rawChecker{sql: sql, checkQuery: checkUnopened, done: map[rawPair]QueryCheck{}}
 	return checker.checkTargets(targets)
 }
 

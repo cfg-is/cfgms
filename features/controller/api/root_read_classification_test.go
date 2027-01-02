@@ -144,6 +144,7 @@ var rootReadClassification = map[string]rootReadEntry{
 	"/api/v1/rbac/query-sets/{id}":                                   {rootReadCrossing, ""},
 	"/api/v1/rbac/roles":                                             {rootReadCrossing, ""},
 	"/api/v1/rbac/roles/{id}":                                        {rootReadCrossing, ""},
+	"/api/v1/rbac/subjects/{id}/query-set":                           {rootReadCrossing, ""},
 	"/api/v1/rbac/subjects/{id}/roles":                               {rootReadCrossing, ""},
 	"/api/v1/registration/approve-by-cidr/preview":                   {rootReadCrossing, ""},
 	"/api/v1/registration/ip-trust":                                  {rootReadCrossing, ""},

@@ -1661,3 +1661,36 @@ func TestInitializeSchema_AddsRoleQueryColumns(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, business.DefaultQueryLimit, role.QueryLimit)
 }
+
+// An existing database gains rbac_subjects.query_set_id: its subjects have no own
+// set, and the previous version still writes the table without clearing one.
+func TestInitializeSchema_AddsSubjectQuerySetColumn(t *testing.T) {
+	ctx := context.Background()
+	db := openMemDB(t)
+	_, err := db.ExecContext(ctx, `CREATE TABLE rbac_subjects (
+		id TEXT PRIMARY KEY, type INTEGER NOT NULL DEFAULT 0, display_name TEXT NOT NULL,
+		tenant_id TEXT NOT NULL, role_ids TEXT NOT NULL DEFAULT '[]', attributes TEXT NOT NULL DEFAULT '{}',
+		is_active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL DEFAULT 0,
+		updated_at INTEGER NOT NULL DEFAULT 0)`)
+	require.NoError(t, err)
+	const oldUpsert = `INSERT INTO rbac_subjects (id, display_name, tenant_id) VALUES (?, ?, 'tenant-a')
+		ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name`
+	_, err = db.ExecContext(ctx, oldUpsert, "old-subject", "Old")
+	require.NoError(t, err)
+
+	require.NoError(t, initializeSchema(ctx, db))
+	require.NoError(t, initializeSchema(ctx, db), "a second open")
+
+	store := &SQLiteRBACStore{db: db}
+	subject, err := store.GetSubject(ctx, "old-subject")
+	require.NoError(t, err)
+	assert.Empty(t, subject.QuerySetId)
+
+	require.NoError(t, store.SetSubjectQuerySet(ctx, "old-subject", "tenant-a", "", "all"))
+	_, err = db.ExecContext(ctx, oldUpsert, "old-subject", "Renamed")
+	require.NoError(t, err)
+	subject, err = store.GetSubject(ctx, "old-subject")
+	require.NoError(t, err)
+	assert.Equal(t, "Renamed", subject.DisplayName)
+	assert.Equal(t, "all", subject.QuerySetId)
+}

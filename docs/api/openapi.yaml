@@ -666,8 +666,10 @@ paths:
         the existing POST /operator-payload/sign/begin envelope (selector
         id:<steward id>), never from this endpoint. Nothing is queued. Requires
         steward:service-control for target_kind service and steward:process-control
-        for target_kind process, both at strong assurance (401 CFGMS-StepUp below
-        it). A steward outside the caller's tenant is a 404; a root-scoped caller
+        for target_kind process, and steward:decommission for target_kind steward,
+        all at strong assurance (401 CFGMS-StepUp below it). For target_kind steward
+        the action is remove, target_name is the steward ID in the path, and the
+        steward does not need to be connected. A steward outside the caller's tenant is a 404; a root-scoped caller
         without a tenant crossing gets the ADR-025 crossing challenge.
       operationId: prepareStewardAction
       tags:
@@ -684,13 +686,13 @@ paths:
               properties:
                 target_kind:
                   type: string
-                  enum: [service, process]
+                  enum: [service, process, steward]
                 target_name:
                   type: string
-                  description: Service name, or the decimal PID for a process
+                  description: Service name, the decimal PID for a process, or the steward ID
                 action:
                   type: string
-                  enum: [start, stop, restart, end, suspend, resume]
+                  enum: [start, stop, restart, end, suspend, resume, remove]
                 image:
                   type: string
                   description: Process image name the operator saw (process actions only)
@@ -1016,6 +1018,201 @@ paths:
           $ref: '#/components/responses/NotFound'
         '503':
           description: Cluster mode with no usable shared ceremony store
+
+  /stewards/{stewardId}/removal:
+    post:
+      summary: Request the removal of the agent from a device
+      description: >-
+        Takes a person's operator-signed envelope over steward.remove for this
+        steward, verifies it, then records the removal. The command is sent to a
+        connected steward at once and to any other one when it connects, and only to
+        a steward that declares the capability remote_removal_v1, which the steward of
+        this version does not. A locked steward gets it only at a request while it is
+        connected. A request
+        for a steward with an open removal joins it; one for a steward that is still
+        registered and holds a finished removal retires the steward and returns that
+        removal. One signature makes one request (its nonce is claimed). Requires
+        steward:decommission at strong assurance.
+      operationId: requestStewardRemoval
+      tags:
+        - Steward Actions
+      parameters:
+        - $ref: '#/components/parameters/stewardId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StewardRemovalRequest'
+      responses:
+        '202':
+          description: The removal
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/StewardRemoval'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: OPERATOR_SIGNATURE_REQUIRED or INVALID_SIGNATURE
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: STEWARD_RETIRED, REMOVAL_CONFLICT or REMOVAL_SIGNATURE_NONCE_USED
+        '429':
+          description: ACTION_BUDGET_EXCEEDED
+        '500':
+          description: INTERNAL_ERROR
+        '503':
+          description: SERVICE_UNAVAILABLE, MANIFEST_UNAVAILABLE or REMOVAL_RETIRE_FAILED
+
+  /stewards/removals:
+    post:
+      summary: Request the removal of the agent from many devices
+      description: >-
+        Takes one operator-signed envelope whose targets are the stewards to remove,
+        verifies it, then records a removal for each of them. The proof stays on the
+        controller, so the removal of a locked steward waits for a signature of its
+        own. The answer has one result for each target. A tenant that needs a
+        crossing, a list over the target bound and a proof that does not verify
+        refuse the whole request. Requires steward:decommission at strong assurance.
+      operationId: requestStewardRemovals
+      tags:
+        - Steward Actions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StewardRemovalListRequest'
+      responses:
+        '202':
+          description: One result for each target, in the order of the targets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [results]
+                    properties:
+                      results:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/StewardRemovalResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: OPERATOR_SIGNATURE_REQUIRED or INVALID_SIGNATURE
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: REMOVAL_SIGNATURE_NONCE_USED
+        '429':
+          description: ACTION_BUDGET_EXCEEDED
+        '503':
+          description: SERVICE_UNAVAILABLE
+
+  /stewards/removals/prepare:
+    post:
+      summary: Get the content to sign for the removal of the agent from many devices
+      description: >-
+        Returns the canonical content and shell of the envelope for
+        requestStewardRemovals. Nonce, expiry and targets come from
+        operator-payload/sign/begin. Requires steward:decommission at strong
+        assurance.
+      operationId: prepareStewardRemovals
+      tags:
+        - Steward Actions
+      responses:
+        '200':
+          description: The content to sign
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [content, shell]
+                    properties:
+                      content:
+                        type: string
+                        format: byte
+                      shell:
+                        type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /public/steward-removal-report:
+    post:
+      summary: Report the outcome of a removal (removal job of a steward)
+      description: >-
+        Authorized by the steward's client certificate (mutual TLS); its common
+        name names the steward. For a finished removal the controller retires the
+        identity of a steward whose status still admits a connection. The body is at
+        most 16 KiB; its text limits are in bytes. The same report can be sent again
+        after a 5xx or 429 answer, and for a short time after a 401, 403 or 404;
+        any other 4xx than these, 408 and 425 is final.
+      operationId: reportStewardRemoval
+      tags:
+        - Steward Actions
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [execution_id, outcome]
+              properties:
+                execution_id:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{1,128}$'
+                outcome:
+                  type: string
+                  enum: [finished, failed]
+                reason:
+                  type: string
+                  maxLength: 1000
+                  description: Required for failed, absent for finished. At most 1000 bytes
+                left:
+                  type: array
+                  maxItems: 20
+                  items:
+                    type: string
+                    maxLength: 300
+                    description: At most 300 bytes
+      responses:
+        '204':
+          description: >-
+            The outcome is recorded, or the removal is finished already. It stays so after
+            a failed report, and the steward is retired when it was not yet
+        '400':
+          description: INVALID_REPORT
+        '401':
+          description: No client certificate
+        '403':
+          description: The certificate is revoked, or names no steward that may connect
+        '409':
+          description: UNKNOWN_REMOVAL; also for a cancelled removal
+        '429':
+          description: Over the per-source limit (plain text, Retry-After header)
+        '503':
+          description: >-
+            The report or the retirement could not be stored, the certificate could
+            not be checked, or the removal service is not available
 
   /stewards/{stewardId}/services/{name}/actions:
     post:
@@ -2753,7 +2950,7 @@ paths:
     get:
       summary: List the fact kinds the caller may ask about
       description: >-
-        The fact kinds that the query sets of the caller's roles allow in its own tenant, and the
+        The fact kinds that the caller's own query set, or else the query sets of its roles, allow in its own tenant, and the
         filter operators, and the tables it may name in a raw query there. People and agent
         accounts only. Requires osquery:list-catalog.
       operationId: listFleetQuestionKinds
@@ -2824,10 +3021,10 @@ paths:
       description: >-
         Takes a fact kind, filters and either a fleet selector or device ids, never SQL. Stored
         kinds are answered without contacting a steward, and so are the kinds software and
-        firewall_state for Windows devices. The query sets and the query limit of the
-        caller's roles apply, and an audit record is stored before anything is read or asked.
-        Requires osquery:execute with a presence tap. See the REST API guide, "Questions about the
-        fleet".
+        firewall_state for Windows devices. The caller's own query set, or else the query sets of
+        its roles, and the query limit of its roles apply, and an audit record is stored before anything is read or asked.
+        Requires osquery:execute at strong assurance, with no presence tap. See the REST API
+        guide, "Questions about the fleet".
       operationId: askFleetQuestion
       tags:
         - Fleet
@@ -2937,11 +3134,11 @@ paths:
       summary: Answer a raw query about the fleet
       description: >-
         Takes one read-only SQL query and either a fleet selector or device ids. The query may
-        read the tables of the query sets of the caller's roles that allow raw queries, decided
+        read the tables of the caller's own query set, or else of the query sets of its roles, that allow raw queries, decided
         for the tenant of each device. It is always live. People and agent accounts only. The
         query limit of the caller's roles applies, and an audit record with the text is stored
-        before a device is asked. Requires osquery:execute with a presence tap. See the REST API
-        guide, "Questions about the fleet".
+        before a device is asked. Requires osquery:execute at strong assurance, with no presence
+        tap. See the REST API guide, "Questions about the fleet".
       operationId: askFleetRawQuery
       tags:
         - Fleet
@@ -3193,6 +3390,116 @@ paths:
         '503':
           description: 'AUDIT_UNAVAILABLE: nothing was changed'
 
+  /rbac/subjects/{id}/query-set:
+    get:
+      summary: Get the own query set of an account
+      description: >-
+        The query set of the subject itself, apart from the sets of its roles. Takes
+        rbac:list-subject-roles.
+      operationId: getSubjectQuerySet
+      tags:
+        - RBAC
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Subject ID, which for an account is the account ID
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The own set of the subject, empty for none
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      query_set_id:
+                        type: string
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      summary: Set the own query set of an account
+      description: >-
+        Changes the query set of an account and nothing else. An own set decides what the
+        account may ask, in place of the sets of its roles, in the tenants that a role of
+        the account reaches. Takes rbac:update-role with a presence tap. Refused for
+        automation callers.
+      operationId: setSubjectQuerySet
+      tags:
+        - RBAC
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Account ID
+          schema:
+            type: string
+        - name: X-Justification
+          in: header
+          required: true
+          description: Why the change is made
+          schema:
+            type: string
+            minLength: 10
+            maxLength: 1000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query_set_id
+              properties:
+                query_set_id:
+                  type: string
+                  description: A query set ID, or empty to take the own set away
+      responses:
+        '200':
+          description: The account names the set
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      query_set_id:
+                        type: string
+                  timestamp:
+                    type: string
+                    format: date-time
+        '400':
+          description: >-
+            INVALID_QUERY_SET, JUSTIFICATION_REQUIRED, or NOT_AN_ACCOUNT for a subject that
+            is no account
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The query set of the account was changed in between (VERSION_CONFLICT)
+        '503':
+          description: 'AUDIT_UNAVAILABLE: nothing was changed'
+
   /rbac/query-sets:
     get:
       summary: List query sets
@@ -3354,7 +3661,7 @@ paths:
 
     delete:
       summary: Delete query set
-      description: Deletes a custom set that no role uses. Takes a presence tap. Refused for automation callers.
+      description: Deletes a custom set that no role and no account uses. Takes a presence tap. Refused for automation callers.
       operationId: deleteQuerySet
       tags:
         - RBAC
@@ -3383,7 +3690,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: A role uses the set (QUERY_SET_IN_USE)
+          description: A role or an account uses the set (QUERY_SET_IN_USE)
 
   /rbac/check:
     post:
@@ -6945,6 +7252,136 @@ components:
               name: {type: string}
               endpoint_count: {type: integer, minimum: 0}
               tech_count: {type: integer, minimum: 0}
+    StewardRemovalRequest:
+      type: object
+      additionalProperties: false
+      required: [justification, nonce, expires_at, targets]
+      description: >-
+        The proof fields of StewardActionRequest. Exactly one of signature or
+        webauthn is required.
+      properties:
+        justification:
+          type: string
+          maxLength: 1024
+        nonce:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+          description: Not past, and no more than 5 minutes ahead
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: string
+          description: Exactly the steward id in the path
+        signature:
+          type: object
+          properties:
+            algorithm:
+              type: string
+            value:
+              type: string
+            public_key:
+              type: string
+        webauthn:
+          type: object
+          properties:
+            authenticator_data:
+              type: string
+              format: byte
+            client_data_json:
+              type: string
+              format: byte
+            signature:
+              type: string
+              format: byte
+            credential_id:
+              type: string
+              format: byte
+    StewardRemovalListRequest:
+      description: The fields of StewardRemovalRequest, with one or more targets.
+      type: object
+      additionalProperties: false
+      required: [justification, nonce, expires_at, targets]
+      properties:
+        justification:
+          type: string
+          maxLength: 1024
+        nonce:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+          description: Not past, and no more than 5 minutes ahead
+        targets:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+          description: The targets of the signed envelope, in its order
+        signature:
+          $ref: '#/components/schemas/StewardRemovalRequest/properties/signature'
+        webauthn:
+          $ref: '#/components/schemas/StewardRemovalRequest/properties/webauthn'
+    StewardRemovalResult:
+      type: object
+      required: [steward_id]
+      description: Carries removal or error, never both.
+      properties:
+        steward_id:
+          type: string
+        removal:
+          $ref: '#/components/schemas/StewardRemoval'
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              enum: [STEWARD_NOT_FOUND, STEWARD_RETIRED, REMOVAL_CONFLICT, INTERNAL_ERROR, REMOVAL_RETIRE_FAILED]
+            message:
+              type: string
+    StewardRemoval:
+      type: object
+      description: A requested removal of the agent from a device.
+      properties:
+        id:
+          type: string
+        state:
+          type: string
+          enum: [pending, waiting_signature, sent, started, finished, failed, cancelled]
+          description: >-
+            pending, waiting_signature, sent and started are open. An open removal
+            that a decommission, ban, retirement or tenant move ends is cancelled
+            when no command was ever sent and failed otherwise; a change of the
+            device identity cancels it. A failed removal may still become finished
+            by the device's report, while the steward's status still admits a
+            connection; a cancelled one takes no report.
+        requested_at:
+          type: string
+          format: date-time
+        requested_by:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        sent_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+        ended_at:
+          type: string
+          format: date-time
+        reason:
+          type: string
+        left:
+          type: array
+          items:
+            type: string
     StewardActionRequest:
       type: object
       required: [action, justification, nonce, expires_at, targets]
@@ -8524,6 +8961,8 @@ components:
             type: string
         compliance:
           $ref: '#/components/schemas/StewardCompliance'
+        removal:
+          $ref: '#/components/schemas/StewardRemoval'
     HealthReason:
       type: object
       properties:

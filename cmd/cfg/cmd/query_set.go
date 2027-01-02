@@ -84,13 +84,13 @@ var (
 
 var querySetCmd = &cobra.Command{
 	Use:   "query-set",
-	Short: "Manage the query sets of RBAC roles",
+	Short: "Manage query sets",
 	Long: `Manage query sets. A query set names the fact kinds and osquery tables a caller may
 ask for, and whether it allows raw queries. With a set that allows them, a person and an
 agent account alike may write a raw query; API keys and scripts may not. Every RBAC role
-has one set;
-'cfg role set-query-set' changes it. The sets minimal-technician, agent-default and all
-are shipped and read-only.
+has one set, and 'cfg role set-query-set' changes it. An account can have a set of its own,
+which counts alone in place of the sets of its roles: 'cfg account set-query-set' sets it.
+The sets minimal-technician, agent-default and all are shipped and read-only.
 
 'cfg query' (POST /api/v1/query) enforces the fact kinds of a set, and 'cfg query raw'
 (POST /api/v1/query/raw) its tables when it allows raw queries.
@@ -155,7 +155,7 @@ Examples:
 
 var querySetDeleteCmd = &cobra.Command{
 	Use:   "delete <id>",
-	Short: "Delete a query set that no role uses",
+	Short: "Delete a query set that no role and no account uses",
 	Args:  cobra.ExactArgs(1),
 	RunE:  runQuerySetDelete,
 }
@@ -551,9 +551,7 @@ func runRoleSetQueryLimit(cmd *cobra.Command, args []string) error {
 // sendRoleSetting sends PUT /api/v1/rbac/roles/{id}/<setting> with --justification, and
 // prints done, or the controller's JSON with --output json.
 func sendRoleSetting(cmd *cobra.Command, roleID, setting string, body map[string]any, action, done string) error {
-	// The same rule as for cfg role assign and revoke.
-	roleSubjectJustification = roleSettingJustification
-	justification, err := roleSubjectJustificationValue()
+	justification, err := settingJustification()
 	if err != nil {
 		return err
 	}
@@ -561,11 +559,24 @@ func sendRoleSetting(cmd *cobra.Command, roleID, setting string, body map[string
 	if err != nil {
 		return err
 	}
+	path := "/api/v1/rbac/roles/" + url.PathEscape(roleID) + "/" + setting
+	return putSetting(cmd, client, justification, path, body, action, done)
+}
+
+// settingJustification is --justification of a change of a query setting, under the same
+// rule as for cfg role assign and revoke.
+func settingJustification() (string, error) {
+	roleSubjectJustification = roleSettingJustification
+	return roleSubjectJustificationValue()
+}
+
+// putSetting sends body with PUT to path with the justification, and prints done, or the
+// controller's JSON with --output json.
+func putSetting(cmd *cobra.Command, client *APIClient, justification, path string, body map[string]any, action, done string) error {
 	ctx, err := withRequestHeader(cmd.Context(), justificationHeader, justification)
 	if err != nil {
 		return fmt.Errorf("failed to set the justification: %w", err)
 	}
-	path := "/api/v1/rbac/roles/" + url.PathEscape(roleID) + "/" + setting
 	raw, err := querySetCall(ctx, client, http.MethodPut, path, body, http.StatusOK, action)
 	if err != nil {
 		return err

@@ -137,37 +137,51 @@ func driftRecordBudget(fragments []*commonpb.Fragment) int {
 }
 
 // boundDriftRecords returns the JSON records that the controller can take in maxBytes,
-// in their order. When not all fit, the newest stay.
+// in their order. It leaves out each one above maxDriftRecordBytes. When the others do
+// not all fit, the newest stay, and none that is older than one left out for room.
 func boundDriftRecords(records [][]byte, maxBytes int) [][]byte {
 	var kept [][]byte
 	for _, record := range slices.Backward(records) {
-		size := base64.StdEncoding.EncodedLen(len(record)) + len(`"",`)
-		if len(record) > maxDriftRecordBytes || size > maxBytes {
+		if len(record) > maxDriftRecordBytes {
 			continue
 		}
-		maxBytes -= size
+		if maxBytes -= base64.StdEncoding.EncodedLen(len(record)) + len(`"",`); maxBytes < 0 {
+			break
+		}
 		kept = append(kept, record)
 	}
 	slices.Reverse(kept)
 	return kept
 }
 
-// boundAttributes returns the attributes that fit in maxBytes as JSON in one message.
-// It leaves out the largest first.
-func boundAttributes(attributes map[string]string, maxBytes int) map[string]string {
-	size := func(key string) int {
-		return maxJSONEscapedByte*(len(key)+len(attributes[key])) + len(`"":"",`)
+// attributeBytes returns the size of an attribute and a separator in a JSON object.
+func attributeBytes(key, value string) (int, error) {
+	entry, err := json.Marshal(map[string]string{key: value})
+	return len(entry) - len(`{}`) + len(`,`), err
+}
+
+// boundAttributes returns the attributes that fit in maxBytes as one JSON object. It
+// leaves out the largest first.
+func boundAttributes(attributes map[string]string, maxBytes int) (map[string]string, error) {
+	sizes := make(map[string]int, len(attributes))
+	for key, value := range attributes {
+		size, err := attributeBytes(key, value)
+		if err != nil {
+			return nil, err
+		}
+		sizes[key] = size
 	}
+	maxBytes -= len(`{}`) - len(`,`) // no separator follows the last attribute
 	kept := make(map[string]string, len(attributes))
-	for _, key := range slices.SortedFunc(maps.Keys(attributes), func(a, b string) int {
-		return cmp.Or(cmp.Compare(size(a), size(b)), cmp.Compare(a, b))
+	for _, key := range slices.SortedFunc(maps.Keys(sizes), func(a, b string) int {
+		return cmp.Or(cmp.Compare(sizes[a], sizes[b]), cmp.Compare(a, b))
 	}) {
-		if maxBytes -= size(key); maxBytes < 0 {
+		if maxBytes -= sizes[key]; maxBytes < 0 {
 			break
 		}
 		kept[key] = attributes[key]
 	}
-	return kept
+	return kept, nil
 }
 
 // marshalBaseline returns the attributes of an observe sweep request as JSON. The
@@ -178,5 +192,9 @@ func marshalBaseline(attributes map[string]string) ([]byte, error) {
 	if err != nil || len(baseline) <= maxStoredFragmentsEncodedBytes {
 		return baseline, err
 	}
-	return json.Marshal(boundAttributes(attributes, maxStoredFragmentsEncodedBytes))
+	kept, err := boundAttributes(attributes, maxStoredFragmentsEncodedBytes)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(kept)
 }

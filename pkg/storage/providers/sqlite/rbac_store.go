@@ -311,43 +311,53 @@ func (s *SQLiteRBACStore) StoreSubject(ctx context.Context, subj *common.Subject
 	if subj == nil {
 		return fmt.Errorf("subject cannot be nil")
 	}
-	roleIDs, err := marshalJSONSlice(subj.RoleIds)
+	args, err := subjectUpsertArgs(subj, time.Now().UTC().UnixNano())
 	if err != nil {
 		return err
 	}
+	_, err = s.db.ExecContext(ctx, upsertSubjectSQL, args...)
+	return wrapErr(err, "store subject")
+}
+
+// upsertSubjectSQL writes a subject. query_set_id is written by an insert alone:
+// SetSubjectQuerySet is the one change of it on a stored subject.
+const upsertSubjectSQL = `
+	INSERT INTO rbac_subjects
+		(id, type, display_name, tenant_id, role_ids, attributes, is_active, created_at, updated_at, query_set_id)
+	VALUES (?,?,?,?,?,?,?,?,?,?)
+	ON CONFLICT(id) DO UPDATE SET
+		type         = excluded.type,
+		display_name = excluded.display_name,
+		tenant_id    = excluded.tenant_id,
+		role_ids     = excluded.role_ids,
+		attributes   = excluded.attributes,
+		is_active    = excluded.is_active,
+		updated_at   = excluded.updated_at`
+
+// subjectUpsertArgs are the arguments of upsertSubjectSQL for a write at now.
+func subjectUpsertArgs(subj *common.Subject, now int64) ([]any, error) {
+	roleIDs, err := marshalJSONSlice(subj.RoleIds)
+	if err != nil {
+		return nil, err
+	}
 	attrsJSON, err := json.Marshal(subj.Attributes)
 	if err != nil {
-		return fmt.Errorf("failed to marshal subject attributes: %w", err)
+		return nil, fmt.Errorf("failed to marshal subject attributes: %w", err)
 	}
-	now := time.Now().UTC().UnixNano()
 	createdAt := subj.CreatedAt
 	if createdAt == 0 {
 		createdAt = now
 	}
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO rbac_subjects
-			(id, type, display_name, tenant_id, role_ids, attributes, is_active, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(id) DO UPDATE SET
-			type         = excluded.type,
-			display_name = excluded.display_name,
-			tenant_id    = excluded.tenant_id,
-			role_ids     = excluded.role_ids,
-			attributes   = excluded.attributes,
-			is_active    = excluded.is_active,
-			updated_at   = excluded.updated_at`,
-		subj.Id, int32(subj.Type), subj.DisplayName, subj.TenantId,
-		roleIDs, string(attrsJSON), boolToInt(subj.IsActive),
-		createdAt, now,
-	)
-	return wrapErr(err, "store subject")
+	return []any{subj.Id, int32(subj.Type), subj.DisplayName, subj.TenantId,
+		roleIDs, string(attrsJSON), boolToInt(subj.IsActive), createdAt, now, subj.QuerySetId}, nil
 }
 
+const selectSubjectsSQL = `SELECT id, type, display_name, tenant_id, role_ids, attributes, is_active, created_at, updated_at, query_set_id FROM rbac_subjects`
+
+const selectSubjectSQL = selectSubjectsSQL + ` WHERE id = ?`
+
 func (s *SQLiteRBACStore) GetSubject(ctx context.Context, id string) (*common.Subject, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, type, display_name, tenant_id, role_ids, attributes, is_active, created_at, updated_at
-		FROM rbac_subjects WHERE id = ?`, id)
-	return scanSubject(row)
+	return scanSubject(s.db.QueryRowContext(ctx, selectSubjectSQL, id))
 }
 
 func (s *SQLiteRBACStore) ListSubjects(ctx context.Context, tenantID string, subjectType common.SubjectType) ([]*common.Subject, error) {
@@ -357,22 +367,14 @@ func (s *SQLiteRBACStore) ListSubjects(ctx context.Context, tenantID string, sub
 	)
 	switch {
 	case tenantID != "" && subjectType != common.SubjectType_SUBJECT_TYPE_UNSPECIFIED:
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, type, display_name, tenant_id, role_ids, attributes, is_active, created_at, updated_at
-			FROM rbac_subjects WHERE tenant_id = ? AND type = ? ORDER BY display_name`,
+		rows, err = s.db.QueryContext(ctx, selectSubjectsSQL+` WHERE tenant_id = ? AND type = ? ORDER BY display_name`,
 			tenantID, int32(subjectType))
 	case tenantID != "":
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, type, display_name, tenant_id, role_ids, attributes, is_active, created_at, updated_at
-			FROM rbac_subjects WHERE tenant_id = ? ORDER BY display_name`, tenantID)
+		rows, err = s.db.QueryContext(ctx, selectSubjectsSQL+` WHERE tenant_id = ? ORDER BY display_name`, tenantID)
 	case subjectType != common.SubjectType_SUBJECT_TYPE_UNSPECIFIED:
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, type, display_name, tenant_id, role_ids, attributes, is_active, created_at, updated_at
-			FROM rbac_subjects WHERE type = ? ORDER BY display_name`, int32(subjectType))
+		rows, err = s.db.QueryContext(ctx, selectSubjectsSQL+` WHERE type = ? ORDER BY display_name`, int32(subjectType))
 	default:
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, type, display_name, tenant_id, role_ids, attributes, is_active, created_at, updated_at
-			FROM rbac_subjects ORDER BY display_name`)
+		rows, err = s.db.QueryContext(ctx, selectSubjectsSQL+` ORDER BY display_name`)
 	}
 	if err != nil {
 		return nil, wrapErr(err, "list subjects")
@@ -381,7 +383,7 @@ func (s *SQLiteRBACStore) ListSubjects(ctx context.Context, tenantID string, sub
 
 	var subjects []*common.Subject
 	for rows.Next() {
-		subj, err := scanSubjectRow(rows)
+		subj, err := scanSubject(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -392,6 +394,32 @@ func (s *SQLiteRBACStore) ListSubjects(ctx context.Context, tenantID string, sub
 
 func (s *SQLiteRBACStore) UpdateSubject(ctx context.Context, subj *common.Subject) error {
 	return s.StoreSubject(ctx, subj)
+}
+
+// SetSubjectQuerySet implements business.RBACStore.
+func (s *SQLiteRBACStore) SetSubjectQuerySet(ctx context.Context, subjectID, tenantID, previous, next string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return wrapErr(err, "begin subject change tx")
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE rbac_subjects SET query_set_id = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND query_set_id = ?`,
+		next, time.Now().UTC().UnixNano(), subjectID, tenantID, previous)
+	if err != nil {
+		return wrapErr(err, "change subject")
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return wrapErr(err, "change subject")
+	}
+	if n == 0 {
+		if _, err := scanSubject(tx.QueryRowContext(ctx, selectSubjectSQL, subjectID)); err != nil {
+			return err
+		}
+		return business.ErrSubjectQuerySetChanged
+	}
+	return wrapErr(tx.Commit(), "commit subject change")
 }
 
 func (s *SQLiteRBACStore) DeleteSubject(ctx context.Context, id string) error {
@@ -621,18 +649,7 @@ func (s *SQLiteRBACStore) StoreBulkSubjects(ctx context.Context, subjects []*com
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO rbac_subjects
-				(id, type, display_name, tenant_id, role_ids, attributes, is_active, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?,?)
-			ON CONFLICT(id) DO UPDATE SET
-				type         = excluded.type,
-				display_name = excluded.display_name,
-				tenant_id    = excluded.tenant_id,
-				role_ids     = excluded.role_ids,
-				attributes   = excluded.attributes,
-				is_active    = excluded.is_active,
-				updated_at   = excluded.updated_at`)
+	stmt, err := tx.PrepareContext(ctx, upsertSubjectSQL)
 	if err != nil {
 		return wrapErr(err, "prepare bulk subject upsert")
 	}
@@ -643,22 +660,11 @@ func (s *SQLiteRBACStore) StoreBulkSubjects(ctx context.Context, subjects []*com
 		if subj == nil {
 			continue
 		}
-		roleIDs, err := marshalJSONSlice(subj.RoleIds)
+		args, err := subjectUpsertArgs(subj, now)
 		if err != nil {
 			return err
 		}
-		attrsJSON, err := json.Marshal(subj.Attributes)
-		if err != nil {
-			return fmt.Errorf("failed to marshal subject attributes: %w", err)
-		}
-		createdAt := subj.CreatedAt
-		if createdAt == 0 {
-			createdAt = now
-		}
-		if _, err := stmt.ExecContext(ctx,
-			subj.Id, int32(subj.Type), subj.DisplayName, subj.TenantId,
-			roleIDs, string(attrsJSON), boolToInt(subj.IsActive),
-			createdAt, now); err != nil {
+		if _, err := stmt.ExecContext(ctx, args...); err != nil {
 			return wrapErr(err, "bulk store subject")
 		}
 	}
@@ -743,7 +749,7 @@ func unixSeconds(stored int64) int64 {
 	return stored
 }
 
-func scanSubject(row *sql.Row) (*common.Subject, error) {
+func scanSubject(row interface{ Scan(dest ...any) error }) (*common.Subject, error) {
 	subj := &common.Subject{}
 	var roleIDsStr, attrsStr string
 	var isActive int
@@ -751,33 +757,13 @@ func scanSubject(row *sql.Row) (*common.Subject, error) {
 
 	err := row.Scan(
 		&subj.Id, &subjType, &subj.DisplayName, &subj.TenantId,
-		&roleIDsStr, &attrsStr, &isActive, &subj.CreatedAt, &subj.UpdatedAt,
+		&roleIDsStr, &attrsStr, &isActive, &subj.CreatedAt, &subj.UpdatedAt, &subj.QuerySetId,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("subject not found")
 	}
 	if err != nil {
 		return nil, wrapErr(err, "scan subject")
-	}
-	subj.Type = common.SubjectType(subjType)
-	subj.IsActive = isActive != 0
-	subj.RoleIds, _ = unmarshalJSONSlice(roleIDsStr)
-	attrs, _ := unmarshalJSONStringMap(attrsStr)
-	subj.Attributes = attrs
-	return subj, nil
-}
-
-func scanSubjectRow(rows *sql.Rows) (*common.Subject, error) {
-	subj := &common.Subject{}
-	var roleIDsStr, attrsStr string
-	var isActive int
-	var subjType int32
-
-	if err := rows.Scan(
-		&subj.Id, &subjType, &subj.DisplayName, &subj.TenantId,
-		&roleIDsStr, &attrsStr, &isActive, &subj.CreatedAt, &subj.UpdatedAt,
-	); err != nil {
-		return nil, wrapErr(err, "scan subject row")
 	}
 	subj.Type = common.SubjectType(subjType)
 	subj.IsActive = isActive != 0

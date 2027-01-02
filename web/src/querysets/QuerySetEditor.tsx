@@ -321,7 +321,8 @@ export default function QuerySetEditor({
           <span>Allow raw queries</span>
         </label>
         <span className="mut">
-          An account whose role has this set may write raw queries over the tables of the set.
+          An account that has this set as its own, or through a role when it has no own set, may write raw queries over
+          the tables of the set.
         </span>
         <KindPicker catalog={catalog} draft={draft} ownTables={ownTables} onChange={change} />
         <TablePicker catalog={catalog} draft={draft} onPick={pickTable} />

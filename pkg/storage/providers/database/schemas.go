@@ -411,6 +411,9 @@ func (s DatabaseSchemas) CreateRBACTables(ctx context.Context, db schemaExecutor
 	if err := s.CreateRBACSubjectsTable(ctx, db); err != nil {
 		return err
 	}
+	if err := s.AddRBACSubjectsQuerySetColumn(ctx, db); err != nil {
+		return err
+	}
 
 	// Create role assignments table
 	if err := s.CreateRBACRoleAssignmentsTable(ctx, db); err != nil {
@@ -668,6 +671,19 @@ func (s DatabaseSchemas) CreateRBACQuerySetsTable(ctx context.Context, db schema
 		return fmt.Errorf("failed to create rbac_query_sets table: %w", err)
 	}
 	return applyTenantRLSVia(ctx, db, "rbac_query_sets", standardTenantPolicies())
+}
+
+// AddRBACSubjectsQuerySetColumn adds query_set_id, the own query set of a subject,
+// to new and existing rbac_subjects tables. Its empty default, which is no set,
+// serves existing rows and a node of the previous version, which does not name the
+// column (migration 027).
+func (s DatabaseSchemas) AddRBACSubjectsQuerySetColumn(ctx context.Context, db schemaExecutor) error {
+	if _, err := lockSafe(db).ExecContext(ctx,
+		`ALTER TABLE rbac_subjects ADD COLUMN IF NOT EXISTS query_set_id TEXT NOT NULL DEFAULT ''`,
+	); err != nil {
+		return fmt.Errorf("failed to add rbac_subjects.query_set_id: %w", err)
+	}
+	return nil
 }
 
 // CreateRBACSubjectsTable creates the rbac_subjects table
@@ -1646,7 +1662,8 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 			launcher_declared_version TEXT NOT NULL DEFAULT '',
 			launcher_placement_state  TEXT NOT NULL DEFAULT '',
 			launcher_placement_error  TEXT NOT NULL DEFAULT '',
-			last_run             TEXT NOT NULL DEFAULT ''
+			last_run             TEXT NOT NULL DEFAULT '',
+			removal              TEXT NOT NULL DEFAULT ''
 		);`
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("failed to create steward_records table: %w", err)
@@ -1669,6 +1686,7 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 		{"launcher_placement_state", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_placement_state TEXT NOT NULL DEFAULT '';`},
 		{"launcher_placement_error", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_placement_error TEXT NOT NULL DEFAULT '';`},
 		{"last_run", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS last_run TEXT NOT NULL DEFAULT '';`},
+		{"removal", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS removal TEXT NOT NULL DEFAULT '';`},
 	}
 	for _, col := range addedColumns {
 		if _, err := db.ExecContext(ctx, col.ddl); err != nil {

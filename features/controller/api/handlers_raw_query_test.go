@@ -50,7 +50,7 @@ func rawServer(t *testing.T, name string, tables []string, devices ...fleet.Stew
 // postRawQuery sends the request through the whole router.
 func postRawQuery(t *testing.T, server *Server, p *Principal, body any) *httptest.ResponseRecorder {
 	t.Helper()
-	return routeCall(t, server, p, http.MethodPost, "/api/v1/query/raw", body, "osquery:execute")
+	return routeCall(t, server, p, http.MethodPost, "/api/v1/query/raw", body, "")
 }
 
 func rawBySelector(sql string) fleetRawQueryRequest {
@@ -267,7 +267,7 @@ func TestRawQuery_EachDeviceIsCheckedWithTheTablesOfItsTenant(t *testing.T) {
 		{TenantID: asMSPA, Set: rawSet("uptime"), QueryLimit: 1},
 		{TenantID: qaClient, Set: rawSet("users"), QueryLimit: 1},
 		{TenantID: asMSPB, Set: &business.QuerySet{Tables: []string{"uptime", "users"}}, QueryLimit: 1},
-	})}
+	}, nil)}
 	ask := func(sql string) (*stewardosquery.FleetAnswer, error) {
 		answer, release, err := server.answerFleetQuestion(context.Background(), fleetQuestion{
 			asker: asker, actorType: business.AuditUserTypeHuman, raw: &sql, started: time.Now(),
