@@ -35,6 +35,7 @@ recorded as `not_configured`. A send that fails on the MSP sender is **not** ret
 | Steward repair-contested notice | Owning MSP sender, else platform |
 | Break-glass crossing notice | Platform, always |
 | [Fleet question alarm](production-runbooks.md#fleet-question-alarm) | Platform, always |
+| [Change of the administrator contacts](tenant-support-access.md#maintain-the-administrator-contacts) | Platform, always |
 | Controller test send (`POST /api/v1/notifications/email/test`) | Platform |
 | MSP test send (`POST /api/v1/tenants/{id}/email-sender/test`) | The MSP sender; never the platform sender |
 
@@ -154,7 +155,7 @@ username. A test request refused before a send is attempted (a `409` or an inval
 
 ## 6. Read `sender` on an audit entry
 
-Four audit entries record which sender carried the notice they describe. Read them with
+Five audit entries record which sender carried the notice they describe. Read them with
 `GET /api/v1/audit/entries`:
 
 | Action | Notice | `sender` values |
@@ -163,6 +164,7 @@ Four audit entries record which sender carried the notice they describe. Read th
 | `steward_locked_admission_notified` | Steward locked-admission notice | `msp`, `platform`, `none` |
 | `tenant.crossing_break_glass_notified` | Break-glass crossing notice | `platform`, `none` |
 | `fleet.question_alarm` | Fleet question alarm | `platform`, `none` |
+| `tenant.admin_contacts_change_notified` | Change of the administrator contacts | `platform`, `none` |
 
 | `sender` | Meaning |
 |----------|---------|
@@ -171,7 +173,7 @@ Four audit entries record which sender carried the notice they describe. Read th
 | `none` | No sender was available, so nothing was sent |
 
 Read it with the entry's outcome field (`notification` on the first two entries, `outcome` on the break-glass
-entry): `sent`, `partial` (some recipients refused), `failed`, `not_configured` (`sender` is `none`),
+and administrator contacts entries): `sent`, `partial` (some recipients refused), `failed`, `not_configured` (`sender` is `none`),
 `no_contacts` (the tenant has no administrator contacts), or `cooldown` (an earlier notice for the same
 steward was sent recently).
 

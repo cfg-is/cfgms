@@ -1127,13 +1127,7 @@ func (s *Server) announceQuestionAlarm(ctx context.Context, alarm questionAlarm)
 // composeQuestionAlarmEmail builds the notice. It holds no question text and no device
 // names.
 func (s *Server) composeQuestionAlarmEmail(ctx context.Context, alarm questionAlarm, at time.Time, contacts []string) notifif.Message {
-	tenantName := alarm.tenantID
-	if s.tenantManager != nil {
-		if t, err := s.tenantManager.GetTenant(ctx, alarm.tenantID); err == nil && t != nil && t.Name != "" {
-			tenantName = t.Name
-		}
-	}
-	tenantName = headerSafe(tenantName)
+	tenantName := s.mailTenantName(ctx, alarm.tenantID)
 
 	counted := "Questions asked"
 	if alarm.measure == measureDevices {

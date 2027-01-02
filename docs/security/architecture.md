@@ -325,7 +325,6 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `registration:approve` | `POST /api/v1/registration/{id}/approve`, `POST /api/v1/registration/approve-all` |
 | `registration:manage-ip-trust` | `POST /api/v1/registration/ip-trust`, `DELETE /api/v1/registration/ip-trust/{tenant_id}/{cidr}` |
 | `tenant:create` | `POST /api/v1/tenants` |
-| `tenant:update` | `PUT /api/v1/tenants/{id}`, `PUT /api/v1/tenants/{id}/admin-contacts` |
 | `tenant:manage` | `POST /api/v1/tenants/{id}/suspend`, `POST /api/v1/tenants/{id}/restore`, `POST /api/v1/tenants/{id}/config-source/test`, `PUT /api/v1/tenants/{id}/config-source/credential`, `PUT /api/v1/tenants/{id}/m365-connection`, `DELETE /api/v1/tenants/{id}/m365-connection`, `POST /api/v1/tenants/{id}/m365-gdap-customers`, `POST /api/v1/tenants/{id}/m365-gdap-links` |
 | `tenant:delete` | `POST /api/v1/tenants/{id}/delete`, `DELETE /api/v1/tenants/{id}/delete` |
 | `tenant:crossing-grant` | `POST /api/v1/tenants/{id}/access-grants` |
@@ -409,6 +408,7 @@ The table lists every presence-gated permission. A route in the third column is 
 | `rollout-credential:create` | `POST /api/v1/rollout-credentials` | — | `403` |
 | `directory:credential-reveal` | `POST /api/v1/directory/credentials/{id}/reveal` | — | `403` |
 | `tenant:approve-delete` | `POST /api/v1/tenants/{id}/delete/approve` | — | `403` |
+| `tenant:update` | `PUT /api/v1/tenants/{id}/admin-contacts` | `PUT /api/v1/tenants/{id}` | `403` |
 | `tenant:crossing-break-glass` | `POST /api/v1/tenants/{id}/break-glass` | — | `403` |
 | `tenant:crossing-approve-break-glass` | `POST /api/v1/tenants/{id}/break-glass/{crossing_id}/approve` | — | `403` |
 | `refresh:set-policy` | `PUT /api/v1/tenants/{tenant_path}/refresh-policy` | — | `403` |
@@ -442,6 +442,7 @@ What the tap protects:
 - **Identities, credentials and authority:** creating or changing an account, registering a passkey, binding or rotating an admin certificate, allowing a software authenticator, creating an API key, writing or assigning a role, requesting a signing credential, approving a credential request, minting a rollout credential, and the one-time reveal of a directory credential.
 - **Code that runs on managed endpoints:** an approved module bundle is code that executes on every managed endpoint (`publisher-trust:add` is in the registry for the same reason); the same reach holds for a script run, a script's privilege, a Hyper-V provisioning profile, a workflow and its triggers, and installer artifacts, steward binaries and their rollout.
 - **Trust boundaries:** `registration:approve-by-cidr` admits every pending steward in an IP range in a single call; RFC1918 ranges collide across tenants, so the match set is a trust-boundary decision, not a convenience filter. A break-glass session, and its approval by a second root-scope operator, open a client tenant to a root-scope operator. `refresh:set-policy` sets a tenant's steward refresh policy. Approving a tenant deletion is irreversible — the subtree and all its resources are permanently removed.
+- **Who is warned:** the administrator contacts of a tenant receive its security notices (`PUT /api/v1/tenants/{id}/admin-contacts` under `tenant:update`).
 - **Standing permission for machines:** an automation grant, a content approval, a library's approval mode and the unattended-rollout setting each let automation act later with no person present.
 - **Content offered to other tenants:** sharing a published workflow lets every descendant tenant's users run it in their own tenants.
 

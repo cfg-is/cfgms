@@ -477,6 +477,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now must run only in tenants both grants reach; a refusal that comes from the asking run's own
   trigger or grants is the caller's: it is audited, never stored on the trigger run now, and never
   stops it.
+- A change of a tenant's administrator contacts (`PUT /api/v1/tenants/{id}/admin-contacts`) needs
+  a fresh presence tap (Epic #6542). The addresses that were on the list before get one mail that
+  says who changed the list and when, sent with the email settings of the controller, and the
+  outcome is recorded as `tenant.admin_contacts_change_notified`. `PUT /api/v1/tenants/{id}` takes
+  no tap.
 - **Breaking:** one way in: a library script is put on the execution queue only for a step of a
   workflow run (Epic #6900). `POST /api/v1/runs/script`, `POST /api/v1/automation/runs/{run_id}/scripts`
   and `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry` are removed: run a library

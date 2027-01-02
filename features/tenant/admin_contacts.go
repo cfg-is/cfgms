@@ -10,6 +10,8 @@ import (
 	"net/mail"
 	"sort"
 	"strings"
+
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 const (
@@ -88,34 +90,37 @@ func (m *Manager) GetAdminContacts(ctx context.Context, tenantID string) ([]stri
 }
 
 // SetAdminContacts validates addrs and replaces the stored contact list on
-// tenantID, returning the normalised list. An empty list removes the key.
-func (m *Manager) SetAdminContacts(ctx context.Context, tenantID string, addrs []string) ([]string, error) {
+// tenantID. It returns the list that was stored before and the normalised list
+// stored now. Changes made through one Manager run one after the other, so each
+// gets the list that it replaced. When the list before cannot be read nothing is
+// stored. An empty list removes the key.
+func (m *Manager) SetAdminContacts(ctx context.Context, tenantID string, addrs []string) (before, saved []string, err error) {
 	normalized, err := NormalizeAdminContacts(addrs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	existing, err := m.store.GetTenant(ctx, tenantID)
-	if err != nil {
-		return nil, err
-	}
-	md := make(map[string]string, len(existing.Metadata)+1)
-	for k, v := range existing.Metadata {
-		md[k] = v
-	}
-	if len(normalized) == 0 {
-		delete(md, MetaKeyAdminContacts)
-	} else {
-		encoded, err := json.Marshal(normalized)
-		if err != nil {
-			return nil, fmt.Errorf("failed to encode admin contacts: %w", err)
+	var encoded []byte
+	if len(normalized) > 0 {
+		if encoded, err = json.Marshal(normalized); err != nil {
+			return nil, nil, fmt.Errorf("failed to encode admin contacts: %w", err)
 		}
-		md[MetaKeyAdminContacts] = string(encoded)
 	}
-	existing.Metadata = md
-	if err := m.store.UpdateTenant(ctx, existing); err != nil {
-		return nil, fmt.Errorf("failed to update tenant: %w", err)
+	_, err = m.changeRecord(ctx, tenantID, func(td *business.TenantData) {
+		before = AdminContactsFromMetadata(td.Metadata)
+		md := make(map[string]string, len(td.Metadata)+1)
+		for k, v := range td.Metadata {
+			md[k] = v
+		}
+		delete(md, MetaKeyAdminContacts)
+		if encoded != nil {
+			md[MetaKeyAdminContacts] = string(encoded)
+		}
+		td.Metadata = md
+	})
+	if err != nil {
+		return nil, nil, err
 	}
-	return normalized, nil
+	return before, normalized, nil
 }
 
 // ResolveOwningMSPID returns the ID of the MSP that owns targetID: the tenant in

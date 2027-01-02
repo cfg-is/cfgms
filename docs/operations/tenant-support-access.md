@@ -139,6 +139,10 @@ root-scoped caller gets `403 ROOT_SCOPED_CANNOT_EDIT_CONTACTS`, even during a cr
 addresses, held by people who are not the same administrators who could be locked out. Every change is
 audited as `tenant.admin_contacts_updated`; the addresses are not written to the audit detail.
 
+A change needs a fresh passkey tap. The addresses that were on the list before the change get one mail, from
+the platform sender, that names the tenant, who changed the list and when. Its outcome is on the audit entry
+`tenant.admin_contacts_change_notified`; see [the REST API](../api/rest-api.md#put-apiv1tenantsidadmin-contacts).
+
 ## 3. Root operator workflow
 
 ### Ask for a grant first
