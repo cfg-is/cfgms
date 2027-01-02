@@ -405,7 +405,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `vhd_path` is refused, so use another path, and remove a seed disk file that the earlier build
   left. When a VM that this build made on this host is gone during its install, the create is
   refused while the disk is there; before, the module waited with no error. The clean-up of the seed
-  disk still goes by its file name.
+  disk still goes by its file name. When `ha_role` is added to a VM on a Cluster Shared Volume, the
+  host that has the VM takes its provisioning record to that volume before it registers the cluster
+  role, so a rebuild still finds the disk that the record names. After `ha_role` is removed from a VM
+  with its record there, a rebuild at the same `vhd_path` is refused.
 - The configuration and reboot-window routes of a steward, the launcher rollout writes that name a
   steward and the rollback routes answer `500` when the recorded tenant of the steward cannot be
   read (Issue #7477). A write then stores, deletes and sends nothing.
