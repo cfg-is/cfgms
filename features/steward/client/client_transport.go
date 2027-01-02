@@ -2666,7 +2666,7 @@ func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, ver
 		return fmt.Errorf("config application failed: %w", err)
 	}
 
-	c.restartMonitors(applyCtx, executor, goConfig.Resources)
+	c.restartMonitors(applyCtx, executor, configYAML)
 
 	// Publish configuration status report.
 	report.StewardID = sid
@@ -2693,11 +2693,19 @@ func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, ver
 // (Issue #2435), after a full stop of the ones a previous config started. A run
 // that re-applies the config in force must not call it. A client that became
 // report-only during the apply gets no monitors: EnterReportOnly stopped them.
-func (c *TransportClient) restartMonitors(ctx context.Context, executor *execution.Executor, resources []stewardconfig.ResourceConfig) {
+//
+// configYAML is what ApplyConfiguration got, so the run that a monitor event
+// starts passes a module the same values and types as the normal run.
+func (c *TransportClient) restartMonitors(ctx context.Context, executor *execution.Executor, configYAML []byte) {
 	if c.reportOnly.Load() {
 		return
 	}
-	if err := executor.StartMonitors(ctx, resources); err != nil {
+	var cfg stewardconfig.StewardConfig
+	if err := yaml.Unmarshal(configYAML, &cfg); err != nil {
+		c.logger.Warn("Failed to read the config for the module monitors", "error", logging.SanitizeLogValue(err.Error()))
+		return
+	}
+	if err := executor.StartMonitors(ctx, cfg.Resources); err != nil {
 		c.logger.Warn("Failed to start module monitors after config sync", "error", logging.SanitizeLogValue(err.Error()))
 	}
 	// The switch can fall between the check above and the start.
