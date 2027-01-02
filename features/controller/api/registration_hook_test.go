@@ -145,17 +145,22 @@ func storeApprovalWorkflow(t *testing.T, configStore cfgconfig.ConfigStore, vari
 	t.Helper()
 
 	// Minimal steps list — always include a noop sequential so the engine has something to run.
-	steps := []workflow.Step{{
+	storeApprovalWorkflowWithStep(t, configStore, variables, workflow.Step{
 		Name:  "noop",
 		Type:  workflow.StepTypeSequential,
 		Steps: []workflow.Step{},
-	}}
+	})
+}
+
+// storeApprovalWorkflowWithStep is storeApprovalWorkflow for a workflow that runs step.
+func storeApprovalWorkflowWithStep(t *testing.T, configStore cfgconfig.ConfigStore, variables map[string]interface{}, step workflow.Step) {
+	t.Helper()
 
 	wf := &workflow.VersionedWorkflow{
 		Workflow: workflow.Workflow{
 			Name:      registrationWorkflowName,
 			Variables: variables,
-			Steps:     steps,
+			Steps:     []workflow.Step{step},
 		},
 		SemanticVersion: workflow.SemanticVersion{Major: 1, Minor: 0, Patch: 0},
 	}
@@ -384,51 +389,276 @@ func TestWorkflowApprovalHook_WorkflowQuarantines_ReturnsQuarantine(t *testing.T
 	assert.Empty(t, reason)
 }
 
-// --- WorkflowApprovalHook: no decision variable set ---
+// --- WorkflowApprovalHook: a completed run without a valid decision ---
 
-func TestWorkflowApprovalHook_WorkflowSetsNoDecision_Approves(t *testing.T) {
+func TestWorkflowApprovalHook_CompletedWithoutValidDecision_Quarantines(t *testing.T) {
+	cases := []struct {
+		name      string
+		variables map[string]interface{}
+	}{
+		{"no decision", map[string]interface{}{}},
+		{"empty decision", map[string]interface{}{registrationDecisionVar: ""}},
+		{"unknown decision", map[string]interface{}{registrationDecisionVar: "unknown-policy"}},
+		{"approve in another case", map[string]interface{}{registrationDecisionVar: "Approve"}},
+		{"decision is not a string", map[string]interface{}{registrationDecisionVar: true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hook, configStore := newTestApprovalHook(t)
+			storeApprovalWorkflow(t, configStore, tc.variables)
+
+			decision, reason, err := hook.Evaluate(context.Background(), sampleInput())
+			require.NoError(t, err)
+			assert.Equal(t, DecisionQuarantine, decision)
+			assert.Empty(t, reason)
+			assert.Equal(t, workflow.StatusCompleted, onlyApprovalRun(t, hook.engine).GetStatus())
+		})
+	}
+}
+
+// --- WorkflowApprovalHook: a run that does not complete ---
+
+// onlyApprovalRun returns the one execution the engine holds. The hook runs its workflow
+// without an authenticated tenant, so the execution is listed under the empty tenant.
+func onlyApprovalRun(t *testing.T, engine *workflow.Engine) *workflow.WorkflowExecution {
+	t.Helper()
+	executions, err := engine.ListExecutions(context.Background(), "")
+	require.NoError(t, err)
+	require.Len(t, executions, 1)
+	return executions[0]
+}
+
+// waitForApprovalStep waits until the one run of the engine has begun a step and returns
+// the id of the run.
+func waitForApprovalStep(t *testing.T, engine *workflow.Engine) string {
+	t.Helper()
+	var id string
+	require.Eventually(t, func() bool {
+		executions, err := engine.ListExecutions(context.Background(), "")
+		if err != nil || len(executions) != 1 || executions[0].GetCurrentStep() == "" {
+			return false
+		}
+		id = executions[0].ID
+		return true
+	}, 60*time.Second, 5*time.Millisecond, "the approval workflow must reach its step")
+	return id
+}
+
+// longDelayStep is a step that is still running when a test cancels its run.
+func longDelayStep() workflow.Step {
+	return workflow.Step{
+		Name:  "hold",
+		Type:  workflow.StepTypeDelay,
+		Delay: &workflow.DelayConfig{Duration: time.Hour},
+	}
+}
+
+type hookResult struct {
+	decision ApprovalDecision
+	reason   string
+	err      error
+}
+
+// evaluateInBackground runs Evaluate in a goroutine and returns the channel its result
+// arrives on.
+func evaluateInBackground(ctx context.Context, hook RegistrationApprovalHook) <-chan hookResult {
+	results := make(chan hookResult, 1)
+	go func() {
+		decision, reason, err := hook.Evaluate(ctx, sampleInput())
+		results <- hookResult{decision, reason, err}
+	}()
+	return results
+}
+
+func awaitHookResult(t *testing.T, results <-chan hookResult) hookResult {
+	t.Helper()
+	select {
+	case result := <-results:
+		return result
+	case <-time.After(60 * time.Second):
+		t.Fatal("Evaluate did not return after the cancel")
+		return hookResult{}
+	}
+}
+
+func TestWorkflowApprovalHook_FailedRun_Quarantines(t *testing.T) {
+	for name, variables := range map[string]map[string]interface{}{
+		"no decision":           {},
+		"variables say approve": {registrationDecisionVar: "approve"},
+		"variables say reject":  {registrationDecisionVar: "reject"},
+		"policy is not accept":  {"policy": "deny", registrationDecisionVar: "approve"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hook, configStore := newTestApprovalHook(t)
+			storeApprovalWorkflowWithStep(t, configStore, variables, workflow.Step{
+				Name: "fails", // a delay step without a delay configuration fails when it runs
+				Type: workflow.StepTypeDelay,
+			})
+
+			decision, reason, err := hook.Evaluate(context.Background(), sampleInput())
+			require.Error(t, err)
+			assert.Equal(t, DecisionQuarantine, decision)
+			assert.Empty(t, reason)
+			assert.Equal(t, workflow.StatusFailed, onlyApprovalRun(t, hook.engine).GetStatus())
+		})
+	}
+}
+
+func TestWorkflowApprovalHook_CancelledRun_Quarantines(t *testing.T) {
 	hook, configStore := newTestApprovalHook(t)
-	// Workflow runs successfully but doesn't set registration_decision
-	storeApprovalWorkflow(t, configStore, map[string]interface{}{})
+	storeApprovalWorkflowWithStep(t, configStore, map[string]interface{}{
+		registrationDecisionVar: "approve",
+	}, longDelayStep())
+
+	results := evaluateInBackground(context.Background(), hook)
+	require.NoError(t, hook.engine.CancelExecution(waitForApprovalStep(t, hook.engine)))
+
+	result := awaitHookResult(t, results)
+	require.Error(t, result.err)
+	assert.Equal(t, DecisionQuarantine, result.decision)
+	assert.Empty(t, result.reason)
+	assert.Equal(t, workflow.StatusCancelled, onlyApprovalRun(t, hook.engine).GetStatus())
+}
+
+func TestWorkflowApprovalHook_EngineShutDown_Quarantines(t *testing.T) {
+	hook, configStore := newTestApprovalHook(t)
+	storeApprovalWorkflow(t, configStore, map[string]interface{}{
+		registrationDecisionVar: "approve",
+	})
+	hook.engine.Shutdown()
 
 	decision, reason, err := hook.Evaluate(context.Background(), sampleInput())
-	require.NoError(t, err)
-	assert.Equal(t, DecisionApprove, decision)
+	require.Error(t, err)
+	assert.Equal(t, DecisionQuarantine, decision)
 	assert.Empty(t, reason)
 }
 
-// --- WorkflowApprovalHook: unknown decision value defaults to approve ---
+// The engine records a run as completed when a try step swallows the interruption of an
+// engine shutdown or of the workflow's own timeout.
+func TestWorkflowApprovalHook_SwallowedInterruption_Quarantines(t *testing.T) {
+	swallow := workflow.Step{
+		Name: "swallow",
+		Type: workflow.StepTypeTry,
+		Try: &workflow.TryConfig{
+			Try:   []workflow.Step{longDelayStep()},
+			Catch: []workflow.CatchBlock{{Steps: []workflow.Step{}}},
+		},
+	}
+	for _, tc := range []struct {
+		name      string
+		timeout   time.Duration
+		interrupt func(engine *workflow.Engine)
+		want      error
+	}{
+		{"engine shutdown", 0, (*workflow.Engine).Shutdown, context.Canceled},
+		{"workflow timeout", 200 * time.Millisecond, func(*workflow.Engine) {}, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook, configStore := newTestApprovalHook(t)
+			store := workflow.NewWorkflowStore(configStore, "test-tenant")
+			require.NoError(t, store.StoreWorkflow(context.Background(), &workflow.VersionedWorkflow{
+				Workflow: workflow.Workflow{
+					Name:      registrationWorkflowName,
+					Timeout:   tc.timeout,
+					Variables: map[string]interface{}{registrationDecisionVar: "approve"},
+					Steps:     []workflow.Step{swallow},
+				},
+				SemanticVersion: workflow.SemanticVersion{Major: 1},
+			}))
 
-func TestWorkflowApprovalHook_UnknownDecisionValue_Approves(t *testing.T) {
-	hook, configStore := newTestApprovalHook(t)
-	storeApprovalWorkflow(t, configStore, map[string]interface{}{
-		registrationDecisionVar: "unknown-policy",
-	})
+			results := evaluateInBackground(context.Background(), hook)
+			waitForApprovalStep(t, hook.engine)
+			tc.interrupt(hook.engine)
 
-	decision, _, err := hook.Evaluate(context.Background(), sampleInput())
-	require.NoError(t, err)
-	assert.Equal(t, DecisionApprove, decision)
+			result := awaitHookResult(t, results)
+			require.ErrorIs(t, result.err, tc.want)
+			assert.Equal(t, DecisionQuarantine, result.decision)
+			assert.Equal(t, workflow.StatusCompleted, onlyApprovalRun(t, hook.engine).GetStatus(),
+				"the engine must record this run as completed, or the test does not reach its case")
+		})
+	}
 }
 
-// --- WorkflowApprovalHook: context cancellation fails open ---
+// --- WorkflowApprovalHook: the stored workflow cannot be read ---
 
-// TestWorkflowApprovalHook_ContextCancelled_DefaultsToApprove verifies that context
-// cancellation results in the fail-open approve decision.  A cancelled context may
-// cause the workflow engine to return an error or the select to pick ctx.Done();
-// either way the hook falls back to approve to avoid blocking legitimate registrations.
-func TestWorkflowApprovalHook_ContextCancelled_DefaultsToApprove(t *testing.T) {
+func TestWorkflowApprovalHook_StoreReadFails_Quarantines(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "flatfile")
+	storageManager, err := interfaces.CreateOSSStorageManager(root, "file:registration-hook-store-read-fails?mode=memory")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, storageManager.Close()) })
+
+	logger := logging.NewNoopLogger()
+	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil)
+	hook := NewWorkflowApprovalHook(engine, storageManager.GetConfigStore(), logger)
+	require.NoError(t, os.RemoveAll(root))
+
+	decision, reason, err := hook.Evaluate(context.Background(), sampleInput())
+	require.Error(t, err)
+	assert.Equal(t, DecisionQuarantine, decision)
+	assert.Empty(t, reason)
+}
+
+// A version that is stored and cannot be parsed is not "no workflow stored".
+func TestWorkflowApprovalHook_StoredVersionUnparseable_Quarantines(t *testing.T) {
 	hook, configStore := newTestApprovalHook(t)
-	storeApprovalWorkflow(t, configStore, map[string]interface{}{
-		registrationDecisionVar: "reject", // would reject if context were healthy
-	})
+	require.NoError(t, configStore.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
+		Key: &cfgconfig.ConfigKey{
+			TenantID:  "test-tenant",
+			Namespace: workflow.WorkflowNamespace,
+			Name:      registrationWorkflowName,
+			Scope:     "1.0.0",
+		},
+		Data:   []byte("workflow: not-a-workflow-definition\n"),
+		Format: cfgconfig.ConfigFormatYAML,
+	}))
+
+	decision, reason, err := hook.Evaluate(context.Background(), sampleInput())
+	require.Error(t, err)
+	assert.Equal(t, DecisionQuarantine, decision)
+	assert.Empty(t, reason)
+}
+
+// --- WorkflowApprovalHook: request context cancellation ---
+
+func TestWorkflowApprovalHook_ContextCancelled_Quarantines(t *testing.T) {
+	// Each of these approves while the request context is live.
+	for name, variables := range map[string]map[string]interface{}{
+		"no workflow stored":    nil,
+		"policy accept":         {"policy": "accept"},
+		"variables say approve": {registrationDecisionVar: "approve"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hook, configStore := newTestApprovalHook(t)
+			if variables != nil {
+				storeApprovalWorkflow(t, configStore, variables)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			decision, reason, err := hook.Evaluate(ctx, sampleInput())
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, DecisionQuarantine, decision)
+			assert.Empty(t, reason)
+		})
+	}
+}
+
+func TestWorkflowApprovalHook_ContextCancelledDuringRun_Quarantines(t *testing.T) {
+	hook, configStore := newTestApprovalHook(t)
+	storeApprovalWorkflowWithStep(t, configStore, map[string]interface{}{
+		registrationDecisionVar: "approve",
+	}, longDelayStep())
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // pre-cancel the context
+	defer cancel()
+	results := evaluateInBackground(ctx, hook)
+	waitForApprovalStep(t, hook.engine)
+	cancel()
 
-	// With a cancelled context, the hook must not block and must fail open.
-	decision, _, _ := hook.Evaluate(ctx, sampleInput())
-	assert.Equal(t, DecisionApprove, decision,
-		"context cancellation must fail open (approve) to avoid blocking registrations")
+	result := awaitHookResult(t, results)
+	require.ErrorIs(t, result.err, context.Canceled)
+	assert.Equal(t, DecisionQuarantine, result.decision)
+	assert.Empty(t, result.reason)
 }
 
 // --- WorkflowApprovalHook: token metadata with expiry is handled ---
@@ -474,16 +704,28 @@ func TestWorkflowHandler_NewRegistrationApprovalHook_ReturnsHook(t *testing.T) {
 	assert.Equal(t, DecisionApprove, decision)
 }
 
-func TestWorkflowHandler_NewRegistrationApprovalHook_NilEngine_ReturnsDefault(t *testing.T) {
-	h := NewWorkflowHandler(nil, nil, nil, logging.NewNoopLogger())
+func TestWorkflowHandler_NewRegistrationApprovalHook_MissingDependency_Quarantines(t *testing.T) {
 	logger := logging.NewNoopLogger()
-	hook := h.NewRegistrationApprovalHook(logger)
-	require.NotNil(t, hook)
+	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil)
+	// This stored policy approves when the hook has an engine.
+	configStore := pkgtesting.SetupTestStorage(t).GetConfigStore()
+	storeApprovalWorkflow(t, configStore, map[string]interface{}{"policy": "accept"})
 
-	// nil engine → AlwaysApproveHook (always approve)
-	decision, _, err := hook.Evaluate(context.Background(), sampleInput())
-	require.NoError(t, err)
-	assert.Equal(t, DecisionApprove, decision)
+	for name, handler := range map[string]*WorkflowHandler{
+		"no engine":                 NewWorkflowHandler(nil, configStore, nil, logger),
+		"no config store":           NewWorkflowHandler(engine, nil, nil, logger),
+		"no engine or config store": NewWorkflowHandler(nil, nil, nil, logger),
+	} {
+		t.Run(name, func(t *testing.T) {
+			hook := handler.NewRegistrationApprovalHook(logger)
+			require.NotNil(t, hook)
+
+			decision, reason, err := hook.Evaluate(context.Background(), sampleInput())
+			require.Error(t, err)
+			assert.Equal(t, DecisionQuarantine, decision)
+			assert.Empty(t, reason)
+		})
+	}
 }
 
 // --- Handler integration: hook decisions reach handleRegister ---
