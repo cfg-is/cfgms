@@ -590,8 +590,9 @@ func RepairRequestFromProto(pb *transportpb.RepairRequest) types.RepairRequest {
 // the named behaviours of this build: FeatureLockedLibraryRun, because the
 // steward command handler of this build runs a person-signed library run while
 // locked, and FeaturePersonRunVerified, because it verifies a person's run
-// signature on a library script while unlocked (Epic #6900).
-func LocalCapabilities(stewardID string) types.StewardCapabilities {
+// signature on a library script while unlocked (Epic #6900). optional names the
+// features that depend on how the client is set up, and is added to them.
+func LocalCapabilities(stewardID string, optional ...string) types.StewardCapabilities {
 	nums := make([]int32, 0, len(protoToCommandType))
 	for pb := range protoToCommandType {
 		nums = append(nums, int32(pb))
@@ -601,7 +602,7 @@ func LocalCapabilities(stewardID string) types.StewardCapabilities {
 		StewardID:              stewardID,
 		CommandTypes:           nums,
 		SigningPayloadVersions: types.SupportedSigningPayloadVersions(),
-		Features:               []string{types.FeatureLockedLibraryRun, types.FeaturePersonRunVerified},
+		Features:               append([]string{types.FeatureLockedLibraryRun, types.FeaturePersonRunVerified}, optional...),
 	}
 }
 

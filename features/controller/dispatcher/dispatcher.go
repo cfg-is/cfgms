@@ -2161,7 +2161,7 @@ func (d *Dispatcher) handleCompletionEvent(ctx context.Context, event *controlpl
 	commandFailed := event.Type == controlplaneTypes.EventCommandFailed
 
 	deviceID, executionID, ok := d.completionIdentity(event)
-	if !ok {
+	if !ok || d.answersUnqueuedRemoval(event, deviceID, executionID) {
 		return nil
 	}
 
@@ -2346,6 +2346,16 @@ func (d *Dispatcher) completionIdentity(event *controlplaneTypes.Event) (deviceI
 		return "", "", false
 	}
 	return deviceID, executionID, true
+}
+
+// answersUnqueuedRemoval reports whether event names steward.remove as the command it
+// answers and that command never went through the queue: the removal service sends it and records it.
+func (d *Dispatcher) answersUnqueuedRemoval(event *controlplaneTypes.Event, deviceID, executionID string) bool {
+	if verb, _ := event.Details["verb"].(string); verb != "steward.remove" {
+		return false
+	}
+	active, err := d.queue.ActiveEntryState(deviceID, executionID)
+	return err == nil && active == ""
 }
 
 // completionState decides the completion state. A command_failed event is always

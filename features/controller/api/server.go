@@ -30,6 +30,7 @@ import (
 	clusterdeliverypb "github.com/cfgis/cfgms/api/proto/clusterdelivery"
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/config/rollback"
+	"github.com/cfgis/cfgms/features/controller/agentremoval"
 	"github.com/cfgis/cfgms/features/controller/changegate"
 	"github.com/cfgis/cfgms/features/controller/cluster"
 	"github.com/cfgis/cfgms/features/controller/commands"
@@ -65,6 +66,7 @@ import (
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	_ "github.com/cfgis/cfgms/pkg/secrets/providers/sops" // Auto-register SOPS provider
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/stewardremoval"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	blob "github.com/cfgis/cfgms/pkg/storage/interfaces/blob"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -281,9 +283,12 @@ type Server struct {
 	cliPresenceLodgeLimiter         *sourceRateLimiter                       // Issue #4287: per-source rate limit on cli-presence lodge
 	cliPresenceCollectLimiter       *sourceRateLimiter                       // Issue #4287: per-source rate limit on cli-presence collect
 	registrationRefreshLimiter      *sourceRateLimiter                       // Issue #4532: per-source rate limit on the registration-refresh handshake
+	stewardRemovalReportLimiter     *sourceRateLimiter                       // per-source rate limit on the report of an agent removal
 	stopCliPresenceSweep            chan struct{}                            // Issue #4287: signals the cli-presence expiry sweep to exit
 	cliPresenceSweepDone            chan struct{}                            // Issue #4287: closed when the cli-presence sweep goroutine exits
 	cliPresenceSweepLease           lease.SingletonJob                       // ADR-031 Decision 4: cluster-singleton claim for the cli-presence expiry sweep
+
+	agentRemovals *agentremoval.Service // removal of the agent from a steward's device; guarded by mu
 
 	// Listeners retained so Close can shut them regardless of whether their serve
 	// goroutine has reached Serve yet: http.Server.Shutdown closes only listeners
@@ -497,9 +502,11 @@ func New(
 		// because many stewards at one site share a NAT address and re-admit
 		// together after an outage; it bounds abuse, not a site's recovery.
 		registrationRefreshLimiter: newSourceRateLimiter(240, time.Minute),
-		stopCliPresenceSweep:       make(chan struct{}),
-		cliPresenceSweepDone:       make(chan struct{}),
-		cliPresenceSweepLease:      leases.cliPresence,
+		// A report refused by the budget (429) can be sent again.
+		stewardRemovalReportLimiter: newSourceRateLimiter(240, time.Minute),
+		stopCliPresenceSweep:        make(chan struct{}),
+		cliPresenceSweepDone:        make(chan struct{}),
+		cliPresenceSweepLease:       leases.cliPresence,
 		// Issue #4572: in-memory WebAuthn ceremony/throttle expiry sweep.
 		stopWebAuthnCeremonySweep: make(chan struct{}),
 		webAuthnCeremonySweepDone: make(chan struct{}),
@@ -988,6 +995,7 @@ func (s *Server) setupRouter() {
 	//   GET  /api/v1/public/steward-binaries/{version}/{platform}/{arch}
 	//   GET  /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}   (handler authenticates the steward by its mTLS certificate)
 	//   GET  /api/v1/public/launchers-authenticated/{version}/{platform}/{arch}   (handler authenticates the steward by its mTLS certificate)
+	//   POST /api/v1/public/steward-removal-report   (handler authenticates the steward by its mTLS certificate)
 
 	// Health check (no auth required) — liveness / object-presence.
 	s.router.HandleFunc("/api/v1/health", s.handleHealth).Methods("GET", "OPTIONS")
@@ -1148,6 +1156,13 @@ func (s *Server) setupRouter() {
 		"/api/v1/public/steward-revocation-manifest",
 		s.handleGetStewardRevocationManifest,
 	).Methods("GET")
+
+	// Report of a removal of the agent: the steward's own mTLS certificate authorizes
+	// it (handleStewardRemovalReport), so it is on the base router like the revocation
+	// manifest above, with its own per-source budget.
+	s.router.Handle(stewardremoval.ReportPath,
+		s.stewardRemovalReportLimiter.middleware(s.trustedProxies, http.HandlerFunc(s.handleStewardRemovalReport)),
+	).Methods("POST")
 
 	// Steward connection report (Issue #7531): a steward that cannot open its control
 	// connection says why, over HTTPS. Authenticated by the handler from
@@ -2419,6 +2434,7 @@ func (s *Server) SetRateCounterStore(store business.RateCounterStore) {
 		"cli-presence-lodge":         s.cliPresenceLodgeLimiter,
 		"cli-presence-collect":       s.cliPresenceCollectLimiter,
 		"registration-refresh":       s.registrationRefreshLimiter,
+		"steward-removal-report":     s.stewardRemovalReportLimiter,
 	} {
 		if limiter != nil {
 			limiter.useSharedCounter(routeName, store, s.logger)

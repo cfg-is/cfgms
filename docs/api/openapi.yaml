@@ -666,8 +666,10 @@ paths:
         the existing POST /operator-payload/sign/begin envelope (selector
         id:<steward id>), never from this endpoint. Nothing is queued. Requires
         steward:service-control for target_kind service and steward:process-control
-        for target_kind process, both at strong assurance (401 CFGMS-StepUp below
-        it). A steward outside the caller's tenant is a 404; a root-scoped caller
+        for target_kind process, and steward:decommission for target_kind steward,
+        all at strong assurance (401 CFGMS-StepUp below it). For target_kind steward
+        the action is remove, target_name is the steward ID in the path, and the
+        steward does not need to be connected. A steward outside the caller's tenant is a 404; a root-scoped caller
         without a tenant crossing gets the ADR-025 crossing challenge.
       operationId: prepareStewardAction
       tags:
@@ -684,13 +686,13 @@ paths:
               properties:
                 target_kind:
                   type: string
-                  enum: [service, process]
+                  enum: [service, process, steward]
                 target_name:
                   type: string
-                  description: Service name, or the decimal PID for a process
+                  description: Service name, the decimal PID for a process, or the steward ID
                 action:
                   type: string
-                  enum: [start, stop, restart, end, suspend, resume]
+                  enum: [start, stop, restart, end, suspend, resume, remove]
                 image:
                   type: string
                   description: Process image name the operator saw (process actions only)
@@ -1016,6 +1018,118 @@ paths:
           $ref: '#/components/responses/NotFound'
         '503':
           description: Cluster mode with no usable shared ceremony store
+
+  /stewards/{stewardId}/removal:
+    post:
+      summary: Request the removal of the agent from a device
+      description: >-
+        Takes a person's operator-signed envelope over steward.remove for this
+        steward, verifies it, then records the removal. The command is sent to a
+        connected steward at once and to any other one when it connects, and only to
+        a steward that declares the capability remote_removal_v1, which the steward of
+        this version does not. A locked steward gets it only at a request while it is
+        connected. A request
+        for a steward with an open removal joins it; one for a steward that is still
+        registered and holds a finished removal retires the steward and returns that
+        removal. One signature makes one request (its nonce is claimed). Requires
+        steward:decommission at strong assurance.
+      operationId: requestStewardRemoval
+      tags:
+        - Steward Actions
+      parameters:
+        - $ref: '#/components/parameters/stewardId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StewardRemovalRequest'
+      responses:
+        '202':
+          description: The removal
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/StewardRemoval'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: OPERATOR_SIGNATURE_REQUIRED or INVALID_SIGNATURE
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: STEWARD_RETIRED, REMOVAL_CONFLICT or REMOVAL_SIGNATURE_NONCE_USED
+        '429':
+          description: ACTION_BUDGET_EXCEEDED
+        '500':
+          description: INTERNAL_ERROR
+        '503':
+          description: SERVICE_UNAVAILABLE, MANIFEST_UNAVAILABLE or REMOVAL_RETIRE_FAILED
+
+  /public/steward-removal-report:
+    post:
+      summary: Report the outcome of a removal (removal job of a steward)
+      description: >-
+        Authorized by the steward's client certificate (mutual TLS); its common
+        name names the steward. For a finished removal the controller retires the
+        identity of a steward whose status still admits a connection. The body is at
+        most 16 KiB; its text limits are in bytes. The same report can be sent again
+        after a 5xx or 429 answer, and for a short time after a 401, 403 or 404;
+        any other 4xx than these, 408 and 425 is final.
+      operationId: reportStewardRemoval
+      tags:
+        - Steward Actions
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [execution_id, outcome]
+              properties:
+                execution_id:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{1,128}$'
+                outcome:
+                  type: string
+                  enum: [finished, failed]
+                reason:
+                  type: string
+                  maxLength: 1000
+                  description: Required for failed, absent for finished. At most 1000 bytes
+                left:
+                  type: array
+                  maxItems: 20
+                  items:
+                    type: string
+                    maxLength: 300
+                    description: At most 300 bytes
+      responses:
+        '204':
+          description: >-
+            The outcome is recorded, or the removal is finished already and a failed
+            report changes nothing
+        '400':
+          description: INVALID_REPORT
+        '401':
+          description: No client certificate
+        '403':
+          description: The certificate is revoked, or names no steward that may connect
+        '409':
+          description: UNKNOWN_REMOVAL; also for a cancelled removal
+        '429':
+          description: Over the per-source limit (plain text, Retry-After header)
+        '503':
+          description: >-
+            The report or the retirement could not be stored, the certificate could
+            not be checked, or the removal service is not available
 
   /stewards/{stewardId}/services/{name}/actions:
     post:
@@ -6945,6 +7059,93 @@ components:
               name: {type: string}
               endpoint_count: {type: integer, minimum: 0}
               tech_count: {type: integer, minimum: 0}
+    StewardRemovalRequest:
+      type: object
+      additionalProperties: false
+      required: [justification, nonce, expires_at, targets]
+      description: >-
+        The proof fields of StewardActionRequest. Exactly one of signature or
+        webauthn is required.
+      properties:
+        justification:
+          type: string
+          maxLength: 1024
+        nonce:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+          description: Not past, and no more than 5 minutes ahead
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: string
+          description: Exactly the steward id in the path
+        signature:
+          type: object
+          properties:
+            algorithm:
+              type: string
+            value:
+              type: string
+            public_key:
+              type: string
+        webauthn:
+          type: object
+          properties:
+            authenticator_data:
+              type: string
+              format: byte
+            client_data_json:
+              type: string
+              format: byte
+            signature:
+              type: string
+              format: byte
+            credential_id:
+              type: string
+              format: byte
+    StewardRemoval:
+      type: object
+      description: A requested removal of the agent from a device.
+      properties:
+        id:
+          type: string
+        state:
+          type: string
+          enum: [pending, waiting_signature, sent, started, finished, failed, cancelled]
+          description: >-
+            pending, waiting_signature, sent and started are open. An open removal
+            that a decommission, ban, retirement or tenant move ends is cancelled
+            when no command was ever sent and failed otherwise; a change of the
+            device identity cancels it. A failed removal may still become finished
+            by the device's report, while the steward's status still admits a
+            connection; a cancelled one takes no report.
+        requested_at:
+          type: string
+          format: date-time
+        requested_by:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        sent_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+        ended_at:
+          type: string
+          format: date-time
+        reason:
+          type: string
+        left:
+          type: array
+          items:
+            type: string
     StewardActionRequest:
       type: object
       required: [action, justification, nonce, expires_at, targets]
@@ -8524,6 +8725,8 @@ components:
             type: string
         compliance:
           $ref: '#/components/schemas/StewardCompliance'
+        removal:
+          $ref: '#/components/schemas/StewardRemoval'
     HealthReason:
       type: object
       properties:
