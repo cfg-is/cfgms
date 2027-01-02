@@ -105,7 +105,7 @@ const (
 // peerChecks checks the queries of other nodes. A question about many devices comes
 // as one request for each device with the same query, which is checked once.
 type peerChecks struct {
-	// check is osquerymodule.CheckQuery. Only tests change it.
+	// check is checkUnopened. Only tests change it.
 	check func(platform string, tables []string, sql string) (*osquerymodule.CheckedQuery, error)
 
 	mu   sync.Mutex
@@ -120,7 +120,7 @@ type peerCheck struct {
 }
 
 func newPeerChecks() *peerChecks {
-	return &peerChecks{check: osquerymodule.CheckQuery, kept: cache.NewCache(cache.CacheConfig{
+	return &peerChecks{check: checkUnopened, kept: cache.NewCache(cache.CacheConfig{
 		Name: "osquery-peer-checks", MaxRuntimeItems: maxPeerChecks, DefaultTTL: peerCheckLife, EvictionPolicy: cache.EvictionLRU,
 	})}
 }

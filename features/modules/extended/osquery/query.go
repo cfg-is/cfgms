@@ -13,7 +13,8 @@ const (
 	// incomplete entry is refused.
 	VerdictClosed Verdict = iota
 	// VerdictRisky marks a table that returns or does something sensitive, which
-	// the reason names. CheckQuery refuses it.
+	// the reason names. CheckQuery refuses it unless a person opened it for the
+	// query set of the caller.
 	VerdictRisky
 	// VerdictSafe marks a table that a set may hold.
 	VerdictSafe
@@ -39,7 +40,22 @@ type TableReview struct {
 	Number []string
 	// Accepted lists the steering columns a query over this table may name.
 	Accepted []string
+	// Paths marks a table whose path column osquery reads as a file pattern
+	// after LIKE. A query over it may hold only plain patterns.
+	Paths bool
+	// Opens marks a table that opens a path of the query without a look at the kind of
+	// file. check_opens.go has the rules for a query over it.
+	Opens openedFile
 }
+
+// openedFile says what a query may name in a table that opens any kind of file.
+type openedFile int
+
+const (
+	opensNothing openedFile = iota // the table has no such path
+	opensFile                      // a path that names no folder dev or proc
+	opensDisk                      // the same, or a disk in /dev
+)
 
 // CheckedQuery is a query that passed CheckQuery. Its fields are private, so a
 // query reaches the osquery binary only after the check.
@@ -48,6 +64,7 @@ type CheckedQuery struct {
 	platform string
 	sql      string
 	tables   []string
+	risky    []string // the tables that are risky on the platform
 }
 
 // Platform returns the platform the query was checked for.
@@ -58,6 +75,10 @@ func (q *CheckedQuery) SQL() string { return q.sql }
 
 // Tables returns the names of the tables the query uses, sorted.
 func (q *CheckedQuery) Tables() []string { return append([]string(nil), q.tables...) }
+
+// RiskyTables returns the tables of the query that are risky on the platform it
+// was checked for, sorted, or nil.
+func (q *CheckedQuery) RiskyTables() []string { return append([]string(nil), q.risky...) }
 
 // ErrQueryRefused is wrapped by every refusal of CheckQuery. The text of a
 // refusal is safe to show to the caller.

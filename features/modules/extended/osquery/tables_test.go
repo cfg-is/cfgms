@@ -114,6 +114,12 @@ func platformProblems(general, entry TableReview) []string {
 	if entry.Verdict == VerdictClosed {
 		return problems
 	}
+	if general.Paths && !entry.Paths {
+		problems = append(problems, "not marked for paths")
+	}
+	if general.Opens != opensNothing && entry.Opens != general.Opens {
+		problems = append(problems, "another mark for opened files")
+	}
 	for _, c := range general.NoName {
 		if !slices.Contains(entry.NoName, c) {
 			problems = append(problems, c+" may be named")
@@ -150,6 +156,8 @@ func TestPlatformEntriesAreOnlyStricter(t *testing.T) {
 		platformProblems(TableReview{Verdict: VerdictSafe, Number: []string{"pid"}}, TableReview{Verdict: VerdictSafe}))
 	assert.Equal(t, []string{"path may be named"},
 		platformProblems(TableReview{Verdict: VerdictSafe, NoName: []string{"path"}}, TableReview{Verdict: VerdictRisky}))
+	assert.Equal(t, []string{"not marked for paths"},
+		platformProblems(TableReview{Verdict: VerdictRisky, Paths: true}, TableReview{Verdict: VerdictRisky}))
 }
 
 func TestRiskyTables(t *testing.T) {
@@ -159,12 +167,13 @@ func TestRiskyTables(t *testing.T) {
 	assert.Contains(t, risky, "startup_items")
 	assert.Contains(t, SafeTables(), "startup_items")
 	assert.NotContains(t, risky, "curl")
-	assert.NotContains(t, risky, "programs")
+	assert.Contains(t, risky, "programs")
 	assert.NotContains(t, risky, "uptime")
 
 	assert.Equal(t, []string{"darwin", "linux"}, RiskyOn("File"))
 	assert.Equal(t, []string{"windows"}, RiskyOn("startup_items"))
 	assert.Equal(t, []string{"linux"}, RiskyOn("groups"))
+	assert.Equal(t, []string{"windows"}, RiskyOn("programs"))
 	assert.Equal(t, []string{"darwin", "linux", "windows"}, RiskyOn("ycloud_instance_metadata"))
 	assert.Empty(t, RiskyOn("curl"))
 	assert.Empty(t, RiskyOn("no_such_table"))
@@ -188,6 +197,7 @@ func TestSets(t *testing.T) {
 	assert.Contains(t, safe, "processes")
 	assert.NotContains(t, safe, "file")
 	assert.Len(t, safe, 198)
+	assert.Len(t, RiskyTables(), 65)
 
 	assert.Contains(t, TablesForPlatform("windows"), "services")
 	assert.NotContains(t, TablesForPlatform("linux"), "services")
