@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -823,6 +824,53 @@ func TestPSHost_ExistingFileIsNotReplaced(t *testing.T) {
 		require.NoError(t, err)
 		assert.NoFileExists(t, disk)
 	}
+}
+
+// hyperVDriveCmdlets stands in for the drive cmdlets of the Hyper-V module, which the
+// runner does not have. This Add-VMHardDiskDrive refuses a path that is connected to
+// any VM; the real one was seen to refuse a path that the same VM has.
+const hyperVDriveCmdlets = `
+$script:drives = @(
+    [pscustomobject]@{ VMName = 'web-01'; Path = 'C:\VMs\web-01.vhdx' }
+    [pscustomobject]@{ VMName = 'web-01'; Path = 'C:\VMs\SEED [1].vhdx' }
+    [pscustomobject]@{ VMName = 'web-02'; Path = 'C:\VMs\other.vhdx' }
+)
+function Get-VMHardDiskDrive { param($VMName) $script:drives | Where-Object { $_.VMName -eq $VMName } }
+function Remove-VMHardDiskDrive {
+    param([Parameter(Mandatory, ValueFromPipeline)]$Drive)
+    process { $script:drives = @($script:drives | Where-Object { -not [object]::ReferenceEquals($_, $Drive) }) }
+}
+function Add-VMHardDiskDrive {
+    param($VMName, $Path)
+    $there = $script:drives | Where-Object { $_.Path -eq $Path }
+    if ($there) { throw ('The disk is already connected to the virtual machine ' + $there.VMName) }
+    $script:drives += [pscustomobject]@{ VMName = $VMName; Path = $Path }
+}
+function Get-VMDvdDrive { param($VMName) Get-VMHardDiskDrive -VMName $VMName }
+function Remove-VMDvdDrive { param([Parameter(Mandatory, ValueFromPipeline)]$Drive) process { $Drive | Remove-VMHardDiskDrive } }
+function Add-VMDvdDrive { param($VMName, $Path) $script:drives += [pscustomobject]@{ VMName = $VMName; Path = $Path } }
+`
+
+// TestPSHost_AttachReplacesTheDriveOfAnEarlierTry runs the production functions in a
+// real PowerShell, with stand-ins for the Hyper-V cmdlets that they call.
+func TestPSHost_AttachReplacesTheDriveOfAnEarlierTry(t *testing.T) {
+	tr := newTestPSHost(t)
+	run := func(attach string) (string, error) {
+		return tr.runFresh(context.Background(), "AttachSeedDisk", hyperVDriveCmdlets+attach+`
+$script:drives | ForEach-Object { Write-Output ($_.VMName + '|' + $_.Path) }`, nil)
+	}
+	kept := []string{`web-01|C:\VMs\web-01.vhdx`, `web-02|C:\VMs\other.vhdx`}
+	for _, attach := range []string{
+		`Cfgms-AttachSeedDisk -Name 'web-01' -SeedPath 'C:\VMs\seed [1].vhdx'`,
+		`Cfgms-AttachDVD -Name 'web-01' -ISOPath 'C:\VMs\seed [1].vhdx'`,
+	} {
+		out, err := run(attach + "\n" + attach)
+		require.NoError(t, err, attach)
+		assert.Equal(t, append(slices.Clone(kept), `web-01|C:\VMs\seed [1].vhdx`), strings.Split(strings.ReplaceAll(strings.TrimSpace(out), "\r", ""), "\n"))
+	}
+	_, err := run(`Cfgms-AttachSeedDisk -Name 'web-01' -SeedPath 'C:\VMs\other.vhdx'`)
+	require.Error(t, err)
+	assert.Contains(t, strings.Join(strings.Fields(err.Error()), ""), "connectedtothevirtualmachineweb-02", "PowerShell can wrap the message")
 }
 
 // TestPreamble_PossibleOwnersFilterUsesStringCoercion guards the regression the

@@ -54,8 +54,8 @@ type hostFile struct {
 }
 
 type hostVM struct {
-	disks []string
-	state string
+	disks, dvds []string
+	state       string
 }
 
 // hostNode is the name of the diskHost in its cluster.
@@ -195,7 +195,15 @@ func (h *diskHost) run(verb string, args map[string]string) (string, error) {
 		}
 	case psAttachSeedDisk:
 		vm := h.vms[args["Name"]]
-		vm.disks = append(vm.disks, args["SeedPath"])
+		for name, other := range h.vms {
+			if other != vm && slices.Contains(other.disks, args["SeedPath"]) {
+				return "", fmt.Errorf("the disk is already connected to the virtual machine %q", name)
+			}
+		}
+		vm.disks = append(slices.DeleteFunc(vm.disks, func(d string) bool { return d == args["SeedPath"] }), args["SeedPath"])
+	case psAttachDVD:
+		vm := h.vms[args["Name"]]
+		vm.dvds = append(slices.DeleteFunc(vm.dvds, func(d string) bool { return d == args["ISOPath"] }), args["ISOPath"])
 	case psStartVM:
 		if h.fail[psStartVM] == nil {
 			h.startVM(args["Name"])

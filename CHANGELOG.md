@@ -726,6 +726,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Hyper-V module (Issue #7756): a VM whose first start failed, for example because the host had not
+  enough free memory, can start on a later try. Before, each later try for a cloud image or a Linux
+  ISO failed because the seed disk of the first one was still connected to the VM, and the reported
+  error was about the seed disk. A later try also adds no second DVD drive for the same ISO. A create
+  from `source` with a `vhd_path` that is the path of the VM's own seed disk is refused.
 - A steward run that a monitor event starts gives the module the same configuration, with the same
   values and types, as a normal run (Issue #7755). Such a run for a Hyper-V VM found no `memory_mb`,
   `cpu_count` and `generation` and failed, so a VM that somebody switched off stayed off until the
