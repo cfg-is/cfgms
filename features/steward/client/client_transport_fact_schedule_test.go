@@ -1174,6 +1174,45 @@ func TestFactSchedule_MonitorEventGivesOneSendAfterTheReconcile(t *testing.T) {
 	})
 }
 
+// The event of a virtual machine has no Details, and the read that follows it can give
+// a state that is behind the device. What was sent ends with the state at rest, with
+// no other event and no run.
+func TestFactSchedule_StateBehindTheMonitorEventIsSentWhenItShows(t *testing.T) {
+	const start = 1500 * time.Millisecond // the targeted reconcile and its signal
+	for name, tc := range map[string]struct {
+		shows time.Duration // when Get gives the final state
+		sends map[time.Duration]string
+	}{
+		"before the send of the event": {
+			shows: 4 * time.Second,
+			sends: map[time.Duration]string{start + 5*time.Second: "running"},
+		},
+		"after it, so the send limit holds": {
+			shows: 10 * time.Second,
+			sends: map[time.Duration]string{
+				start + 5*time.Second: "starting", start + 65*time.Second: "running",
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := startMonitored(t)
+				event := time.Now()
+
+				m.mod.setOwner("starting")
+				m.mod.changesCh <- modules.ChangeEvent{ResourceID: "res1", ChangeType: modules.ChangeTypeModified}
+				time.AfterFunc(tc.shows, func() { m.mod.setOwner("running") })
+
+				for _, at := range slices.Sorted(maps.Keys(tc.sends)) {
+					assertOwner(t, tc.sends[at], m.sentAt(t, event.Add(at)))
+				}
+				pass(time.Hour)
+				assert.Empty(t, sentDNA(m.hc))
+			})
+		})
+	}
+}
+
 // The event reports the drifted owner. The message must carry what the targeted
 // reconcile made of it.
 func TestFactSchedule_MonitorEventSendsTheCorrectedState(t *testing.T) {

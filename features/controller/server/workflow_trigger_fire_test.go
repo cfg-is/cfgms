@@ -53,11 +53,13 @@ func TestComposition_TriggerFireGoesThroughTheControllerCheck(t *testing.T) {
 	}
 	require.Equal(t, "fire-wiring-root", srv.tenantManager.RootTenantID(context.Background()))
 
-	ts := srv.storageManager.GetTriggerStore()
+	// The controller's own store, which encrypts the configuration. A configuration written
+	// past it is encrypted later, in the background.
+	ts := srv.triggerStore
 	require.NotNil(t, ts)
 	now := time.Now().UTC().Truncate(time.Second)
 	store := func(id, extra string) {
-		payload := fmt.Sprintf(`{"v":2,"trigger":{"id":%q,"name":%q,"type":"manual","workflow_name":"wf"%s}}`, id, id, extra)
+		payload := fmt.Sprintf(`{"v":2,"trigger":{"id":%q,"tenant_id":%q,"name":%q,"type":"manual","workflow_name":"wf"%s}}`, id, tenantID, id, extra)
 		require.NoError(t, ts.StoreTrigger(context.Background(), &business.TriggerRecord{
 			ID: id, TenantID: tenantID, Name: id, Type: "manual", Status: "active", WorkflowName: "wf",
 			CreatedAt: now, UpdatedAt: now, ConfigPayload: []byte(payload),

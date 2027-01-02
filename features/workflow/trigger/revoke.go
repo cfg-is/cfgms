@@ -221,7 +221,7 @@ func (tm *TriggerManagerImpl) auditRevocation(ctx context.Context, t *Trigger, o
 	tm.mutex.RUnlock()
 	ev := SetupAuditEvent{Action: "trigger.revoke", Trigger: t, Result: SetupAuditFailure, Reason: outcome}
 	if outcome == RevokeOutcomeRevoked {
-		ev.Result, ev.Reason = SetupAuditSuccess, StopReasonOwnerAccessRevoked
+		ev.Result, ev.Reason, ev.Settled = SetupAuditSuccess, StopReasonOwnerAccessRevoked, true
 	}
 	tm.recordSetupEvent(ctx, auditor, ev)
 }

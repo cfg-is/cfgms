@@ -46,6 +46,7 @@ package osquery
 import (
 	"context"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/cfgis/cfgms/features/modules/conformance"
@@ -91,6 +92,9 @@ func TestLiveWindows_CrossPlatformSchemaAssumption(t *testing.T) {
 				t.Fatalf("live Get(%q) against real Windows osquery binary: %v", kind, err)
 			}
 			got := state.AsMap()
+			if kind == "host:os" {
+				cols = append(slices.Clone(cols), "revision") // a column of the Windows table only
+			}
 			for _, col := range cols {
 				if _, ok := got[col]; !ok {
 					t.Errorf("live Windows osquery output for %q missing column %q — "+
