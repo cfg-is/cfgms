@@ -37,6 +37,9 @@ type diskHost struct {
 	freed      map[string]int
 	// offline is the start of the paths on a volume that is not there.
 	offline string
+	// roles holds the owner node of each VM that is a role of the host's cluster. A
+	// role that is added gets hostNode.
+	roles map[string]string
 	// before runs at the start of a verb, before it looks at anything.
 	before map[string]func()
 }
@@ -52,10 +55,13 @@ type hostVM struct {
 	state string
 }
 
+// hostNode is the name of the diskHost in its cluster.
+const hostNode = "node-a"
+
 func newDiskHost() *diskHost {
 	return &diskHost{
 		files: map[string]*hostFile{}, vms: map[string]*hostVM{}, freed: map[string]int{},
-		fail: map[string]error{}, failEarly: map[string]error{}, before: map[string]func(){},
+		roles: map[string]string{}, fail: map[string]error{}, failEarly: map[string]error{}, before: map[string]func(){},
 	}
 }
 
@@ -202,6 +208,15 @@ func (h *diskHost) run(verb string, args map[string]string) (string, error) {
 		return `{"error":""}`, nil
 	case psMoveVMStorage:
 		h.moveVM(args["Name"], args["Home"])
+	case psGetClusterOwnerNode:
+		return `{"owner":"` + hostNode + `"}`, nil
+	case psGetClusterResourceOwner:
+		out, err := json.Marshal(map[string]any{"owners": h.roles})
+		return string(out), err
+	case psAddClusterVMRole:
+		h.roles[args["VMName"]] = hostNode
+	case psRemoveClusterResource:
+		delete(h.roles, args["Name"])
 	}
 	return "", nil
 }

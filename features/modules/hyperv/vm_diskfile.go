@@ -671,6 +671,10 @@ func (m *hypervModule) followStorageMove(ctx context.Context, vmName string, des
 	oldStore := m.storeFor(&from)
 
 	record, err := oldStore.GetProvision(ctx, vmName)
+	if errors.Is(err, ErrProvisionNotFound) && current.HARole == nil {
+		oldStore = m.storeFor(nil) // ha_role was added during the move
+		record, err = oldStore.GetProvision(ctx, vmName)
+	}
 	if errors.Is(err, ErrProvisionNotFound) {
 		return nil
 	}
@@ -722,17 +726,69 @@ func createdByMove(s diskFileState, move *MoveRecord) bool {
 	return err == nil && created.After(move.StartedAt.Add(-time.Minute)) && created.Before(move.StartedAt.Add(moveStallTimeout))
 }
 
+// followHARole takes the record of a VM on this host from the host-local store to the
+// CSV, beside the disk, when ha_role was added to the declaration: the module looks
+// for it there from then on. It does so only until the VM has its cluster role. A
+// host-local record that is found later can be older than what the VM did since.
+//
+// A record that names another disk than the one the VM has is left where it is, for
+// followStorageMove. When another node has written the one on the CSV and it does not
+// name the VM's disk, both stay as they are. After ha_role was removed the record
+// stays on the CSV: another node can need it, and this host cannot always tell whether
+// the VM is still its own.
+func (m *hypervModule) followHARole(ctx context.Context, vmName string, desired, current *VMConfig) error {
+	at := *desired
+	at.VHDPath = current.VHDPath
+	if current.HARole != nil || !m.usesCSVStore(&at) {
+		return nil
+	}
+	from := m.storeFor(nil)
+	record, err := from.GetProvision(ctx, vmName)
+	if errors.Is(err, ErrProvisionNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("hyperv: read the host-local provisioning record of VM %q: %w", vmName, err)
+	}
+	if record.Disk != "" && !sameWindowsPath(record.Disk, current.VHDPath) {
+		return nil
+	}
+	return m.takeRecordToCSV(ctx, from, m.storeFor(&at), record, current.VHDPath)
+}
+
+// takeRecordToCSV moves the host-local record of a VM whose disk is at disk, unless
+// the record that is on the CSV already has to stay (see followHARole).
+func (m *hypervModule) takeRecordToCSV(ctx context.Context, from, to ProvisionStore, record *ProvisionRecord, disk string) error {
+	there, err := to.GetProvision(ctx, record.VMName)
+	switch {
+	case errors.Is(err, ErrProvisionNotFound):
+	case err != nil:
+		return fmt.Errorf("hyperv: read the provisioning record of VM %q: %w", record.VMName, err)
+	case sameWindowsPath(there.Disk, disk):
+		return dropProvisionRecord(ctx, from, record.VMName)
+	case record.Disk == "" || there.Node != m.nodeHostname:
+		return nil
+	}
+	return m.moveProvisionRecord(ctx, from, to, record)
+}
+
 // moveProvisionRecord stores record in to and removes it from from, unless both
 // are the same place.
 func (m *hypervModule) moveProvisionRecord(ctx context.Context, from, to ProvisionStore, record *ProvisionRecord) error {
 	if err := to.SetProvision(ctx, record); err != nil {
-		return fmt.Errorf("hyperv: record the moved disk of VM %q: %w", record.VMName, err)
+		return fmt.Errorf("hyperv: move the provisioning record of VM %q: %w", record.VMName, err)
 	}
 	if sameProvisionStore(from, to) {
 		return nil
 	}
-	if err := from.DeleteProvision(ctx, record.VMName); err != nil && !errors.Is(err, ErrProvisionNotFound) {
-		return fmt.Errorf("hyperv: remove the provisioning record at the old location of VM %q: %w", record.VMName, err)
+	return dropProvisionRecord(ctx, from, record.VMName)
+}
+
+// dropProvisionRecord removes the record of a VM from a store that is no longer the
+// place for it.
+func dropProvisionRecord(ctx context.Context, from ProvisionStore, vmName string) error {
+	if err := from.DeleteProvision(ctx, vmName); err != nil && !errors.Is(err, ErrProvisionNotFound) {
+		return fmt.Errorf("hyperv: remove the provisioning record at the old location of VM %q: %w", vmName, err)
 	}
 	return nil
 }

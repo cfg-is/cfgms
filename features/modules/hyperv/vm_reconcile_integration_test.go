@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -2163,6 +2164,257 @@ func TestRename_RecordBesideTheDisk(t *testing.T) {
 	rec, err := m.csvProvisionStore.GetProvision(ctx, "ha-vm-2")
 	require.NoError(t, err)
 	assert.Equal(t, old.VHDPath, rec.Disk)
+}
+
+// clusterDiskModule is a module on a host of a cluster, and the declaration of a VM
+// whose disk is on a CSV.
+func clusterDiskModule(t *testing.T, host *diskHost) (*hypervModule, func(haRole bool, changes map[string]interface{}) rawConfigState) {
+	t.Helper()
+	m := diskModule(t, host)
+	m.nodeHostname, m.clusterName, m.seedDir = hostNode, "lab-hv", `C:\cfgms\seed`
+	m.csvProvisionStore = NewMemProvisionStore()
+	return m, func(haRole bool, changes map[string]interface{}) rawConfigState {
+		all := map[string]interface{}{"vhd_path": csvVHDPath}
+		if haRole {
+			all["ha_role"] = map[string]interface{}{"cluster_name": "lab-hv"}
+		}
+		maps.Copy(all, changes)
+		return diskCases()[0].config(all)
+	}
+}
+
+// requireRecordOnlyOn asserts that the CSV (or else the host-local store) has the
+// record of the VM and the other place has none.
+func requireRecordOnlyOn(t *testing.T, m *hypervModule, name string, csv bool) *ProvisionRecord {
+	t.Helper()
+	used, other := m.csvProvisionStore, m.provisionStore
+	if !csv {
+		used, other = other, used
+	}
+	_, err := other.GetProvision(context.Background(), name)
+	require.ErrorIs(t, err, ErrProvisionNotFound)
+	rec, err := used.GetProvision(context.Background(), name)
+	require.NoError(t, err)
+	return rec
+}
+
+// TestHARoleAdded_RecordGoesToTheCSV: the record of a VM on a CSV is found after
+// ha_role was added, so a recreate still replaces the disk that it names.
+func TestHARoleAdded_RecordGoesToTheCSV(t *testing.T) {
+	for _, atOnce := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recreate at once=%v", atOnce), func(t *testing.T) {
+			host := newDiskHost()
+			m, config := clusterDiskModule(t, host)
+			require.NoError(t, setDiskVM(m, config(false, nil)))
+			requireRecordOnlyOn(t, m, diskVM, false)
+			if !atOnce {
+				require.NoError(t, setDiskVM(m, config(true, nil)))
+				assert.Equal(t, csvVHDPath, requireRecordOnlyOn(t, m, diskVM, true).Disk)
+				assert.Equal(t, hostNode, host.roles[diskVM])
+			}
+			made := host.files[strings.ToLower(csvVHDPath)]
+			require.NoError(t, setDiskVM(m, config(true, map[string]interface{}{"on_existing": "recreate"})))
+			assert.NotSame(t, made, host.files[strings.ToLower(csvVHDPath)], "the disk is a new one")
+			assert.Equal(t, ProvisionStateInstalling, requireRecordOnlyOn(t, m, diskVM, true).State)
+		})
+	}
+}
+
+// TestHARoleAdded_WithRename: ha_role and another name come in the same change.
+func TestHARoleAdded_WithRename(t *testing.T) {
+	ctx := context.Background()
+	host := newDiskHost()
+	m, config := clusterDiskModule(t, host)
+	require.NoError(t, setDiskVM(m, config(false, nil)))
+	renamed := config(true, map[string]interface{}{"name": "web-02", "old_name": diskVM})
+
+	local := m.provisionStore
+	m.provisionStore = brokenStore{ProvisionStore: local, get: errors.New("store failed")}
+	require.ErrorContains(t, m.Set(ctx, "vm:web-02", renamed), "store failed")
+	require.Contains(t, host.vms, diskVM, "the VM keeps the name that its record has")
+
+	m.provisionStore = local
+	require.NoError(t, m.Set(ctx, "vm:web-02", renamed))
+	assert.Equal(t, csvVHDPath, requireRecordOnlyOn(t, m, "web-02", true).Disk)
+	for _, store := range []ProvisionStore{m.provisionStore, m.csvProvisionStore} {
+		_, err := store.GetProvision(ctx, diskVM)
+		assert.ErrorIs(t, err, ErrProvisionNotFound)
+	}
+}
+
+// TestHARoleAdded_WithMoveToTheCSV: ha_role comes together with a place on the CSV.
+// The record goes along with the storage move, which names the disk at its new place.
+func TestHARoleAdded_WithMoveToTheCSV(t *testing.T) {
+	host := newDiskHost()
+	m, config := clusterDiskModule(t, host)
+	from := `C:\VMs\` + windowsFileName(csvVHDPath)
+	require.NoError(t, setDiskVM(m, config(false, map[string]interface{}{"vhd_path": from})))
+	require.NoError(t, setDiskVM(m, config(true, nil))) // starts the move
+	require.Equal(t, from, requireRecordOnlyOn(t, m, diskVM, false).Disk)
+	require.NoError(t, setDiskVM(m, config(true, map[string]interface{}{"on_existing": "recreate"})))
+	assert.Equal(t, csvVHDPath, requireRecordOnlyOn(t, m, diskVM, true).Disk)
+}
+
+// TestHARoleAdded_DuringAMove: the disk of a VM without ha_role goes from one CSV to
+// another, and ha_role is added before a converge cycle has seen the move complete.
+func TestHARoleAdded_DuringAMove(t *testing.T) {
+	const moved = `C:\ClusterStorage\CSV02\vol\ha-vm.vhdx`
+	host := newDiskHost()
+	m, config := clusterDiskModule(t, host)
+	require.NoError(t, setDiskVM(m, config(false, nil)))
+	to := map[string]interface{}{"vhd_path": moved}
+	require.NoError(t, setDiskVM(m, config(false, to))) // starts the move
+	require.NoError(t, setDiskVM(m, config(true, to)))
+	assert.Equal(t, moved, requireRecordOnlyOn(t, m, diskVM, true).Disk)
+	to["on_existing"] = "recreate"
+	require.NoError(t, setDiskVM(m, config(true, to)))
+}
+
+// TestHARoleRemoved_RecordStaysOnTheCSV: the other nodes still need the record, so
+// a recreate without ha_role finds none and keeps the VM and its disk.
+func TestHARoleRemoved_RecordStaysOnTheCSV(t *testing.T) {
+	host := newDiskHost()
+	m, config := clusterDiskModule(t, host)
+	require.NoError(t, setDiskVM(m, config(true, nil)))
+	host.forgetCalls()
+	requireRefused(t, setDiskVM(m, config(false, map[string]interface{}{"on_existing": "recreate"})), csvVHDPath)
+	requireNothingMade(t, host)
+	assert.Equal(t, "guest data", host.content(csvVHDPath))
+	requireRecordOnlyOn(t, m, diskVM, true)
+	require.NoError(t, setDiskVM(m, config(true, map[string]interface{}{"on_existing": "recreate"})))
+}
+
+// TestHARoleAdded_TwoRecords: when both places have a record, the one on the CSV
+// gives way only when this host wrote it and only the host-local one names the disk.
+func TestHARoleAdded_TwoRecords(t *testing.T) {
+	ctx := context.Background()
+	const other = `C:\ClusterStorage\CSV01\vol\other.vhdx`
+	cases := []struct {
+		name, local, csv string // the disk that each record names
+		node             string // of the record on the CSV
+		want             string
+		localStays       bool
+	}{
+		{"both name the disk", csvVHDPath, csvVHDPath, "node-b", "csv", false},
+		{"the one on the CSV names another disk", csvVHDPath, other, hostNode, "local", false},
+		{"the one on the CSV names no disk", csvVHDPath, "", hostNode, "local", false},
+		{"the one on the CSV is from another node", csvVHDPath, other, "node-b", "csv", true},
+		{"another node is at the start of a create", csvVHDPath, "", "node-b", "csv", true},
+		{"the host-local one names no disk", "", other, hostNode, "csv", true},
+		{"the host-local one names another disk", other, csvVHDPath, hostNode, "csv", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _ := clusterDiskModule(t, newDiskHost())
+			require.NoError(t, m.provisionStore.SetProvision(ctx, &ProvisionRecord{VMName: "ha-vm", CorrelationID: "local", Disk: tc.local}))
+			require.NoError(t, m.csvProvisionStore.SetProvision(ctx, &ProvisionRecord{VMName: "ha-vm", CorrelationID: "csv", Disk: tc.csv, Node: tc.node}))
+			if tc.want == "csv" { // it is not written again either
+				m.csvProvisionStore = brokenStore{ProvisionStore: m.csvProvisionStore, set: errors.New("store failed")}
+			}
+			current := haCSVSourceVM()
+			current.HARole = nil
+			require.NoError(t, m.followHARole(ctx, "ha-vm", haCSVSourceVM(), current))
+			rec, err := m.csvProvisionStore.GetProvision(ctx, "ha-vm")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, rec.CorrelationID)
+			_, err = m.provisionStore.GetProvision(ctx, "ha-vm")
+			assert.Equal(t, tc.localStays, err == nil)
+		})
+	}
+}
+
+// TestHARoleAdded_OldRecordOfAClusteredVM: a host-local record that is found when the
+// VM has its role already can tell of a failure that is long over. It does not stop
+// the VM.
+func TestHARoleAdded_OldRecordOfAClusteredVM(t *testing.T) {
+	host := newDiskHost()
+	m, config := clusterDiskModule(t, host)
+	require.NoError(t, setDiskVM(m, config(false, nil)))
+	rec := requireRecordOnlyOn(t, m, diskVM, false)
+	rec.State, rec.FailedFrom, rec.RetryCount = ProvisionStateFailed, ProvisionStateCreating, 99
+	require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+	host.roles[diskVM] = hostNode
+	host.vms[diskVM].state = "Off"
+	require.NoError(t, setDiskVM(m, config(true, nil)))
+	assert.Equal(t, "Running", host.vms[diskVM].state)
+
+	moved := map[string]interface{}{"vhd_path": `C:\ClusterStorage\CSV02\vol\ha-vm.vhdx`}
+	require.NoError(t, setDiskVM(m, config(true, moved))) // starts the move
+	require.NoError(t, setDiskVM(m, config(true, moved)))
+	requireRecordOnlyOn(t, m, diskVM, false)
+}
+
+// brokenStore is a store whose medium fails for some operations.
+type brokenStore struct {
+	ProvisionStore
+	get, set, del error
+}
+
+func (s brokenStore) GetProvision(ctx context.Context, name string) (*ProvisionRecord, error) {
+	if s.get != nil {
+		return nil, s.get
+	}
+	return s.ProvisionStore.GetProvision(ctx, name)
+}
+
+func (s brokenStore) SetProvision(ctx context.Context, record *ProvisionRecord) error {
+	if s.set != nil {
+		return s.set
+	}
+	return s.ProvisionStore.SetProvision(ctx, record)
+}
+
+func (s brokenStore) DeleteProvision(ctx context.Context, name string) error {
+	if s.del != nil {
+		return s.del
+	}
+	return s.ProvisionStore.DeleteProvision(ctx, name)
+}
+
+// TestHARoleAdded_StoreFails: when a store fails, the VM does not get its cluster
+// role and no record is lost. The next cycle goes on.
+func TestHARoleAdded_StoreFails(t *testing.T) {
+	broken := errors.New("store failed")
+	for name, fail := range map[string]func(m *hypervModule){
+		"host-local read":   func(m *hypervModule) { m.provisionStore = brokenStore{ProvisionStore: m.provisionStore, get: broken} },
+		"host-local delete": func(m *hypervModule) { m.provisionStore = brokenStore{ProvisionStore: m.provisionStore, del: broken} },
+		"CSV read": func(m *hypervModule) {
+			m.csvProvisionStore = brokenStore{ProvisionStore: m.csvProvisionStore, get: broken}
+		},
+		"CSV write": func(m *hypervModule) {
+			m.csvProvisionStore = brokenStore{ProvisionStore: m.csvProvisionStore, set: broken}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			host := newDiskHost()
+			m, config := clusterDiskModule(t, host)
+			require.NoError(t, setDiskVM(m, config(false, nil)))
+			local, csv := m.provisionStore, m.csvProvisionStore
+			fail(m)
+			require.ErrorIs(t, setDiskVM(m, config(true, nil)), broken)
+			assert.Empty(t, host.roles)
+			m.provisionStore, m.csvProvisionStore = local, csv
+			diskRecord(t, m, diskVM)
+			require.NoError(t, setDiskVM(m, config(true, nil)))
+			assert.Equal(t, csvVHDPath, requireRecordOnlyOn(t, m, diskVM, true).Disk)
+		})
+	}
+}
+
+// TestAbsent_ClearsTheHostLocalRecordToo: a VM that got its cluster role outside
+// CFGMS still has its record in the host-local store.
+func TestAbsent_ClearsTheHostLocalRecordToo(t *testing.T) {
+	ctx := context.Background()
+	host := newDiskHost()
+	m, config := clusterDiskModule(t, host)
+	require.NoError(t, setDiskVM(m, config(false, nil)))
+	host.roles[diskVM] = hostNode
+	require.NoError(t, m.csvProvisionStore.SetProvision(ctx, requireRecordOnlyOn(t, m, diskVM, false)))
+	require.NoError(t, setDiskVM(m, rawConfigState{m: map[string]interface{}{"name": diskVM, "state": "absent"}}))
+	for _, store := range []ProvisionStore{m.provisionStore, m.csvProvisionStore} {
+		_, err := store.GetProvision(ctx, diskVM)
+		assert.ErrorIs(t, err, ErrProvisionNotFound)
+	}
 }
 
 // TestSeed_OfAStartedVM: the seed disk holds no data of the guest, so a later

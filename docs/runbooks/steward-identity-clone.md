@@ -58,9 +58,25 @@ connects.
 
 1. Let the steward come back once (`cfg steward status <steward-id>` shows when it was last seen).
    When the certificate it uses was among the revoked ones, it is refused and asks for a new one
-   with its device key. When the refresh policy of the tenant queues that request, verify the
-   machine that sent it, then approve it with `cfg steward refresh approve`. Under the policy
-   `reject` the refresh is denied: set the policy to `require_approval` first.
+   with its device key. Wait about an hour for that request in `cfg steward refresh list`. The
+   list shows the start of the device ID; the page **Refresh requests** of the web UI shows the
+   hostname of the steward when it is known. Look for a request with the status `pending` that is
+   less than seven days old. Requests that have ended stay in the list: with another status, or as
+   `pending` when they are older. Verify the machine that sent the request, then approve it with
+   `cfg steward refresh approve`. The request can be in the list under every refresh policy of
+   the tenant, so look there before you change the policy.
+
+   Change the policy only when the list shows no such request, the steward has not connected, and
+   `cfg steward refresh policy get --tenant <tenant>` shows the mode `reject`, which denies a refresh:
+   - Note the mode and the maximum dormancy that the command shows.
+   - Run `cfg steward refresh policy set --mode require_approval --tenant <tenant>`. This holds for
+     every steward of the tenant: the refreshes of the others wait for a decision too.
+   - Wait for the request about an hour more. A steward whose refresh was denied asks again after
+     about an hour.
+   - When the request is in the list, set the policy back to the noted mode, and give
+     `--max-dormancy-days` again when a limit was set, because the command removes a limit that it
+     is not given. The request stays in the list. Approve it before it is seven days old: after
+     that the steward drops it and asks again.
 2. Repeat `cfg steward rotate-credentials <steward-id>`.
 3. If the device will not come back, or is to start again as a new steward, use
    `cfg steward decommission <steward-id>` instead. How to enroll the device again is in
@@ -81,10 +97,9 @@ then revokes the certificates that it knows and replaces the record, so that the
 succeed. When the command fails in this way again, the node that answers could not finish; its error
 log names the cause ([Records of steward certificates](../architecture/controller-operating-model.md#records-of-steward-certificates)).
 
-When the next run reports `STEWARD_CERTIFICATES_NOT_FOUND`, follow the steps above, also the one for
-the policy `reject`. Look at `cfg steward refresh list` under the policy `auto_accept` too: the
-refresh can wait there for your approval although the policy accepts it. Verify the machine that sent
-it before you approve it.
+When the next run reports `STEWARD_CERTIFICATES_NOT_FOUND`, follow the steps above. The refresh can
+then wait for your approval in `cfg steward refresh list` also when the policy is `auto_accept` or
+`reject`.
 
 **Limit for file-backed keys.** If the device key is stored in a file
 (`key_protection_level: file`), a copy that has the key can also file a refresh
@@ -136,11 +151,11 @@ every other case do not repeat the move, and bring the steward ID back to one ma
    the queued machine claimed under a steward ID of its own. That machine is then a separate
    steward, and steps 4 and 5 do not apply to it.
 3. A machine that holds the device key the record is bound to can now ask for a new
-   certificate. `cfg steward refresh list` shows the request, which waits for your decision,
-   unless the steward is locked meanwhile: a locked steward renews by the refresh policy of
-   the tenant. With `key_protection_level: file` a copy that has the key can ask too (see
-   the limit for file-backed keys in [Rotate and revoke](#rotate-and-revoke)). Verify the
-   machine that sent the request. Run `cfg steward refresh approve` only when it is the one
+   certificate. `cfg steward refresh list` shows the request as `pending` and less than seven
+   days old, and it waits for your decision, unless the steward is locked meanwhile: a locked
+   steward renews by the refresh policy of the tenant. With `key_protection_level: file` a copy
+   that has the key can ask too (see the limit for file-backed keys in
+   [Rotate and revoke](#rotate-and-revoke)). Verify the machine that sent the request. Run `cfg steward refresh approve` only when it is the one
    that should have the steward ID. Otherwise run `cfg steward refresh reject`.
 
    When the move reported that the record could not be bound to its previous device again,
