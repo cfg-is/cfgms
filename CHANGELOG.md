@@ -708,6 +708,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A steward run that a monitor event starts gives the module the same configuration, with the same
+  values and types, as a normal run (Issue #7755). Such a run for a Hyper-V VM found no `memory_mb`,
+  `cpu_count` and `generation` and failed, so a VM that somebody switched off stayed off until the
+  next normal run. A whole number of one million or more now reaches a module as an integer in
+  every run.
 - `cfgms-steward uninstall` on Windows accepts a steward service that is stopped and already
   marked for deletion, and `status` shows it as not installed (Epic #7516). `install` over such a
   service waits up to 30 seconds for Windows to remove it. A service that exists but cannot be

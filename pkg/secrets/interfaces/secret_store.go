@@ -160,7 +160,8 @@ type SecretRequest struct {
 	// expected one, is a lost race (ok is false). The version comes from a listing with
 	// SecretFilter.IncludeUnreadable. Only the SOPS provider honours it; a caller uses it only
 	// for a record that a listing marked Unreadable. Without it, the SOPS provider returns an
-	// error for such a record. Other writes ignore it.
+	// error for such a record. Other writes ignore it. The store judges with its own encryption
+	// key: a store that has another key than its peers replaces a record that they can read.
 	ReplaceUnreadable bool `json:"replace_unreadable,omitempty"`
 }
 

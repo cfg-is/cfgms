@@ -675,7 +675,8 @@ func (s *Server) updateCurrentStewardCertificate(ctx context.Context, stewardID 
 // replaceUnreadableEntry replaces the entry of stewardID when it cannot be decrypted or parsed. The
 // new one names no certificate and has the mark that the next refresh needs an approval. Its rotation
 // count is one more than the stored version, because a write raises the version by one and the count by
-// one at most: a refresh or rotation that is under way has noted a lower count. An entry that another node has replaced meanwhile stays as it is.
+// one at most: a refresh or rotation that is under way has noted a lower count. An entry that another
+// node has replaced meanwhile stays as it is.
 func (s *Server) replaceUnreadableEntry(ctx context.Context, stewardID string) error {
 	key := currentStewardCertificateKeyPrefix + stewardID
 	metas, err := s.listWithUnreadable(ctx, currentStewardCertificateSecretType, key)
@@ -1050,7 +1051,8 @@ func (r *stewardRevocationRun) recordedSerials(ctx context.Context) ([]string, e
 
 // replaceUnreadable replaces what this run could not read, after every known certificate is revoked:
 // a record by one made from the serial in its name, and the entry by one that names no certificate.
-// So the next action does not meet it again. A record whose name has no serial stays.
+// Once the new one is written, the next action does not meet it again. A record whose name has no
+// serial stays.
 func (r *stewardRevocationRun) replaceUnreadable(ctx context.Context) error {
 	if !r.replaceEntry && len(r.unreadableRecords) == 0 {
 		return nil

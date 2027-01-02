@@ -221,13 +221,36 @@ func TestListSecrets_IncludeUnreadable(t *testing.T) {
 	}
 }
 
+// conditionalConfigStore adapts the real flatfile ConfigStore to a backend with a conditional write
+// of its own (as the PostgreSQL backend has). It serves one caller at a time.
+type conditionalConfigStore struct {
+	cfgconfig.ConfigStore
+}
+
+func (s conditionalConfigStore) CompareAndSwapConfig(ctx context.Context, entry *cfgconfig.ConfigEntry, expected int64) (int64, bool, error) {
+	current, err := s.GetConfig(ctx, entry.Key)
+	if err != nil || current.Version != expected {
+		return 0, false, err
+	}
+	return expected + 1, true, s.StoreConfig(ctx, entry)
+}
+
 // TestCompareAndSwapSecret_ReplaceUnreadable verifies that the request replaces a record this store
 // cannot decrypt at the version a listing gave, and never one that it can.
 func TestCompareAndSwapSecret_ReplaceUnreadable(t *testing.T) {
+	t.Run("file lock", func(t *testing.T) { testReplaceUnreadable(t, false) })
+	t.Run("conditional write", func(t *testing.T) { testReplaceUnreadable(t, true) })
+}
+
+func testReplaceUnreadable(t *testing.T, conditional bool) {
+	t.Helper()
 	dataRoot := filepath.Join(t.TempDir(), "data")
 	store := newTestSOPSStore(t, dataRoot, writeTestKey(t, t.TempDir()))
 	other := newTestSOPSStore(t, dataRoot, writeTestKey(t, t.TempDir()))
 	ctx := context.Background()
+	if conditional {
+		store.conditionalStore = conditionalConfigStore{store.configStore}
+	}
 	const ref = "tenant-a/k1"
 	request := func(value string, replace bool) *secretsif.SecretRequest {
 		return &secretsif.SecretRequest{Key: "k1", Value: value, TenantID: "tenant-a", ReplaceUnreadable: replace}

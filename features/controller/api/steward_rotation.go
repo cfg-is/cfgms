@@ -63,8 +63,7 @@ type stewardRotation struct {
 // beginRotation counts a rotation of the steward of record in the steward's entry and then
 // archives the record. It leaves in record the state from just before. When it fails, the record
 // is not archived, unless the error says that its status could not be given back. An entry that
-// cannot be decrypted or parsed is replaced first. A rotation that begins after that revokes what
-// is known and then fails.
+// cannot be decrypted or parsed is replaced first. This rotation then revokes what is known and fails.
 func (s *Server) beginRotation(ctx context.Context, record *business.StewardRecord) (*stewardRotation, error) {
 	r := &stewardRotation{server: s, record: record}
 	err := r.count(ctx)
