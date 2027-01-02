@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/cfgis/cfgms/pkg/logging"
+	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -55,14 +56,48 @@ type stewardRotation struct {
 	server *Server
 	record *business.StewardRecord // as it was when this rotation was counted
 	number int                     // the count in the entry when this rotation started
+
+	entryReplaced bool // the entry could not be read at the start, so this rotation cannot succeed
 }
 
 // beginRotation counts a rotation of the steward of record in the steward's entry and then
 // archives the record. It leaves in record the state from just before. When it fails, the record
-// is not archived, unless the error says that its status could not be given back.
+// is not archived, unless the error says that its status could not be given back. An entry that
+// cannot be decrypted or parsed is replaced first. A rotation that begins after that revokes what
+// is known and then fails.
 func (s *Server) beginRotation(ctx context.Context, record *business.StewardRecord) (*stewardRotation, error) {
 	r := &stewardRotation{server: s, record: record}
-	err := r.update(ctx, func(entry *currentStewardCertificate) error {
+	err := r.count(ctx)
+	if errors.Is(err, secretsif.ErrSecretUndecryptable) {
+		r.entryReplaced = true
+		if err = r.replaceEntry(ctx); err == nil {
+			err = r.count(ctx)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := r.archive(ctx); err != nil {
+		if undoErr := r.giveBack(ctx); undoErr != nil {
+			err = errors.Join(err, errStatusNotGivenBack, undoErr)
+		}
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *stewardRotation) replaceEntry(ctx context.Context) error {
+	r.server.logger.Error("rotate credentials: the entry on the steward's current certificate cannot be read; it is replaced",
+		"steward_id", logging.SanitizeLogValue(r.record.ID))
+	ctx, cancel := context.WithTimeout(ctx, stewardCertificateStoreTimeout)
+	defer cancel()
+	return r.server.replaceUnreadableEntry(ctx, r.record.ID)
+}
+
+// count counts the rotation in the entry, when the status of the steward allows one.
+func (r *stewardRotation) count(ctx context.Context) error {
+	s, record := r.server, r.record
+	return r.update(ctx, func(entry *currentStewardCertificate) error {
 		current, err := s.stewardStore.GetSteward(ctx, record.ID)
 		if err != nil {
 			return err
@@ -79,16 +114,6 @@ func (s *Server) beginRotation(ctx context.Context, record *business.StewardReco
 		r.number = entry.Rotation
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	if err := r.archive(ctx); err != nil {
-		if undoErr := r.giveBack(ctx); undoErr != nil {
-			err = errors.Join(err, errStatusNotGivenBack, undoErr)
-		}
-		return nil, err
-	}
-	return r, nil
 }
 
 // archive moves the record to archived from every status that allows a rotation.
@@ -104,6 +129,7 @@ func (r *stewardRotation) archive(ctx context.Context) error {
 // again when the current certificate changed before the end. On an error the rotation is still open.
 func (r *stewardRotation) revoke(ctx context.Context) (StewardRevocation, error) {
 	run := r.server.newStewardRevocation(r.record.ID)
+	run.unreadable = r.entryReplaced
 	for range stewardRevocationPasses {
 		revocation, err := run.execute(ctx)
 		if err != nil {
@@ -156,8 +182,8 @@ func (s *Server) rotationCount(ctx context.Context, stewardID string) (int, erro
 	return entry.Rotation, err
 }
 
-// refreshNeedsApproval reports whether a rotation has ended with success and no approval has let
-// the steward in since.
+// refreshNeedsApproval reports whether the steward's entry has the mark that the next refresh needs
+// an approval.
 func (s *Server) refreshNeedsApproval(ctx context.Context, stewardID string) (bool, error) {
 	if s.secretStore == nil || !recordableStewardID(stewardID) {
 		return false, nil
@@ -177,7 +203,11 @@ func (r *stewardRotation) giveBack(ctx context.Context) error {
 	if entry.Rotation != r.number {
 		return errRotationOvertaken
 	}
-	if _, err := r.server.stewardStore.TransitionStewardStatus(ctx, r.record.ID, entry.StatusBefore, business.StewardStatusArchived); err != nil {
+	before := entry.StatusBefore
+	if before == "" {
+		before = r.record.Status // the entry was replaced since
+	}
+	if _, err := r.server.stewardStore.TransitionStewardStatus(ctx, r.record.ID, before, business.StewardStatusArchived); err != nil {
 		return err
 	}
 	succeeded := false

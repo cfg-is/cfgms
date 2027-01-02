@@ -154,6 +154,14 @@ type SecretRequest struct {
 	CreatedBy   string            `json:"created_by"`            // User/service creating the secret
 	TenantID    string            `json:"tenant_id"`             // Tenant ID for multi-tenancy
 	Description string            `json:"description,omitempty"` // Human-readable description
+
+	// ReplaceUnreadable lets CompareAndSwapSecret replace a record that cannot be decrypted or
+	// parsed, and nothing else: a record that can be read, or that has another version than the
+	// expected one, is a lost race (ok is false). The version comes from a listing with
+	// SecretFilter.IncludeUnreadable. Only the SOPS provider honours it; a caller uses it only
+	// for a record that a listing marked Unreadable. Without it, the SOPS provider returns an
+	// error for such a record. Other writes ignore it.
+	ReplaceUnreadable bool `json:"replace_unreadable,omitempty"`
 }
 
 // SecretMetadata represents metadata about a secret without the actual value
@@ -173,6 +181,10 @@ type SecretMetadata struct {
 	// Policy holds provider-level access policy metadata when available.
 	// Populated by providers that expose policy information (e.g. OpenBao mount policies).
 	Policy map[string]string `json:"policy,omitempty"`
+	// Unreadable marks a record that exists and cannot be decrypted or parsed. Only Key,
+	// TenantID, Version and Unreadable are set then. A listing returns such a record only when
+	// SecretFilter.IncludeUnreadable asks for it.
+	Unreadable bool `json:"unreadable,omitempty"`
 }
 
 // SecretVersion represents a historical version of a secret
@@ -193,8 +205,24 @@ type SecretFilter struct {
 	KeyPrefix      string            `json:"key_prefix,omitempty"`      // Filter by key prefix
 	CreatedBy      string            `json:"created_by,omitempty"`      // Filter by creator
 	IncludeExpired bool              `json:"include_expired,omitempty"` // Include expired secrets in results
-	Limit          int               `json:"limit,omitempty"`           // Maximum results to return
-	Offset         int               `json:"offset,omitempty"`          // Pagination offset
+	// IncludeUnreadable asks for the records that cannot be decrypted or parsed too, marked
+	// SecretMetadata.Unreadable. Their content is not known, so the Metadata, CreatedBy and
+	// expiry filters do not apply to them. A provider that cannot tell such records from absent
+	// ones returns an error. Without it a listing leaves them out. A provider that lists from an
+	// index without opening the secrets does not mark them.
+	IncludeUnreadable bool `json:"include_unreadable,omitempty"`
+	Limit             int  `json:"limit,omitempty"`  // Maximum results to return
+	Offset            int  `json:"offset,omitempty"` // Pagination offset
+}
+
+// MatchesMetadata reports whether metadata has every pair of the Metadata filter.
+func (f *SecretFilter) MatchesMetadata(metadata map[string]string) bool {
+	for k, v := range f.Metadata {
+		if metadata[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 // SecretType defines common secret types for standardization
