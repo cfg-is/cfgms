@@ -191,8 +191,8 @@ func (m *hypervModule) seedPathsOf(cfg *VMConfig, vmName string, existing *VMCon
 }
 
 // endedBeforeStart reports whether the state of the record is one of an attempt
-// that did not get to the start of its VM. The VM can have been started later: then
-// Made has no claim on its disk.
+// that did not get to the start of its VM. Somebody can have started the VM since:
+// the claim on its disk has ended then, or its stamp no longer fits.
 func endedBeforeStart(record *ProvisionRecord) bool {
 	return record.State == ProvisionStateAbsent || record.State == ProvisionStateCreating || failedDuringSeedPhase(record)
 }

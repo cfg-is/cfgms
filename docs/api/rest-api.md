@@ -1179,7 +1179,15 @@ Rotate, move, link, ban and the completion of a repair revoke in the same way, a
 | `previously_revoked_serials` | The serials that were revoked before this request |
 | `current_certificate` | `serials` of the steward's current certificate, and `state`: `revoked_now` when this request revoked at least one of them, `revoked_before` when all of them were revoked already. It has two serials when a newer certificate was issued than the one the steward last connected with |
 
-`409` `STEWARD_CERTIFICATES_NOT_FOUND` means that no certificate of the steward is known to be its current one. The certificates that are known have been revoked, and the message says how many. Repeat the request after the steward has come back online, or decommission the device when it is gone for good. A repair is completed by the steward, which gets a `500` instead; the steward stays locked.
+`409` `STEWARD_CERTIFICATES_NOT_FOUND` means that no certificate of the steward is known to be its current one. The certificates that are known have been revoked, and the message says how many. A node learns the current certificate when it issues one to the steward or accepts a connection from it. What to do next depends on the action:
+
+- **Rotate:** repeat the request after the steward has come back online, or got a new certificate through a refresh, which can wait for an approval; or decommission the device when it is gone for good.
+- **Move:** do not repeat it. The identity is moved; call `credentials/rotate` when the previous machine has connected again ([Move](#post-apiv1stewardsididentitymove)).
+- **Link of a locked copy:** the message names the step that failed. Repeat the request after the steward whose certificate is not known has connected once: the steward `{id}`, or the copy at the step that retires it. When that steward can never connect again, the link cannot be completed; ban the copy when it is still locked.
+- **Ban:** nothing. The ban is in force, and a second ban is refused because the steward is not locked any more.
+- **Repair:** the steward completes a repair and gets a `500` instead. It stays locked; request another repair after it has connected again.
+
+A record on the steward's certificates that the controller cannot decrypt or parse fails the revocation, like a store that does not answer: no action that finds one answers success. Unless the store fails as well, the certificates that are known are revoked all the same and the record is replaced, so that the next request does not meet it again; the exceptions are in [Records of steward certificates](../architecture/controller-operating-model.md#records-of-steward-certificates). Then repeat a rotate, a ban or a link, request another repair, and after a move call `credentials/rotate`.
 
 `503` `SERVICE_UNAVAILABLE` from rotate, move, link and ban also means that the node has started and is still recording the certificates of its own directory. Nothing has been changed; retry.
 
@@ -5064,14 +5072,32 @@ A tenant that was deleted or moved out of the subtree of the trigger's tenant ge
 copy names `trigger_id`, the trigger's tenant (`trigger_tenant`), the `owner`, and `in_scope`:
 `false` when the change took this tenant out of the scope, else `true`. It carries the
 trigger's name as its resource name and the person who acted as its acting user, and lists no
-other tenant. A refused action gets no copy, nor does an update or a claim that lost to a change
-made at the same time. A create is recorded before the trigger is stored:
-when it then cannot be stored or registered, a second `trigger.create` with the result `failure`
-says so, with the same copies. An update or a claim that was stored and then could not be
-recorded gets a `failure` record the same way; the `reason` under the trigger's tenant ends in
-`_not_undone` when the change stays. When the affected tenants cannot be read, a create, an
-update or a claim is refused (`audit_failed`); an enable, a disable, a revocation or a delete is
-made, and is recorded under the trigger's tenant and the affected tenants that could be read.
+other tenant. A denied action gets no copy, nor does an update or a claim that lost to a change
+made at the same time, or a revocation that was not made.
+
+These failures get a record with the result `failure` and a `reason`, with copies under the
+affected tenants:
+
+| Action | `reason` | What it means |
+|---|---|---|
+| create, update, claim | `audit_failed` | The change could not be recorded in full, so it was refused (`503`): it was not made, or it was undone |
+| create | `store_failed` | The trigger store did not confirm the new trigger, for example because its ID is taken. The new trigger was not stored, unless the store wrote it and only the answer was lost |
+| create | `register_failed` | The trigger could not be put into operation and was deleted again |
+| create, update, claim | `register_failed_not_undone`, `audit_failed_not_undone` (not for a create) | The change was stored, could then not be put into operation or recorded, and the store did not confirm the undo: take the change as made and look at the trigger |
+
+A create is recorded before the trigger is stored, so the `failure` can follow a
+`trigger.create` with the result `success`. Each copy of a `failure` names the `reason` too. It has
+`in_scope` only for the two reasons that end in `_not_undone`, and then for the changed scope,
+which is not the current one when the undo applied after all or the trigger was changed again. A
+copy without `in_scope` does not say whether the trigger's scope covers this tenant. The `owner` in
+a `failure` is the one the change asked for, so for a claim the person who tried it.
+
+A create, an update or a claim whose new scope cannot be read is denied before it is made. When
+the affected tenants cannot be read as the change is recorded, for example one that only the scope
+before it covered, it is refused with `audit_failed`, and the `failure` is recorded under the
+trigger's tenant and the affected tenants that could be read. An enable, a disable, a revocation
+or a delete is made all the same, and is recorded under the trigger's tenant and the affected
+tenants that could be read.
 
 The fire record is a read-modify-write of the stored trigger: it re-reads the record and
 writes back only `last_fire` (and, for a stop, `stopped` and the status) in the stored

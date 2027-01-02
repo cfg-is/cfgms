@@ -403,8 +403,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   VM's disk at `vhd_path` is replaced when the provisioning record names it, now also for an ISO
   source. A VM that an earlier build made has no disk in its record: a rebuild at the same
   `vhd_path` is refused, so use another path, and remove a seed disk file that the earlier build
-  left. When a VM that this build made is gone during its install, the create is refused while the
-  disk is there; before, the module waited with no error.
+  left. When a VM that this build made on this host is gone during its install, the create is
+  refused while the disk is there; before, the module waited with no error. The clean-up of the seed
+  disk still goes by its file name.
 - The configuration and reboot-window routes of a steward, the launcher rollout writes that name a
   steward and the rollback routes answer `500` when the recorded tenant of the steward cannot be
   read (Issue #7477). A write then stores, deletes and sends nothing.
@@ -719,6 +720,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A steward run that a monitor event starts gives the module the same configuration, with the same
+  values and types, as a normal run (Issue #7755). Such a run for a Hyper-V VM found no `memory_mb`,
+  `cpu_count` and `generation` and failed, so a VM that somebody switched off stayed off until the
+  next normal run. A whole number of one million or more now reaches a module as an integer in
+  every run.
 - `cfgms-steward uninstall` on Windows accepts a steward service that is stopped and already
   marked for deletion, and `status` shows it as not installed (Epic #7516). `install` over such a
   service waits up to 30 seconds for Windows to remove it. A service that exists but cannot be

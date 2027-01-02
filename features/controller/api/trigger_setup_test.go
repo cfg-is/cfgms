@@ -23,7 +23,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // Tenant tree of the set-up tests: root > {ts-msp-a > {ts-client-1 > ts-site-1,
@@ -77,30 +76,21 @@ func newTriggerSetupFixture(t *testing.T) *triggerSetupFixture {
 	credID := []byte("ts-publish-cred")
 	injectSignCredential(t, server, publisher, credID, pubKey, 0)
 
-	h, configStore := newTestWorkflowHandler(t)
+	sm := storageOf(t, server)
+	configStore := sm.GetConfigStore()
+	h := newWorkflowHandlerOn(configStore)
 	pub := &publishFixture{server: server, handler: h, username: publisher, priv: priv, credID: credID,
 		store: workflow.NewWorkflowStore(configStore, tsMSPA)}
 
-	sm := pkgtesting.SetupTestStorage(t)
-	approvals, err := NewContentApprovalStore(sm.GetConfigStore())
+	approvals, err := NewContentApprovalStore(configStore)
 	require.NoError(t, err)
 	server.SetContentApprovalStore(approvals)
-	server.SetPrivilegeStore(sm.GetConfigStore())
-	grants, err := NewAutomationGrantStore(sm.GetConfigStore(), server.secretStore)
+	server.SetPrivilegeStore(configStore)
+	grants, err := NewAutomationGrantStore(configStore, server.secretStore)
 	require.NoError(t, err)
 	server.SetAutomationGrantStore(grants)
-	// The server's own Close cleanup was registered before this storage, so it would run
-	// after the storage's temp dir is removed. Close it here first (cleanups run last in,
-	// first out); Close is once-guarded, so the later cleanup is a no-op.
-	t.Cleanup(func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Close(closeCtx); err != nil {
-			t.Errorf("server.Close: %v", err)
-		}
-	})
 
-	ts := pkgtesting.SetupTestStorage(t).GetTriggerStore()
+	ts := sm.GetTriggerStore()
 	require.NotNil(t, ts)
 	mgr := trigger.NewControllerTriggerManager(nil, &recordingWorkflowTrigger{})
 	mgr.SetPersistence(ts, server.secretStore)

@@ -421,15 +421,21 @@ names the file, and no VM, no seed disk and no cluster role is made. To go on, u
 another `vhd_path`, or move or remove the file by hand; the next convergence cycle
 then creates the VM. A seed disk file has to be moved or removed: with `seed_dir` set,
 its path does not depend on `vhd_path`. The create also leaves a file alone that
-appears after this first look, but what the create has made by then stays. When the volume of a path
-is not available, the create stops as well.
+appears after this first look, but what the create has made by then stays. When the
+volume of a path is not available, the create stops as well.
 
 So the create is also refused for:
 
 - a disk that `state: absent` has left. `state: absent` removes the VM and keeps its
   disk, so a new declaration at the same `vhd_path` is refused;
 - the disk of a VM that was started and then removed outside CFGMS, also during the
-  install.
+  install. An `ha_role` VM whose cluster role is still registered counts as one on
+  another host: the module makes nothing and reports no error.
+
+**Do not keep a file of your own at the seed disk path.** The seed disk can hold a join
+token, so its clean-up goes by the file name: when the install completes, on
+`state: absent`, and 24 hours after the last change of the provisioning record,
+whatever is at that path is deleted.
 
 Two kinds of files are replaced:
 
@@ -440,9 +446,10 @@ Two kinds of files are replaced:
   temporary file also the last write time and the size. A file that does not have
   these values is not replaced. When the module could not note them, for example
   because the steward stopped, the claim is good only for a file that was created
-  within two minutes and last written within ten minutes of it. The claim on the disk
-  ends before CFGMS starts the VM, when the module sees the VM running, and after a
-  storage move.
+  within two minutes and last written within ten minutes of it. (Windows can give a new
+  file the creation time of one that was just removed from its path; that time counts
+  too.) The claim on the disk ends before CFGMS starts the VM, when the module sees the
+  VM running, and after a storage move.
 - **The old disk, with `on_existing: recreate`**: the file at `vhd_path`, when the
   provisioning record names it and it is the first disk of the VM that is removed. Any
   other file that stops the create is found *before* the VM is removed. When a rebuild
@@ -547,7 +554,8 @@ a FAT32 volume labelled `CFGMS_SEED` created next to the VM's primary VHD
 - The seed VHDX works on **both Gen1 and Gen2** VMs (no floppy needed). For Gen2,
   the secure-boot template is selected by `os_family` (`MicrosoftWindows` for
   windows, `MicrosoftUEFICertificateAuthority` for linux); Gen1 has no secure boot.
-- The create replaces a file at the seed path only when it is this VM's own. See [An existing file at `vhd_path`](#an-existing-file-at-vhd_path).
+- The create replaces a file at the seed path only when it is this VM's own; the
+  clean-up of the seed goes by the file name. See [An existing file at `vhd_path`](#an-existing-file-at-vhd_path).
 - **The install ISO is never repacked or re-signed.** It is attached as-is from
   its host path. Repacking signed UEFI boot media breaks the boot chain.
 
