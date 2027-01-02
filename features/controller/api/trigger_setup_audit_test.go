@@ -29,18 +29,18 @@ type setupRecord struct {
 	reason  interface{}
 }
 
+// fixtureClientID matches a whole client or site tenant ID of the trigger fixtures. They all
+// begin with ts-client- or ts-site-; addClient requires it of the ones that a test adds.
+var fixtureClientID = regexp.MustCompile(`ts-(?:client|site)-[a-z0-9-]+`)
+
 // assertNamesNoOtherClient checks that e, an entry under tenantID, holds the ID of no other
-// client tenant of the fixture, also not inside a list ("a,b") or a pair ("a=reason"). An
-// ID is matched whole, because one client's ID can begin another's.
+// client or site tenant of the fixture, also not inside a list ("a,b") or a pair ("a=reason").
 func assertNamesNoOtherClient(t *testing.T, tenantID string, e *business.AuditEntry) {
 	t.Helper()
 	raw, err := json.Marshal(e)
 	require.NoError(t, err)
-	for _, other := range []string{scClient1, scClient2, scClient3, scClient9, tsSite1} {
-		if other != tenantID {
-			whole := regexp.MustCompile(`(^|[^a-z0-9-])` + regexp.QuoteMeta(other) + `($|[^a-z0-9-])`)
-			assert.NotRegexp(t, whole, string(raw), "%s's entry of %s names another client", tenantID, e.Action)
-		}
+	for _, id := range fixtureClientID.FindAllString(string(raw), -1) {
+		assert.Equal(t, tenantID, id, "%s's entry of %s names another client", tenantID, e.Action)
 	}
 }
 
