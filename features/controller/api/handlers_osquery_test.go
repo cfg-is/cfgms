@@ -84,7 +84,7 @@ func (d *partialOsqueryDispatcher) QuerySteward(_ context.Context, stewardID str
 // ---- Helpers ----------------------------------------------------------------
 
 // osqueryStrongPrincipal returns a Strong-assurance principal for testing the
-// AssuranceStrong + RequireUserPresence gates of osquery:execute.
+// AssuranceStrong gate of osquery:execute.
 func osqueryStrongPrincipal() *Principal {
 	return &Principal{
 		ID:            "cert-admin",
@@ -128,7 +128,7 @@ func TestRemovedOsqueryRoutesAnswer404(t *testing.T) {
 		{http.MethodPost, "/api/v1/osquery/query"},
 		{http.MethodGet, "/api/v1/osquery/catalog"},
 	} {
-		rec := routeCall(t, server, person, route.method, route.path, nil, "osquery:execute")
+		rec := routeCall(t, server, person, route.method, route.path, nil, "")
 		assert.Equal(t, http.StatusNotFound, rec.Code, "%s %s: %s", route.method, route.path, rec.Body.String())
 		assert.JSONEq(t, withoutTimestamp(t, unknownBody), withoutTimestamp(t, rec.Body.String()), route.path)
 
@@ -170,13 +170,35 @@ func TestFleetQuery_APIKeyRejectedAtTheRoute(t *testing.T) {
 	assert.Empty(t, auditEntriesByAction(t, server, fleetQuestionAction))
 }
 
-// osquery:execute needs a presence tap.
-func TestFleetQuery_NoPresenceToken(t *testing.T) {
-	server, person := fqServer(t, fqDevice("steward-1", asMSPA, "linux"))
-	rec := routeCall(t, server, person, http.MethodPost, "/api/v1/query", uptimeOfAll(), "")
+// A strong session asks a question and a raw query with no X-Presence-Token.
+func TestFleetQuery_StrongSessionIsAnsweredWithoutATap(t *testing.T) {
+	server, _ := rawServer(t, "fq-no-tap", []string{"uptime"}, fqDevice("steward-1", asMSPA, "linux"))
+	askingKinds(t, server, asMSPA, "fq-no-tap-kinds", 200, "uptime")
+	person := fqPerson(t, server, "fq-no-tap-both", asMSPA, "role-fq-no-tap", "fq-no-tap-kinds")
+	server.SetOsqueryDispatcher(&stubOsqueryDispatcher{rows: []map[string]string{{"days": "1", "hours": "2"}}})
 
-	assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
-	assert.Contains(t, rec.Header().Get("WWW-Authenticate"), "presence")
+	for _, q := range []struct {
+		path string
+		body any
+	}{
+		{"/api/v1/query", uptimeOfAll()},
+		{"/api/v1/query/raw", rawBySelector(rawUptime)},
+	} {
+		got := answered(t, routeCall(t, server, person, http.MethodPost, q.path, q.body, ""))
+		assert.Equal(t, map[string]string{"steward-1": "answered"}, got.outcomes(), q.path)
+	}
+}
+
+// A session below strong gets the step-up challenge for sign-in strength only.
+func TestFleetQuery_BelowStrongGetsStepUpWithoutPresence(t *testing.T) {
+	server, person := fqServer(t, fqDevice("steward-1", asMSPA, "linux"))
+	person.Assurance, person.CertSerial = session.AssuranceBasic, ""
+
+	for _, path := range []string{"/api/v1/query", "/api/v1/query/raw"} {
+		rec := routeCall(t, server, person, http.MethodPost, path, uptimeOfAll(), "")
+		require.Equal(t, http.StatusUnauthorized, rec.Code, "%s: %s", path, rec.Body.String())
+		assert.Equal(t, `CFGMS-StepUp realm="cfgms", required="strong"`, rec.Header().Get("WWW-Authenticate"), path)
+	}
 	assert.Empty(t, auditEntriesByAction(t, server, fleetQuestionAction))
 }
 

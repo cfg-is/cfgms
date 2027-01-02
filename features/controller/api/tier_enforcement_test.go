@@ -117,6 +117,7 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/stewards/test-steward-id/processes/4242/actions", "steward:process-control"},   // Issue #4628
 	{"POST", "/api/v1/reports/custom-templates", "report:manage"},                                    // Issue #5686: custom template writes
 	{"DELETE", "/api/v1/stewards/test-steward-id", "steward:decommission"},
+	{"POST", "/api/v1/stewards/test-steward-id/removal", "steward:decommission"},
 	{"POST", "/api/v1/accounts", "account:create"},
 	{"PUT", "/api/v1/accounts/test-user", "account:update"}, // Issue #3126: update permissions/disabled (Tier-3: can disable accounts)
 	{"DELETE", "/api/v1/accounts/test-user", "account:delete"},
@@ -162,8 +163,8 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/accounts/test-user/certs/bind", "cert-binding:bind"},
 	{"POST", "/api/v1/accounts/test-user/certs/revoke/testserial", "cert-binding:revoke"},
 	{"POST", "/api/v1/accounts/test-user/certs/rotate/testserial", "cert-binding:rotate"},
-	// A question about the fleet, and a raw query (Issue #3569, #6542) — a query may reach
-	// sensitive host state; RequireUserPresence mirrors module:approve/module:reject.
+	// A question about the fleet, and a raw query (Issue #3569, #6542): a strong session,
+	// no presence tap.
 	{"POST", "/api/v1/query", "osquery:execute"},
 	{"POST", "/api/v1/query/raw", "osquery:execute"},
 	// osquery:list-catalog (Issue #5449) is intentionally absent: a read of the names of

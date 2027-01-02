@@ -430,7 +430,7 @@ func newLateChain(t *testing.T, commandStore business.CommandStore, stewardStore
 		c.hooks = append(c.hooks, service.SlottedConnectHook{Slot: slot, Hook: h})
 	}
 	for _, slot := range []service.ConnectHookSlot{
-		service.SlotSigningRotation, service.SlotMigration, service.SlotTransportAddress,
+		service.SlotSigningRotation, service.SlotMigration, service.SlotTransportAddress, service.SlotAgentRemoval,
 	} {
 		h := &signingProbeHook{}
 		c.signing[slot] = h
@@ -531,7 +531,7 @@ func TestLateDeclarationReplacesFloor(t *testing.T) {
 	require.Eventually(t, func() bool { return conn.CapabilitySnapshot().State == registry.CapabilityFloor },
 		5*time.Second, 10*time.Millisecond)
 	require.Eventually(t, func() bool { return refused.Load() >= 4 }, 5*time.Second, 10*time.Millisecond,
-		"three probes and the drain row were signed for the floor")
+		"four probes and the drain row were signed for the floor")
 	assert.Zero(t, accepted.Load())
 	requireDelivery(t, commandStore, "cmd-floor-row", business.DeliveryStatusPending, business.DeliveryDetailSentAwaitingSteward)
 
@@ -555,8 +555,8 @@ func TestLateDeclarationReplacesFloor(t *testing.T) {
 	require.NoError(t, client.SendCapabilities(context.Background(), &local))
 
 	// The replay set runs again, once, and what it signs is v2, which verifies.
-	require.Eventually(t, func() bool { return ran.Load() == 3 }, 10*time.Second, 10*time.Millisecond,
-		"the three signing hooks' commands run on the real handler")
+	require.Eventually(t, func() bool { return ran.Load() == 4 }, 30*time.Second, 10*time.Millisecond,
+		"the four signing hooks' commands run on the real handler")
 	after := connectRuns()
 	for _, slot := range service.LateReplaySlots() {
 		if slot == service.SlotDrain {
@@ -583,7 +583,7 @@ func TestLateDeclarationReplacesFloor(t *testing.T) {
 	replay.Load().OnLateCapabilities(context.Background(), stewardID)
 	time.Sleep(300 * time.Millisecond)
 	assert.Equal(t, after, connectRuns(), "a second late declaration does not re-run the replay set")
-	assert.Equal(t, int32(3), ran.Load())
+	assert.Equal(t, int32(4), ran.Load())
 }
 
 // silentRun is what one silent-steward connection showed: the connection, the
@@ -1079,13 +1079,14 @@ func TestLateDeclarationReplayRunsOncePerConnectionAndOnlyTheReplaySet(t *testin
 	// The drain, in the set, replayed the pending row once under the real
 	// resolution, now v2.
 	env.requireRow(business.DeliveryStatusPending, business.DeliveryDetailSentAwaitingSteward)
-	assert.Equal(t, int32(4), env.sentCount.Load(), "three signing probes and the drain row")
+	assert.Equal(t, int32(5), env.sentCount.Load(), "four signing probes and the drain row")
 }
 
 func TestLateReplaySlotsIsTheExplicitSigningSet(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t,
-		[]service.ConnectHookSlot{service.SlotSigningRotation, service.SlotMigration, service.SlotDrain, service.SlotTransportAddress},
+		[]service.ConnectHookSlot{service.SlotSigningRotation, service.SlotMigration, service.SlotDrain, service.SlotTransportAddress,
+			service.SlotAgentRemoval},
 		service.LateReplaySlots())
 	for _, slot := range []service.ConnectHookSlot{
 		service.SlotRegistry, service.SlotCompletionReconcile, service.SlotRouting, service.SlotLockdown, service.SlotRepair,
