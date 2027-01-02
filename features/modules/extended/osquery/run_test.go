@@ -618,8 +618,9 @@ func TestRun_StartFailure(t *testing.T) {
 // The queries of this package pass the same check as every other query, on each
 // platform.
 func TestProductQueriesPassTheCheck(t *testing.T) {
-	for kind, sql := range kindToQuery {
+	for kind := range kindToQuery {
 		for _, platform := range []string{"linux", "darwin", "windows"} {
+			sql, _ := factQuery(platform, kind)
 			q, err := CheckQuery(platform, SafeTables(), sql)
 			if err != nil {
 				t.Errorf("%s on %s: %v", kind, platform, err)

@@ -1492,6 +1492,14 @@ For Windows the `software` list holds the programs installed for the whole machi
 programs installed for one user only are not included. A device whose platform is not known is
 treated as a live one and is `not_available`.
 
+For Windows the kind `os` has the name with the edition, for example `Windows 11 Pro`, and a `version` that ends in the
+update revision, for example `10.0.26200.6584`. It ends in the build when the device could not read the revision. A
+steward of an older version reports Windows 11 as `Windows 10` and no revision. `greater` and `less` do not decide
+for a version without the revision where the filter has a revision of the same build: the row counts in `not_compared`. Each update changes the version; to
+find a release of Windows, compare `build`, and `name` too where a client and a server share the build. A raw query on
+the osquery table `os_version` of Windows 11 gives another name, such as `Microsoft Windows 11 Pro`, and the
+version without the revision, such as `10.0.26200`. The revision is in the column `revision`.
+
 `raw` is `true` when a query set of the caller that allows raw queries has at least one table
 to read in its own tenant. A raw query also needs the permission `osquery:execute`.
 `raw_tables` are the tables of those sets, and `[]` when `raw` is `false`. `platforms` are
@@ -5035,11 +5043,27 @@ gets its own `trigger.fire` naming only `trigger_id`, the trigger's tenant,
 These copies also carry the trigger's name as their resource name and the owner as the
 acting user; the name is free text its owner writes, so do not put another client's name in
 the name of a trigger that runs across clients.
-The set-up copy under a tenant a `tenants` scope names says only that the tenant is in
-that trigger's scope (`trigger_id`, the trigger's tenant, the owner). Each dropped tenant also gets a
-denied `trigger.fire` under the trigger's tenant only, naming `tenant` and `reason`; nothing
-is filed under a tenant that was dropped. Runs missed while a trigger did not fire are
-never replayed.
+Each dropped tenant also gets a denied `trigger.fire` under the trigger's tenant only, naming
+`tenant` and `reason`; nothing is filed under a tenant that was dropped. Runs missed while a
+trigger did not fire are never replayed.
+
+Each set-up action (`trigger.create`, `trigger.update`, `trigger.claim`, `trigger.enable`,
+`trigger.disable`, `trigger.revoke`, `trigger.delete`) is audited in full under the trigger's
+tenant. An action that was made also gets a copy under each other tenant it affects: every tenant a
+`tenants` scope names, or for `clients` every direct child tenant at that moment, suspended ones
+included, and for an update or a claim also each tenant that only the scope before it covered.
+A tenant that was deleted or moved out of the subtree of the trigger's tenant gets none. The
+copy names `trigger_id`, the trigger's tenant (`trigger_tenant`), the `owner`, and `in_scope`:
+`false` when the change took this tenant out of the scope, else `true`. It carries the
+trigger's name as its resource name and the person who acted as its acting user, and lists no
+other tenant. A refused action gets no copy, nor does an update or a claim that lost to a change
+made at the same time. A create is recorded before the trigger is stored:
+when it then cannot be stored or registered, a second `trigger.create` with the result `failure`
+says so, with the same copies. An update or a claim that was stored and then could not be
+recorded gets a `failure` record the same way; the `reason` under the trigger's tenant ends in
+`_not_undone` when the change stays. When the affected tenants cannot be read, a create, an
+update or a claim is refused (`audit_failed`); an enable, a disable, a revocation or a delete is
+made, and is recorded under the trigger's tenant and the affected tenants that could be read.
 
 The fire record is a read-modify-write of the stored trigger: it re-reads the record and
 writes back only `last_fire` (and, for a stop, `stopped` and the status) in the stored
@@ -7841,8 +7865,9 @@ revocation record), `publications_revoked`, `revoked_count`, `revoke_failed_coun
 listed) and `revoke_incomplete`. An `account.set_up_revoked` event has the result
 `failure` unless the set-up revocation record was stored and nothing was left unrevoked.
 Each trigger revoked is audited as `trigger.revoke` under the
-trigger's own tenant, naming the administrator; a trigger that could not be revoked is
-audited as a `trigger.revoke` failure.
+trigger's own tenant, naming the administrator, with a copy under each other
+tenant its scope covers (**Audit** under [Workflow Triggers](#workflow-triggers)); a trigger
+that could not be revoked is audited as a `trigger.revoke` failure.
 
 #### POST /api/v1/accounts/{username}/revoke-set-up
 

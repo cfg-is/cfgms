@@ -182,25 +182,6 @@ func openCurrentVersionKey() (registry.Key, error) {
 	return key, nil
 }
 
-// readWindowsVersion sets windows_caption, windows_build_number and
-// windows_version (for example "10.0.19045").
-func readWindowsVersion(key registry.Key, attributes map[string]string) error {
-	product, _, productErr := key.GetStringValue("ProductName")
-	if productErr == nil {
-		attributes["windows_caption"] = product
-	}
-	build, _, buildErr := key.GetStringValue("CurrentBuildNumber")
-	if buildErr == nil {
-		attributes["windows_build_number"] = build
-	}
-	major, _, majorErr := key.GetIntegerValue("CurrentMajorVersionNumber")
-	minor, _, minorErr := key.GetIntegerValue("CurrentMinorVersionNumber")
-	if majorErr == nil && minorErr == nil && buildErr == nil {
-		attributes["windows_version"] = fmt.Sprintf("%d.%d.%s", major, minor, build)
-	}
-	return errors.Join(productErr, buildErr, majorErr, minorErr)
-}
-
 // collectOSVersion reads Windows version information directly from the registry.
 // Replaces wmic os and PowerShell Get-CimInstance calls.
 func (w *WindowsSoftwareCollector) collectOSVersion(attributes map[string]string) {
