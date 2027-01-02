@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -101,18 +102,31 @@ type ExecutorConfig struct {
 	ModuleRuntime        *moduleruntime.ModuleRuntime
 	ModuleTrustMode      config.ModuleTrustMode
 	AdditionalPublishers []string
+
+	// ObserveLoader is the loader of the observe sweep, which runs module
+	// processes of its own. When set, a required module that only the sweep uses
+	// and that does not start is reported too.
+	ObserveLoader ModuleStarter
+}
+
+// ModuleStarter starts the module name if its owner was asked for it before and
+// no process of the installed version runs, and returns why it does not start.
+// It is satisfied by *factory.ModuleFactory.
+type ModuleStarter interface {
+	StartUsedModule(name string) error
 }
 
 // Executor applies configurations using the unified Get→Compare→Set→Verify workflow.
 // It serves both standalone mode (direct ExecuteConfiguration calls) and controller
 // mode (ApplyConfiguration with raw config bytes in, ConfigStatusReport out).
 type Executor struct {
-	factory    *factory.ModuleFactory
-	comparator *stewardtesting.StateComparator
-	config     config.ErrorHandlingConfig
-	tenantID   string
-	stewardID  string
-	logger     logging.Logger
+	factory       *factory.ModuleFactory
+	observeLoader ModuleStarter
+	comparator    *stewardtesting.StateComparator
+	config        config.ErrorHandlingConfig
+	tenantID      string
+	stewardID     string
+	logger        logging.Logger
 
 	// mu protects driftHandler and driftMode. Both can be written after construction
 	// (controller delivers new cfg, tests replace the handler) while ExecuteResource
@@ -144,6 +158,9 @@ type Executor struct {
 	// via ExecutorConfig.ModuleDNASnapshot so it survives executor re-init on
 	// reconnect; NewExecutor allocates a private one when none is supplied.
 	moduleDNA *ModuleDNASnapshot
+
+	// closed is set for good by Close; a closed executor starts no monitor.
+	closed atomic.Bool
 
 	// Monitor engine fields (Issue #2435). Protected by monitorMu except where noted.
 	monitorFields
@@ -203,6 +220,7 @@ func NewExecutor(cfg *ExecutorConfig) (*Executor, error) {
 
 	return &Executor{
 		factory:           f,
+		observeLoader:     cfg.ObserveLoader,
 		comparator:        comp,
 		config:            errCfg,
 		tenantID:          cfg.TenantID,
@@ -277,6 +295,29 @@ func (e *Executor) ForgetConfiguration() {
 	e.mu.Unlock()
 }
 
+// ReplaceModule runs swap, which replaces the installed files of the bundle
+// module name, while the executor runs no process of it. See
+// factory.ModuleFactory.ReplaceModule.
+func (e *Executor) ReplaceModule(ctx context.Context, name string, swap func() error) error {
+	return e.factory.ReplaceModule(ctx, name, swap)
+}
+
+// TakeOverModuleUse makes the modules that the replaced executor used count as
+// used by e, so that one that does not start is reported before its next use.
+func (e *Executor) TakeOverModuleUse(replaced *Executor) {
+	e.factory.TakeOverUse(replaced.factory)
+}
+
+// Close stops the module monitors and every module process of the executor.
+// After it the executor starts no monitor and no module process, also for an
+// apply that is still running. See factory.ModuleFactory.Close for the wait on
+// running module calls.
+func (e *Executor) Close(ctx context.Context) {
+	e.closed.Store(true)
+	e.stopMonitorEngine()
+	e.factory.Close(ctx)
+}
+
 // ExecuteConfiguration executes the complete configuration for all resources.
 func (e *Executor) ExecuteConfiguration(ctx context.Context, cfg config.StewardConfig) ExecutionReport {
 	return e.executeConfiguration(ctx, cfg, nil)
@@ -316,7 +357,7 @@ func (e *Executor) executeConfiguration(ctx context.Context, cfg config.StewardC
 					Error:        failedModules[bundleName],
 				}
 			} else {
-				result = e.ExecuteResource(ctx, resource)
+				result = e.executeInPass(ctx, resource)
 			}
 			report.ResourceResults = append(report.ResourceResults, result)
 
@@ -1028,11 +1069,32 @@ func (e *Executor) ensureRequiredModules(ctx context.Context, required []steward
 			e.logger.Warn("Ignoring required module without publisher/name form", "module", logging.SanitizeLogValue(rm.Name))
 			continue
 		}
-		if failure := e.ensureRequiredModule(ctx, installer, installed[name], publisher, name, rm.Version); failure != "" {
+		failure := e.ensureRequiredModule(ctx, installer, installed[name], publisher, name, rm.Version)
+		if failure == "" {
+			failure = e.moduleStartFailure(name)
+		}
+		if failure != "" {
 			failed[name] = failure
 		}
 	}
 	return failed
+}
+
+// moduleStartFailure returns why the installed version of a module that is in use does not
+// start, or "". A module is in use when this executor, the one it replaced or the observe
+// loader was asked for it. A module that nothing has used is not started: some bundles
+// hold no module process.
+func (e *Executor) moduleStartFailure(name string) string {
+	err := e.factory.StartUsedModule(name)
+	if err == nil && e.observeLoader != nil {
+		err = e.observeLoader.StartUsedModule(name)
+	}
+	if err == nil {
+		return ""
+	}
+	label, reason := logging.SanitizeLogValue(name), logging.SanitizeLogValue(err.Error())
+	e.logger.Warn("Required module does not start", "module", label, "error", reason)
+	return fmt.Sprintf("required module %s is installed and does not start: %s", label, reason)
 }
 
 // ensureRequiredModule pulls one module unless installed, the bundle present under its name

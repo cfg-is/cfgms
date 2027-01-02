@@ -23,7 +23,7 @@ hold execution closed. See the actual entry-path guards in `cmd/steward/main.go`
 2. **Load cfg** — Find and parse the `hostname.cfg` file (local file, or last-known cfg from controller)
 3. **Discover modules** — Scan module paths and register available modules. Modules referenced in the cfg are loaded on-demand during convergence (not validated at startup)
 4. **Initial convergence** — Evaluate every resource in the cfg immediately (apply or monitor, depending on `drift_mode` received from the controller)
-5. **Start convergence schedule** — Begin the compliance re-check loop at the interval defined by `converge_interval` in the cfg (default: 30 minutes). DNA is collected as part of each convergence run (not a separate startup step)
+5. **Start convergence schedule** — Begin the compliance re-check loop at the interval defined by `converge_interval` in the cfg (default: 30 minutes). A connected steward reads its DNA at the end of each convergence run and when it connects, and sends it when a fragment changed (see [the clock of the stored facts](#the-clock-of-the-stored-facts))
 6. **Connect to controller** (if configured) — Attempt a gRPC-over-QUIC transport connection. If the network or controller is not yet reachable, the steward marks itself `degraded` and retries in the background with exponential backoff (5 s → 5 min). The process continues running during the retry period. No `depend=` / delayed-start service ordering is required or relied upon.
 
 #### Health states during startup
@@ -181,8 +181,8 @@ The operator decides which machine is the original; each action leaves the stewa
 | Action | Command | Record afterwards |
 |--------|---------|-------------------|
 | Split | `cfg registration approve <pending-id>` | Original unchanged; the copy is a new steward with its own ID. |
-| Removal | `cfg registration deny <pending-id>` (plus `cfg steward rotate-credentials` if the original's credentials may be stolen) | Original unchanged; after rotate it is `archived` and every certificate for the ID is revoked. |
-| Move | `cfg steward move-identity <steward-id> --to <pending-id>` | Same ID, `DeviceID`/`IdentityKeyPub`/`KeyProtectionLevel` of the queued machine, provenance baseline cleared; old certificates revoked. |
+| Removal | `cfg registration deny <pending-id>` (plus `cfg steward rotate-credentials` if the original's credentials may be stolen) | Original unchanged; after rotate it is `archived` and every certificate that is known for the ID is revoked. |
+| Move | `cfg steward move-identity <steward-id> --to <pending-id>` | Same ID, `DeviceID`/`IdentityKeyPub`/`KeyProtectionLevel` of the queued machine, provenance baseline cleared; the old certificates that are known are revoked. What a failed step means is in the [runbook](../runbooks/steward-identity-clone.md#move). |
 
 After a rotate the approved machine finds its stored certificate refused, runs the re-admission handshake with its device key (ADR-011 Amendment 1) and waits for `cfg steward refresh approve`. The approval also replaces the steward's signing certificates with the controller's current one (not when a scheduled renewal of an expired certificate collects it), so the same steps recover a steward that missed two or more signing certificate rotations ([Offline Steward Recovery](../security/certificate-rotation.md#offline-steward-recovery)). With a file-backed device key a copy holding the key can also file a request, so approve only after checking the machine; hardware-backed keys remove that case.
 
@@ -192,7 +192,7 @@ A base image captured from an enrolled machine would copy the device key, client
 certificate and steward ID into every clone. For planned cloning, run
 `cfgms-steward prepare-image` on the source machine before capture: it stops the
 service and removes the enrolled identity (device key, identity file,
-pending/re-admission state and issued credential), keeping the binary, the service
+clone marker, pending/re-admission state and issued credential), keeping the binary, the service
 definition with its registration token, and the install-pinned trust anchor. The
 first start of each clone finds no stored identity, generates a new device key and
 enrolls through the normal registration and approval flow as a distinct device. See
@@ -260,7 +260,7 @@ Each convergence tick is classified as **Tier-1** or **Tier-2**. Both tiers enfo
 
 **Tier-2 observe sweep sequence:**
 
-1. The steward reports its current baseline DNA to the controller as an `EventObserveSweepRequest`.
+1. After it has read the DNA of the run, and has sent it when a fragment changed, the steward reports its current baseline DNA to the controller as an `EventObserveSweepRequest`.
 2. The controller resolves which observe modules apply to this device (matching `observe_when` predicates against the reported DNA) and responds with `CommandObserveModules` carrying the resolved `{name, kind}` specs.
 3. For each spec, the steward loads the module via the existing signed/trust-verified pull path, invokes its `Get()` read-only, and collects the resulting fragments.
 4. Observe-module fragments are merged into the existing DNA fragment set via `Assembler.Assemble`, then committed through `setCurrentDNAFragments` — **the same emission path used by declared-resource convergence** (ADR-024 Amendment 1 §2; no new channel). Module authority always preempts observe-only host-fact fragments for the same kind (ADR-016).
@@ -517,7 +517,7 @@ Modules **should, when possible, implement the `Monitor` interface** to watch fo
 
 Some resources don't have a feasible event-source (no OS-level watcher, no vendor API hook); those modules fall back to the scheduled re-check interval (`steward.converge_interval`). Event-driven Monitor support is preferred and should be added where the underlying platform permits it.
 
-The convergence runtime now wires `Monitor` automatically: on cfg load it calls `Monitor(ctx, resourceID, desired)` for every module that implements the interface, fans in the `Changes()` channels, and on each `ChangeEvent` runs a targeted `ExecuteResource` for the changed `resourceID` (treating the event as a hint — actual state is re-read via `module.Get()` and desired state comes from the cfg, never from `event.Details`).
+The convergence runtime now wires `Monitor` automatically: on cfg load it calls `Monitor(ctx, resourceID, desired)` for every module that implements the interface, fans in the `Changes()` channels, and on each `ChangeEvent` runs a targeted `ExecuteResource` for the changed `resourceID` (treating the event as a hint — actual state is re-read via `module.Get()` and desired state comes from the cfg, never from `event.Details`). That run passes the module the same resource configuration, with the same values and types, as a run over the whole cfg. The steward writes a delivered cfg, and the configuration it sends to a module process, with `modules.MarshalConfigYAML`, because `yaml.Marshal` changes some texts of more than one line.
 
 ### Monitor Resilience
 
@@ -526,8 +526,9 @@ The Monitor consumer is hardened against event storms, slow modules, and concurr
 | Property | Behaviour |
 |----------|-----------|
 | **Debounce** | Duplicate events for the same `resourceID` within a 1.5 s window are coalesced into a single `ExecuteResource` call. The first event starts a timer; subsequent events within the window are dropped. |
-| **Bounded queue + shed-to-poll** | The fan-in channel has a fixed capacity of 64 events. When full, incoming events are dropped with a `Warn` log entry (`"Monitor event queue full, event shed to scheduled poll"`). The scheduled `convergenceLoop` continues at its normal interval and will correct any resources whose events were shed. |
-| **DNA refresh on change** | After a targeted reconcile that calls `Set` (i.e. `ChangesApplied = true`), the steward re-collects the DNA snapshot immediately. The module DNA in the refreshed snapshot carries the resource's state as read after `Set` (the read that verifies the change), not the state read before it. Every apply that calls `Set` (a targeted reconcile, a `sync_config` apply or a scheduled convergence pass) records that post-`Set` read as the resource's steady-state module DNA, also when verification finds remaining drift; if the verification read itself fails, the entry keeps the state read before `Set` until the resource is read again. Change-event details reported by a module's monitor overlay the same keys, as described under [Monitored module resource state](#monitored-module-resource-state--flat-attributes-and-cluster-fragments). The refreshed hash is available on the next heartbeat without waiting for the next scheduled convergence tick. |
+| **Follow-up reads** | An event without details (a `hyperv` virtual machine) only says that the resource changed. A monitored resource is read again 5, 20 and 45 seconds after the last such event, also when the queue shed the event. A read that gives the recorded state does nothing more: a drift that was handled in that state is not reported again, and a change that failed in it is not tried again. Another state leads to a targeted reconcile as after an event, but a failure of it does not count towards the limit of **Bounded reconcile retry** below; a resource that gets no targeted reconcile (declared absent, or failed too often) only has its state recorded. The reads are done one at a time and after the first reads that are due, and reads of one resource that are due together are done as one, so they come later on a host where many machines change at once. After these three there are no more, also for a resource that never comes to rest. A restart of the monitors (a new configuration) keeps them for a resource that is still declared. They are in memory: a restart of the service loses them, and so does a new client in the same process, for example after a new device key. |
+| **Bounded queue + shed-to-poll** | The fan-in channel has a fixed capacity of 64 events. When full, incoming events are dropped with a `Warn` log entry (`"Monitor event queue full, event shed to scheduled poll"`). The scheduled `convergenceLoop` continues at its normal interval and will correct any resources whose events were shed; for an event without details a follow-up read normally does so earlier. |
+| **DNA after a targeted reconcile** | After a targeted reconcile that calls `Set` (i.e. `ChangesApplied = true`), the module DNA of the resource holds its state as read after `Set` (the read that verifies the change), not the state read before it. Every apply that calls `Set` (a targeted reconcile, a `sync_config` apply or a scheduled convergence pass) records that post-`Set` read as the resource's steady-state module DNA, also when verification finds remaining drift; if the verification read itself fails, the entry keeps the state read before `Set` until the resource is read again. Change-event details reported by a module's monitor overlay the same keys. They do so until a targeted reconcile that they led to has changed the resource with `Set`, or until a later pass over the whole configuration has read the resource: then the state that was read shows, with the keys that only the event has. A targeted reconcile without a successful `Set` leaves the event's values, because a module can still report the state before the change so soon after the event. See [Monitored module resource state](#monitored-module-resource-state--flat-attributes-and-cluster-fragments). A connected steward sends the new state, and puts it in the DNA hash of the heartbeat, normally a few seconds after the event (see [monitor events between two runs](#the-clock-of-the-stored-facts)). A standalone steward collects its DNA again at once. |
 | **Clean shutdown** | `Stop()` closes the shutdown channel (stopping all pending debounce timers), waits for fan-in and event-loop goroutines to exit via `WaitGroup`, then calls `Close()` on each active monitor before unloading modules. No `Set` call can run after `Close()`. |
 | **Never create for declared-absent** (Issue #3876) | A targeted reconcile never dispatches at all for a resource whose retained desired state is literally `state: absent` — there is nothing to converge toward, and the create path is exactly what must never run for it. Deletion of such a resource is left to the next scheduled convergence pass, which reads current (non-stale) config. |
 | **Bounded reconcile retry** (Issue #3876) | A targeted reconcile that fails (`StatusFailed`, `StatusTimeout`, or `StatusRetryExhausted`) five times in a row for the same `resourceID` stops retrying and logs once explaining why — instead of retrying on every subsequent re-signal indefinitely. The count resets whenever `StartMonitors` rebuilds its resource set, so pushing a corrected config is a sufficient recovery; no steward service restart is needed. |
@@ -556,11 +557,11 @@ Measured end-to-end on a live Hyper-V host (Windows Server 2025) against the `hy
 | **Reaction latency — correction** | < 5 s (reconcile applies `Start-VM` once the drift is visible) | ~0.9 s |
 | Teardown | `Close()` joins the reader goroutine; no goroutine leak (`goleak`) | clean (0 leaked goroutines) |
 
-**ps-host state-propagation caveat.** The Hyper-V Event Log signal fires within milliseconds of an out-of-band VM power-state change, but the persistent ps-host PowerShell session's `Get-VM` lags the true VM state by several seconds (≈5 s observed) after such a change — VMMS state propagation to that long-lived session. Because a single out-of-band change is debounced into **one** targeted reconcile, a reconcile whose `Get` runs before propagation reads the stale prior state and no-ops, dropping the correction until the next scheduled convergence tick. The production debounce (1.5 s) does not fully cover the observed lag. Operators relying on sub-tick event-driven correction of Hyper-V VM state should be aware that the *correction* (not the detection) can be delayed to the scheduled `converge_interval` when the propagation lag exceeds the debounce window; the scheduled poll is the guaranteed backstop. Tightening this (e.g. a fresh-CIM query in the ps-host `Cfgms-GetVM` verb, or a short reconcile retry when a change event finds no drift) is tracked as a follow-up.
+**A read soon after an event can be behind (`ps-host`).** The Event Log signal arrives within milliseconds of a power-state change of a virtual machine, but `Get-VM` in the persistent PowerShell session can still give the state before the change, for about 5 seconds as observed in Issue #2115, or a state on the way, such as `starting` for a machine whose event says that it has started. Whether the session or the Hyper-V management service is behind is not known. The targeted reconcile runs 1.5 seconds after the *first* event, so after a quick off and on it can read right after the second one. The steward therefore reads the machine again 5, 20 and 45 seconds after its last event (**Follow-up reads** in [Monitor Resilience](#monitor-resilience)). When such a read gives another state than the one recorded, a targeted reconcile follows, so a correction that the first read missed is made then (with `drift_mode: monitor` it is reported), and a connected steward sends the new state within the [send limit](#the-clock-of-the-stored-facts). What is left for the next scheduled pass: a state that first shows more than 45 seconds after the last event, and one that shows before that when every read after it fails.
 
 ## Self-Awareness
 
-The steward continuously knows about itself. This information is collected independently of the convergence loop.
+The steward knows about itself. What it reads after each convergence run, and what it reads at other times, is described below.
 
 ### DNA (Digital Native Attributes)
 
@@ -581,11 +582,66 @@ Fragments are sourced by class:
 > Issue #3331; all controller consumers now project attributes from `DNA.Fragments` via
 > `service.FlattenDNAFragments`.
 
-**Prefix-allowlisted keys.** The partition step admits a `host:*` attribute either by exact key or, where a key family is dynamic, by a declared prefix (`fragmentSpec.prefixes`). Matching keys are selected in sorted order, so a fragment hash changes only when its keys or values change. `host:os` carries the prefix `windows_feature.`: every Windows steward reports each enabled optional feature as `windows_feature.<Name>` = `enabled` on every DNA collection, where `<Name>` is the WMI `Name` of `Win32_OptionalFeature` with `InstallState` 1 (for example `windows_feature.Microsoft-Hyper-V`, `windows_feature.DirectoryServices-DomainController`, `windows_feature.DNS-Server-Full-Role`). On Server SKUs, roles such as AD DS, DNS and Hyper-V appear as optional features. The list is not truncated. If the query fails or times out (30 s limit), no `windows_feature.*` key is emitted for that collection. A role selector matches one with `dna.windows_feature.Microsoft-Hyper-V:enabled`. Feature collection runs in the background software pass, not the baseline fast path, and is absent on the osquery source path, which builds `host:os` from osquery state.
+**Prefix-allowlisted keys.** The partition step admits a `host:*` attribute either by exact key or, where a key family is dynamic, by a declared prefix (`fragmentSpec.prefixes`). Matching keys are selected in sorted order, so a fragment hash changes only when its keys or values change. `host:os` carries the prefix `windows_feature.`: every Windows steward reports each enabled optional feature as `windows_feature.<Name>` = `enabled`, where `<Name>` is the WMI `Name` of `Win32_OptionalFeature` with `InstallState` 1 (for example `windows_feature.Microsoft-Hyper-V`, `windows_feature.DirectoryServices-DomainController`, `windows_feature.DNS-Server-Full-Role`). On Server SKUs, roles such as AD DS, DNS and Hyper-V appear as optional features. The list is not truncated. If the query fails or times out (30 s limit), no `windows_feature.*` key is emitted until the next background read. A role selector matches one with `dna.windows_feature.Microsoft-Hyper-V:enabled`. The features are read in the background software read, not in each collection. They are absent on the osquery source path, which builds `host:os` from osquery state.
 
-**Installed software (`host:software`).** A Windows steward reports the programs installed for the whole machine (name, version, publisher) as one fragment; store apps and programs installed for one user are not included. The fragment holds `programs` (a list of `name`, `version`, `publisher`), `total` and `complete`; the shape is defined in `pkg/dna/software.go`, and every reader decodes it with `DecodeSoftwareInventory`, which refuses a wrong shape. It is read at the first DNA collection and again in each slow pass (below). The list is de-duplicated and sorted, so the hash changes only when the software changes. It is bounded to 5000 entries, 512 KiB of canonical bytes and 512 bytes per value; a cut list has `complete: false` and `total` gives the number found. An entry that cannot be read counts in `total` and sets `complete: false`. When an uninstall key itself cannot be opened or listed, the last good list is kept with its own `observed_at` (the time the list was read), and no fragment is emitted before the first good read; a device with no programs has a fragment with an empty list. The list is not a flat attribute, so role selectors cannot match on it. It comes from the gatherer on both source paths.
+**Installed software (`host:software`).** A Windows steward reports the programs installed for the whole machine (name, version, publisher) as one fragment; store apps and programs installed for one user are not included. The fragment holds `programs` (a list of `name`, `version`, `publisher`), `total` and `complete`; the shape is defined in `pkg/dna/software.go`, and every reader decodes it with `DecodeSoftwareInventory`, which refuses a wrong shape. It is read at the first DNA collection and again in each background read (below). The list is de-duplicated and sorted, so the hash changes only when the software changes. It is bounded to 5000 entries, 512 KiB of canonical bytes and 512 bytes per value; a cut list has `complete: false` and `total` gives the number found. An entry that cannot be read counts in `total` and sets `complete: false`. When an uninstall key itself cannot be opened or listed, the last good list is kept with its own `observed_at` (the time the list was read), and no fragment is emitted before the first good read; a device with no programs has a fragment with an empty list. The list is not a flat attribute, so role selectors cannot match on it. It comes from the gatherer on both source paths. The list is sent with every DNA update that carries fragments, because such an update carries all host fragments the steward holds: when any of them changed, and after a fetched configuration was applied without error, also when none changed. A full `sync_dna` sends it too; a partial one only when the controller asks for `host:software`.
 
-**Slow software/security refresh.** The background software and security pass (packages, services, processes, security facts) starts on the first DNA collection and is re-collected on an interval (default 30 minutes, `dna.DefaultSlowCollectionInterval`; overridable in code with `dna.WithSlowCollectionInterval`, not yet configurable from steward config), so software installed or removed after the steward started is reflected in DNA within one interval. Only one slow collection runs at a time per collector. Each full controller connection builds its own collector, so no cached facts pass from one connection or steward identity to the next, and the connection's slow run is cancelled when that connection is disconnected (`Collector.Stop`): a cancelled run keeps no partial result, and repeated full connects in one process never leave an earlier connection's run going. Report-only links share one collector for the life of the process. A DNA refresh or unmanaged-drift comparison never waits for the slow run: it merges the result of the last completed run. A re-run that hits its 5-minute bound keeps the previous result and the next attempt waits one interval. The completion time of the last kept run is available through `Collector.SlowCollectedAt()`; it is not carried in the attributes or fragment payloads, so it does not alter fragment hashes.
+**Firewall profiles (`host:firewall`).** A Windows steward reports the state in force of the three Windows firewall profiles as one fragment, on servers and clients alike; Linux and macOS stewards send no such fragment. The fragment holds `profiles`, always `domain`, `private` and `public` in that order, each with a `name` and a `state` of `on`, `off` or `unknown`; the shape is defined in `pkg/dna/firewall.go`, and `DecodeFirewallProfiles` there refuses a wrong shape. The steward reads `MSFT_NetFirewallProfile` of `root\StandardCimv2` in the `ActiveStore` over WMI in process, so a state that group policy sets is included and the language of Windows has no effect. It is read at every DNA collection. The fragment holds no time, so its hash changes only when a state changes. A profile that cannot be read is `unknown`, and a failed read gives `unknown` for all three; no earlier result is kept. A collection waits at most 10 seconds for WMI, and while a read hangs no second one starts. The state is in this fragment only: no attribute holds it, so role selectors cannot match on it. It comes from the gatherer on both source paths.
+
+**When host facts are read.** The operating system version, the kernel, the domain membership, the host name and the Windows firewall profiles are read at each DNA collection. Processor, memory, BIOS and system identity, and the boot time are read at the first collection and again once a day. Disk facts are read once and are in no fragment. Software, security and network facts are read in the background, as the next paragraph says; the first collection reads the network facts and the installed programs itself. A later read of the processor, memory and BIOS facts that fails, or gives no value for a fact, keeps the last value. A failed read of the operating system version or the domain keeps the last values for up to an hour after the last successful read. `boot_time` in `host:os` is the boot instant that the kernel holds, in UTC, cut to the whole minute; while the steward runs, a different value can only come from a clock correction, and the held value stays unless it differs by 5 minutes or more. [The collector's README](../../features/steward/dna/README.md#sources-and-lifecycle) has the details.
+
+**Slow software/security read.** The background read (packages, services, processes, security and network facts, and once a day the processor, memory and BIOS facts) starts on the first DNA collection. After that the end of a convergence run, or a collection for another reason such as a config apply, starts it when the last one started 30 minutes ago (`dna.DefaultSlowCollectionInterval`; overridable in code with `dna.WithSlowCollectionInterval`, not configurable from steward config). A read that would be due within the next minute counts as due, and for a run the 30 minutes count from its tick and not from its end, so runs 30 minutes apart each start one, also when one of them takes long. A read that becomes due while a run is still going starts at the end of that run and counts from there. Only a read that a config apply started between two ticks makes the next run skip its own. Only one read runs at a time per collector. Each full controller connection builds its own collector, so no cached facts pass from one connection or steward identity to the next, and the connection's read is cancelled when that connection is disconnected (`Collector.Stop`): a cancelled read keeps no software or security attributes, and repeated full connects in one process never leave an earlier connection's read going. Report-only links share one collector for the life of the process. A collection never waits for the read: it merges the result of the last completed one. A read that its 5-minute limit ends keeps the previous software and security attributes, and the next one starts one interval after its start. The completion time of the last kept read is available through `Collector.SlowCollectedAt()`; it is not carried in the attributes or fragment payloads, so it does not alter fragment hashes.
+
+#### The clock of the stored facts
+
+What the controller stores about a connected steward follows the convergence run. One goroutine per connection, the fact sender (`features/steward/client/fact_sender.go`), reads the facts and sends all host fragments when one of them changed:
+
+- **After each convergence run**, whatever came of it: changes, no changes, drift only, an error, a contained panic, or no configuration to apply. The sender starts the background read when it is due and waits for its end, at most 5 minutes. Then it reads the facts that a collection reads at once, compares all host fragments with the last ones it sent, and sends one message when one differs. Runs that end in the meantime are covered by that message. The convergence loop does not wait for the sender. Only a run that applies a changed configuration collects and sends by itself.
+- **When a background read ends** that a start, a connect or a config apply had started. The first complete snapshot of a connection is sent this way.
+- **On a report-only link**, or for a client that became report-only, every 30 minutes. It converges nothing.
+
+**Monitor events between two runs.** When a monitor reported a change event with its new state, or a targeted reconcile has ended whatever its result, the sender waits 5 seconds from the first such signal and then sends the module state. The targeted reconcile starts 1.5 seconds after the event, and the first follow-up read of a virtual machine 5 seconds after it, so one change normally gives one message with its final state. Another state that a later [follow-up read](#monitor-resilience) gives is a signal like these and is sent in the same way, when the send limit allows it. Later signals do not extend the wait. This read takes the module fragments from the memory of the executor: it starts no process and reads no host fact. The host facts, the fragments of an observe sweep and the bulk lane stay as they are.
+
+**The send limit.** Sends for monitor events and sends of runs together keep these limits, per steward:
+
+- at least 60 seconds between two sends;
+- at most 20 sends in one hour;
+- but the send of a run always goes out when the last send of a run is 30 minutes old or older (before the first one, the time the first fact sender of the process started counts), so a storm of events cannot hold back the regular facts.
+
+All connections of one steward process share these counts: a connection that replaces another one, and the report-only link of a locked host, go on with them. A send counts when it has ended: while a connection that is being replaced still sends, the new one does not see that send, so a send more than these limits can go out. The counts are in memory, so a restart of the service starts them again.
+
+Only a message counts, also one that failed, not a read that found no change. A change that the limit holds back is not lost: the facts are read when the limit allows the send, so the message has the newest state. Until then, or until a message outside the limit has it, the held-back change is not in the fragment set, nor in the aggregate root in the heartbeat. The messages after a config apply, after a connect, and at the end of a background read that no run waited for are outside the limit. While the offline queue holds events, monitor events send nothing more: the module state goes out when the queue is empty, or with the next run.
+
+No other timer reads the host facts. `converge_interval` is their clock: a steward that converges every 2 hours reads every 2 hours. Without a configuration the interval is 30 minutes.
+
+| Facts | Read | Longest time from a change on the device to the store, with the default interval of 30 minutes |
+|---|---|---|
+| Managed state, for a change that a monitor reports | after a monitor event | seconds; about one minute when the 60-second gap holds it back, or when a virtual machine shows its final state late; longer when the 20 sends of the hour are used up; never more than the next row |
+| Managed state (the resources of the configuration), host name, domain role, operating system version, kernel, domain membership, Windows firewall profiles | with each convergence run | one interval, plus the run and the reads after it (the background read gets at most 5 minutes) |
+| Windows features, installed software | with a convergence run, at most every 30 minutes | the same; one interval more when a config apply had started the last read |
+| Processor, memory, BIOS and system identity, boot time | after each start, and once a day | one day plus one interval and the reads; after a restart of the device or the service, when the first background read ends |
+
+With another `converge_interval`, that interval takes the place of the 30 minutes. With a shorter one, Windows features and software can be 30 minutes plus one interval old, because the background read does not start more often, and when the 20 sends of the hour are used up, a run can wait until the last send of a run is 30 minutes old, and its background read starts only then. The times hold while the steward is connected and the reads succeed.
+
+**After a start.** The connection first publishes what is collected by then, without waiting. Until the first background read has ended, `host:os` has no `os` and the controller keeps the record it has: a snapshot that lacks a required field such as `os` is refused for a steward whose record holds facts, and logged as refused. For a steward without such a record, the controller stores the first snapshot with the required fields it does have. The complete snapshot follows when the read ends, without a convergence run. A first read that hits its 5-minute limit is kept with the facts read so far and sent like a finished one. The start, the connection, commands and heartbeats do not wait for a background read.
+
+#### What the DNA hash proves
+
+The heartbeat carries the aggregate root over the steward's current host fragment set. When it differs from the root of the DNA that the controller stored, the controller requests a sync, again every 2 minutes while the difference lasts.
+
+- It proves that the controller has the facts that the steward **last read** and put in its fragment set.
+- It does **not** prove that the device did not change since that read. Monitor events and the read after each run close that gap.
+- While the send limit holds a change back, it does not cover that change yet.
+
+| Facts | In the hash |
+|---|---|
+| Host name, operating system, kernel, domain, Windows features, boot time | yes, `host:os` |
+| Processor, memory, BIOS and system identity | yes, `host:cpu`, `host:memory`, `host:bios` |
+| Installed software (Windows) | yes, `host:software` |
+| Windows firewall profiles | yes, `host:firewall` |
+| Managed state | yes, one fragment per resource. Above 512 of them the rest is left out, and so is a fragment above 512 KiB, with a log line; what is left out is neither stored nor in the hash. |
+| Objects of per-object modules (directory users) | yes, in their own hash, the [bulk root](#bulk-lane-per-object-fragments) |
+| Disk and network facts, package and user counts, encryption and antivirus state | no. They are in no fragment, so the controller does not store them. |
 
 Ephemeral runtime values (utilisation, PIDs, per-process metrics, health) are **not DNA** (ADR-017 clause 4) — see [Performance](#performance) below. DNA serves two purposes:
 1. **Device identity** — the typed entity ids the controller uses to identify and classify devices, and the shared join key for the topology graph and DEX
@@ -598,8 +654,8 @@ resource (last-write-wins, no history). Two output paths are derived from the
 same cache:
 
 **Flat attribute path (non-cluster resources):**  `Executor.CollectModuleDNAAttributes`
-merges flattened resource state with the hardware-fact attributes on the same
-refresh tick — the same delta-compressed publish path, no separate channel.
+merges flattened resource state with the hardware-fact attributes of the same
+collection — the same publish path, no separate channel.
 
 Flattening and namespacing convention:
 
@@ -628,7 +684,7 @@ A resource that leaves monitoring (module close, steward shutdown) is evicted
 from the cache, so its flat keys disappear from the next collected map and its
 fragment disappears from the next `CollectModuleFragments` call — the delta
 publish signals the removal. The snapshot is **eventually consistent** by
-design: it rides the DNA refresh interval, and any safety-critical decision
+design: it is normally sent a few seconds after a monitor event, or at the end of a convergence run, and any safety-critical decision
 (e.g. cluster ownership gating) always uses live module queries, never this
 snapshot.
 
@@ -637,7 +693,8 @@ snapshot.
 DNA is a deterministic, hashable dataset with a **two-level (Merkle-style) hash**: a per-fragment hash over each fragment's canonical bytes, and an **aggregate root** over the sorted `(fragment_id, fragment_hash)` manifest. The steward includes the aggregate root in every heartbeat, keeping the controller aware of DNA currency with near-zero bandwidth.
 
 - **Heartbeats** carry the aggregate root (control plane, every heartbeat interval)
-- **Config apply**: after a successful `sync_config` apply the steward re-collects its host and module fragments, stores them as its current fragment set (which updates the aggregate root), and publishes that set at once, so the controller's stored DNA shows the post-apply state and the next heartbeat carries the new root
+- **Convergence run**: at the end of each run the steward reads its facts and publishes its host fragments in one message when a fragment differs from the last publish. It does the same after it connects, when a background read ends and, within a send limit, after a monitor event, for which it reads the module fragments only (see [the clock of the stored facts](#the-clock-of-the-stored-facts))
+- **Config apply**: after a successful `sync_config` apply the steward re-collects its host and module fragments, stores them as its current fragment set (which updates the aggregate root), and publishes that set at once, so the controller's stored DNA shows the post-apply state and the next heartbeat carries the new root. When the connection is closed before that collection ends, the set is neither stored nor published
 - **Partial sync**: on a root mismatch the controller diffs manifests and requests only the changed/added/removed fragments' bytes (data plane), then recomputes the root to prove its copy is fully in sync — no whole-DNA re-transfer
 - **Full sync** is required only on initial registration. Its fragments are the stored host fragment set that the current heartbeat aggregate root covers, not a fresh collection, so the root the controller computes over a full sync equals the heartbeat root until the steward stores a new set
 
@@ -660,12 +717,12 @@ Wire format:
 Steward side of the bulk lane:
 
 - **Membership**: a fragment is a bulk fragment when its id starts with `<kind>:` for a kind that appeared with `per_object` in the latest sweep's specs. Membership is held in memory and rebuilt by the next sweep; nothing is persisted. A module that owns several kinds keeps all of them.
-- **Exclusions**: bulk fragments are held apart from the host fragments. They do not enter the host aggregate root (byte-identical to a steward without bulk fragments), the `Details["dna"]` payload of the control-plane DNA event, the event's skip-when-unchanged gate, or the full-sync snapshot. The periodic host DNA refresh does not clear them.
+- **Exclusions**: bulk fragments are held apart from the host fragments. They do not enter the host aggregate root (byte-identical to a steward without bulk fragments), the `Details["dna"]` payload of the control-plane DNA event, the event's skip-when-unchanged gate, or the full-sync snapshot. The read of the host facts does not clear them.
 - **Replies**: `bulk=buckets` answers with the 256 bucket roots; `bulk=manifest` answers with entries only for the requested buckets; `bulk=fragments` answers with `Delta=true, Bulk=true` carrying exactly the requested ids. An unknown id is skipped, never a fallback to full sync. A `bulk=fragments` reply over 8 MiB of canonical bytes is split into several transfers on object boundaries, each a valid delta.
 - **Bounds**: at most 256 buckets and at most 10,000 fragment ids per request. An over-bound or malformed request is rejected with a logged error and no reply. Logs carry counts, never fragment ids or contents.
 - **Retirement**: a sweep whose specs omit a per-object kind held from an earlier sweep retires that kind's fragments (the module is no longer active here, for example the PDC emulator role moved). A sweep with no specs omits every held kind. A module that fails to load or whose `Get` fails keeps its previous fragments; only omission retires.
 
-**Sweep cadence for per-object modules**: the steward raises `EventObserveSweepRequest` from `checkAndTriggerObserveSweep` on each convergence-loop tick (tier-2 cadence). The controller answers with `CommandObserveModules` for every approved manifest whose `observe_when` matches the baseline DNA, so a per-object module such as AD is observed every Nth convergence cycle on the matching domain controller.
+**Sweep cadence for per-object modules**: the convergence loop counts its ticks (`countObserveSweepTick`), and on every Nth one the steward raises `EventObserveSweepRequest` after it has read the DNA of that run, and has sent it when a fragment changed (tier-2 cadence). A report-only client raises none. The controller answers with `CommandObserveModules` for every approved manifest whose `observe_when` matches the baseline DNA, so a per-object module such as AD is observed every Nth convergence cycle on the matching domain controller.
 
 The controller stores DNA **versioned and append-only** (ADR-017 Amendment A1.3), not last-write-wins: each accepted delta produces a new fragment version, so per-entity state stays queryable over time. Because unchanged fragments dedupe by hash, history cost tracks change volume, not fleet-size × time.
 
@@ -720,7 +777,7 @@ When connected to a controller, the steward also reports upstream:
 | **Launcher identity** | With each heartbeat, when launcher-managed | Launcher version, launcher SHA-256, state and target version of the most recent launcher change (see [Launcher Placement](#launcher-placement-epic-6896-adr-013-amendment-1)) |
 | **Convergence result** | After each convergence run | Per-resource compliance status, changes made, errors |
 | **DNA hash** | With each heartbeat | Hash of current DNA (control plane) |
-| **DNA delta** | As changes detected | Changed attributes only (control plane) |
+| **DNA update** | After a convergence run, a monitor event or a background read, when a fragment changed; always after a successful `sync_config` apply | All host fragments (control plane) |
 | **DNA full sync** | On hash mismatch or initial registration | Complete DNA snapshot (data plane) |
 | **Performance metrics** | Periodic (e.g., hourly), on-demand, or real-time stream | CPU, memory, disk, network, process metrics |
 | **Events** | As they occur | Drift detected, module errors, threshold breaches |
@@ -760,7 +817,26 @@ The `--regtoken-file` flag establishes the controller channel — it does not ch
 
 ### Trust Source and First-Registration CA Check (Issue #5730)
 
-The steward's trust source is compile-baked (controller URL built in), install-pinned (URL and CA supplied at install) or trust-on-first-use (TOFU: URL supplied, CA recorded at first registration). A build that carries a baked controller root fingerprint list (`main.ControllerRootFingerprints`, see Issue #5721) checks the CA the controller presents at first registration against that list for the TOFU and compile-baked sources. The CA's SHA-256 fingerprint must be in the list; otherwise registration fails with an error naming the fingerprint mismatch and no identity file is written. A malformed baked list, or a controller that presents no CA, also fails registration. A build without a baked list keeps plain TOFU pinning. Re-registration of an already-pinned steward is governed by the existing pin comparison, not this check.
+The steward's trust source is compile-baked (controller URL built in), install-pinned (URL and CA supplied at install) or trust-on-first-use (TOFU: URL supplied, CA recorded at first registration). A build that carries a baked controller root fingerprint list (`main.ControllerRootFingerprints`, see Issue #5721) checks the CA the controller presents at first registration against that list for the TOFU and compile-baked sources. The CA's SHA-256 fingerprint must be in the list; otherwise registration fails with an error naming the fingerprint mismatch and no identity file is written. A malformed baked list, or a controller that presents no CA, also fails registration. A build without a baked list keeps plain TOFU pinning. An enrolled steward follows [its pinned root](#controller-root-pin).
+
+#### Controller root pin
+
+An enrolled steward stays with the controller root it is pinned to. Every controller response that names a CA is compared with it by the SHA-256 fingerprint of the certificate, so PEM white space makes no difference:
+
+| Trust mode at enrollment | Accepted controller root |
+|---|---|
+| Compile-baked, `ControllerRootFingerprints` set | Any listed root (1 to 4 entries) |
+| Compile-baked, no root list | The CA in the identity file |
+| Install-pinned | The CA in the identity file |
+| TOFU | The CA in the identity file |
+| Identity without a mode | The CA in the identity file |
+
+- **Re-admission and certificate renewal** accept a response that names exactly the stored CA, or no CA. The stored CA stays as it is, also in a build with a baked list that holds other roots. The answer that completes a repair follows the same rule. The response must carry a client certificate that verifies against the stored CA; intermediates in `issuer_chain` count. An identity without a stored CA uses the installed CA file for that. With neither, a response that names no CA is accepted only when the identity records no pin and the build has no baked list.
+- **A registration by an enrolled steward** accepts a response that names a root the table allows. The `ca_cert` field must hold the root itself, not an intermediate, and the new client certificate must verify against it, with the intermediates of `issuer_chain`. A rebuilt controller under a root the table allows is therefore accepted, also with a fresh intermediate CA. When the response is compared with the baked list, a malformed list allows no root. When the identity has no CA and no pin, the response is compared with the installed CA file for an install-pinned steward, and otherwise with the baked list or, in a build without one, the installed CA file (the `--controller-ca` file, or the one `CFGMS_HTTP_CA_CERT_PATH` names); with neither, the rules of a first registration apply.
+- **A steward that re-keys** (refused as a copy, or [broken trust](#broken-trust-new-identity)) keeps the fingerprint and the trust mode in its clone marker until its new identity is stored, so the same comparison holds after a restart.
+- **A refused response** changes no stored identity, client certificate or term fence. A claimed approval is used up, so the next request needs a new one. The steward starts again with its stored identity, at the normal pace. It writes the reason to the local system log and reports `trust.controller_root_refused` (see [Failure Modes](#failure-modes-table)).
+
+To use another root, a person enrolls the steward again at the device; see [Moving a steward to another controller root](../deployment/steward-refresh-management.md#moving-a-steward-to-another-controller-root). The controller cannot start it: the signed trust-update directive that ADR-013 section 4 describes is not built yet.
 
 ### Host Attributes (Issue #4949, ADR-034 §2)
 
@@ -829,7 +905,7 @@ A legitimate controller-cluster rebuild restarts the fencing-token source from i
 
 **Physical isolation.** `resetFenceRatchetOnEnrollment` is unexported and lives in the steward-side enrollment client, and it is the only production caller of `ClearRatchet` in the codebase. `features/steward/client` (the command-receive package) therefore cannot name it — the Go compiler, not a convention, is the primary enforcement. The AST-walk test `TestNoRatchetClearCallerOutsideRegistration` (`features/steward/registration/architecture_test.go`) covers `ClearRatchet`, the reset function, and its exported spelling, so neither a direct call nor a re-exported wrapper can reintroduce a path from the command-receive package. An attacker who controls the command channel cannot trigger the reset.
 
-**Enrollment trust boundary.** The enrollment exchange is TLS-authenticated in the server direction only: the steward verifies the controller against its pinned or installed CA and presents a registration token. The certificate-set verification above therefore proves that the material came from whichever CA that exchange presented. The reset is safe for a routine steward restart and a legitimate controller-cluster rebuild. See `features/steward/registration/client_http.go` `resetFenceRatchetOnEnrollment`.
+**Enrollment trust boundary.** The enrollment exchange is TLS-authenticated in the server direction only: the steward verifies the controller against its pinned or installed CA and presents a registration token. The certificate-set verification above therefore proves that the material came from the CA that exchange presented. An enrolled steward first requires that CA to match its [controller root pin](#controller-root-pin) (`HTTPConfig.CheckRoot`), so a refused response leaves the fence as it is. The reset is safe for a routine steward restart and a legitimate controller-cluster rebuild. See `features/steward/registration/client_http.go` `resetFenceRatchetOnEnrollment`.
 
 Whether a given steward is capable of enforcing the fence at all is determinable from the controller via the existing `GET /api/v1/stewards` `StewardInfo.Version` field — no separate capability flag was introduced. A steward at a fence-capable version that has not yet seen a stamped command is in the accept-unstamped bootstrap state, not actively rejecting anything; that is expected for a freshly enrolled or freshly upgraded steward, not itself a sign of compromise.
 
@@ -854,7 +930,7 @@ The steward binary supports these entry paths:
 | `cfgms-steward install --regtoken-file PATH` | Controller-connected (service) | Installs the steward as a native OS service (systemd on Linux, SCM on Windows, launchd on macOS) and starts it. |
 | `cfgms-steward` (no arguments) | Interactive | Prompts for a registration token, then presents a menu: [1] Install as service, [2] Run once in foreground, [3] Exit. |
 
-The registration token file is kept after a successful registration so clones made from an image can register again, and a plain `cfgms-steward uninstall` keeps it so an uninstall and reinstall cycle still has it. `cfgms-steward uninstall --purge` removes it along with the installed binary.
+The registration token file is kept after a successful registration so clones made from an image can register again, and a plain `cfgms-steward uninstall` keeps it so an uninstall and reinstall cycle still has it. `cfgms-steward uninstall --purge` removes it along with the installed binary. `cfgms-steward uninstall --purge --all` removes the agent completely, with the device identity (see [Remove the agent from a device by hand](../administration/steward-management.md#remove-the-agent-from-a-device-by-hand), which also lists what stays).
 
 When both `--regtoken-file` and `--config` are supplied, the `--regtoken-file` path takes precedence and `--config` is ignored. The token is never accepted as a command-line value, because a value on the command line is visible to other local users in the process list; `--regtoken` is rejected with an error naming `--regtoken-file`, with one exception for service definitions installed by release v0.10.5 (below).
 
@@ -1273,7 +1349,7 @@ does not resolve to one, or to one in a terminal status. This holds on any contr
 of a cluster: a steward in the node's own live registry is judged by its
 [fleet status](controller-operating-model.md#fleet-status), and one that is not there (it
 registered or is connected through a peer node) by its record in the shared durable
-steward store.
+steward store. A steward whose record cannot be read is refused in both cases.
 
 The response is filtered per requesting steward, unlike the fleet-wide manifest:
 `revoked_serials` is served in full (a narrower list could only reduce coverage, and
@@ -1483,6 +1559,8 @@ The value is a free-form string — pick a name that identifies the redundancy d
 
 When a rolling batch job runs, the `DnaRoleQuorumChecker` partitions the fleet such that **no two stewards with the same non-empty `cluster_role` appear in the same batch wave**. A cluster with four Hyper-V nodes gets one node per wave regardless of the requested batch size — ensuring at least three nodes remain operational during any wave.
 
+A steward whose DNA the controller cannot read can be in any cluster, so it gets a wave of its own.
+
 Stewards without a `cluster_role` are placed freely into available slots alongside role-bearing stewards, filling up to the requested batch size.
 
 ### Live Query Stream
@@ -1677,13 +1755,14 @@ On every subsequent startup the steward first reconnects with its stored identit
 2. **Re-admission with the device key.** If the stored identity was refused, is locally unusable (e.g. an expired client certificate), or stayed unreachable for the whole budget, the steward asks to be re-admitted through the registration-refresh handshake (ADR-011), proving its identity with the device key. It ties back to the same steward record, so it never creates a duplicate. Tenant policy decides:
    - **Issued:** a new certificate; the steward reconnects with it. The response also carries the controller's current signing certificate; the steward stores it as its only one after the check a pushed certificate gets (unexpired, CodeSigning usage, chain to the pinned controller CA). A certificate that fails the check is not stored, and a certificate-only response (a tampered steward's) changes nothing: the stored signing certificates stay.
    - **Queued for approval:** the steward keeps the pending ID and the private key of the CSR it submitted (`steward-refresh-pending.json`, 0600), and each later cycle collects the outcome through `POST /api/v1/stewards/{device_id}/refresh/claim` instead of filing a new request. Approval delivers the certificate signed from that CSR.
-   - **Refused** (revoked, tenant policy `reject`, or an operator rejected it): the refusal holds, but the steward keeps running and asks again every hour, so a later approval needs no one at the device.
+   - **Refused** (revoked, deregistered, tenant policy `reject`, or an operator rejected it): the refusal holds, but the steward keeps running and asks again every hour, so a later approval needs no one at the device. For a revoked or deregistered steward the refusal does not depend on the tenant policy and no approval can follow; the device of a deregistered steward has to enroll again, with its [stored identity removed](../deployment/steward-refresh-management.md#decommissioned-stewards).
    - **Lost delivery:** an approved certificate is delivered once; if that response is lost, the claim answers "not available" and the steward files a new request — one more approval under `require_approval`.
+   - **Another controller root:** the response names a CA other than the stored one. The steward refuses it, keeps its stored identity and does not go to step 3; the next cycle starts at step 1 (see [Controller root pin](#controller-root-pin)).
    - **Unknown device** (the controller has no record of it): go to step 3.
    - **No answer** (the controller's HTTPS side is unreachable too): retry the stored identity next cycle.
 
    A new re-admission request caused by an unreachable control plane (rather than a refusal) is paced: the first waits a random delay of up to 30 minutes, later ones an hour plus up to 30 minutes, so a fleet-wide control-plane outage does not re-admit in lockstep. The pace is persisted (`steward-readmit-pace.json`), so restarts do not reset it. A single steward whose controller is gone therefore waits the 5-minute budget plus up to 30 minutes before its first request. A refusal re-admits at once, and collecting a request already filed is never paced. On the controller, a device's new request supersedes its open one, so the approval queue normally holds one request per device (the supersede is a tenant-wide list-then-update, so two simultaneous requests from one device can briefly leave two open).
-3. **Registration with the configured token**, through the normal registration approval workflow. Tokens are reusable, so this spends nothing. A revoked or expired token is refused and the steward keeps retrying with it — reinstall it with a valid token. A `409` — the controller already holds this device's record, typically because the stored identity record was lost — routes back to step 2, and the identity is rebuilt from the steward ID, tenant and transport address the re-admission response carries.
+3. **Registration with the configured token**, through the normal registration approval workflow. Tokens are reusable, so this spends nothing. A revoked or expired token is refused and the steward keeps retrying with it — reinstall it with a valid token. The response must match [the controller root pin](#controller-root-pin), for an immediate approval and for one that an operator gives later. A `409` — the controller already holds this device's record, typically because the stored identity record was lost — routes back to step 2, and the identity is rebuilt from the steward ID, tenant and transport address the re-admission response carries.
 
 The stored identity is never deleted until a replacement is issued, and each cycle tries it again first, so a controller that comes back is used as soon as it answers. TLS handshake failures are not treated as refusals: they have transient causes (a controller with a skewed clock rejects a valid client certificate; a TLS-intercepting proxy presents an untrusted server certificate), so they fall under the connect budget and end, at worst, in a visible re-admission request on the controller.
 
@@ -1691,7 +1770,7 @@ The stored identity is never deleted until a replacement is issued, and each cyc
 
 When the controller decides the connection is a copy of an already-approved identity (ADR-034 §2/§4) it refuses the control channel with `PermissionDenied` carrying an `ErrorInfo` detail, reason `IDENTITY_IN_USE`, domain `cfgms.io`. The steward surfaces it as `ErrIdentityInUse`, which still satisfies `errors.Is(err, ErrIdentityRejected)`. It differs from every other refusal because the **device key itself was copied**: re-admission with that key (step 2) would only re-present the copy to the refresh path. So the steward does not re-admit. Once per refusal it:
 
-1. writes the clone marker `steward-clone-of.json` (0600) holding the original steward ID from the stored identity;
+1. writes the clone marker `steward-clone-of.json` (0600) holding the original steward ID, the [controller root pin](#controller-root-pin) and the trust mode from the stored identity;
 2. generates a new device key (`FileKeyStore.Regenerate`: the new encrypted key replaces the old one atomically, and the old key is never reused);
 3. discards the stored identity and any re-admission or registration-pending state, which belong to the original;
 4. registers with the configured token, sending the new `device_id` and `identity_key_pub` and `clone_of` set to the original steward ID, then waits in the normal device approval queue and claims its certificate like any new device.
@@ -1700,9 +1779,60 @@ The marker is cleared once the new identity is connected. A steward that stops a
 
 The controller sends nothing when it admits a control channel; a refusal arrives on the first receive. The stored-identity connect therefore waits up to a fixed **10-second admission window** after the stream opens: a refusal inside the window is a refusal, and silence for the full window counts as admitted. Every admitted stored-identity reconnect pays that 10 s before the connect completes (heartbeats do not end the wait). Connects right after a fresh registration use no window and no budget.
 
-A refusal that arrives mid-session (a steward deregistered while connected) is answered in process: the steward reports `identity.refused` and re-admits with its device key on the same connection (see [Failure Modes](#failure-modes-table)).
+A refusal that arrives mid-session (for example, a steward deregistered while connected) is answered in process: the steward reports `identity.refused` and asks for re-admission with its device key without a restart (see [Failure Modes](#failure-modes-table)). For a deregistered or revoked steward the controller refuses that too. When the controller answers that it has no record of the device, a running steward takes the [broken trust](#broken-trust-new-identity) path when its rules allow it: it re-keys and registers as a new device. A certificate renewal that gets this answer does the same. Step 3, the registration with the present device key, is for a steward that has not connected since it started.
 
-The only state that needs someone at the device is an install-pinned steward whose controller now presents a certificate from a different CA: the steward cannot trust that controller over HTTPS, by design, and is reinstalled with the new CA.
+The only state that needs someone at the device is a steward whose controller now runs under a different root: the steward refuses a root it is not [pinned to](#controller-root-pin) by design, in every trust mode, until a person [enrolls it again](../deployment/steward-refresh-management.md#moving-a-steward-to-another-controller-root).
+
+### Registered but Never Connected
+
+Registration is HTTPS; everything after it uses the control connection on the
+transport port (gRPC over QUIC, UDP). When the first works and the second does
+not, the controller holds a record with status `registered` and no heartbeat.
+It shows such a steward as never connected, with the time it registered and how
+long it has waited, in `cfg steward list`, `cfg steward status`, the web console
+and the API ([fields](../api/rest-api.md#never-connected)).
+
+The controller derives the state on every read: the shown status and the status
+of the durable record are both `registered`, and the record holds no heartbeat.
+An admitted control connection records a heartbeat, so the state ends by itself
+on every controller node. A re-admission keeps the recorded heartbeat, so it
+does not bring the state back. The first connection of a
+[tampered](#tamper-alarm-and-the-latch) steward is recorded too, so a restore
+does not bring it back either.
+
+**The reason.** When an attempt to open the control connection fails, the
+steward derives one `connection.*` code
+([list](../api/rest-api.md#never-connected)) and sends it, with the address it
+dialled, to `POST /api/v1/public/steward-connection-report` on the controller's
+HTTPS API. A stream that ends before anything was received counts as a failed
+attempt. The steward cannot tell whether the controller refused such a stream or
+admitted it and had nothing to send, so a connected steward can send a report
+too; once the controller has recorded a connection, it drops such a report. The
+error text itself is not sent. The report uses the steward's client certificate,
+does not follow a redirect and never delays an attempt. Each connection client
+starts at most one report every 15 seconds, and when several failures wait only
+the latest is sent. After a `403` it waits an hour and after a `404` ten
+minutes. When the client disconnects, a report that is due gets up to 2 seconds
+to be sent. An unanswered port gives its first report after about 20 seconds,
+the time limit of one attempt. A steward without an `https` controller URL logs
+once that it cannot report.
+
+The controller takes the steward from the certificate, never from the body, and
+refuses a revoked certificate, an operator's certificate and an unknown,
+deregistered, revoked, archived or dormant steward with `403`. When a
+fault of its own keeps it from checking or recording a report, it answers with a
+`5xx` status, and the 15 second interval holds. It stores the code with its
+own time and its own sentence for that code; an unknown code becomes
+`connection.failed`, and an address that is longer than 128 bytes or has other
+characters than those of a host and port is left out. A report that follows the
+stored one within 10 seconds gets `429`. The reason is one entry in the
+steward's health reasons, so the REASONS column, `cfg steward status`, the web
+console and the API show it, with `connection.unknown` as long as none was
+reported. It is stored only while the steward has never connected: for any other
+steward whose report it accepts the controller answers `"recorded": false`, and
+that connection client waits an hour before it reports again. The reason is
+hidden as soon as the connection is recorded, and the steward's next heartbeat
+replaces it in the record.
 
 ### Approval Workflow
 
@@ -1756,9 +1886,10 @@ file content or token.
 | A registration token file is missing, empty, unsafe to read or unusable, and a stored identity exists | Starts on the stored identity with an empty token; the unsafe file's content is never used | `token_file.missing`, `token_file.empty`, `token_file.permissions` or `token_file.invalid` (component `registration_token`) | Repair the token file before the next enrollment or re-registration |
 | No controller URL is configured and a stored identity exists | Uses the address recorded in the stored identity with the stored trust mode, never a weaker one | `controller_url.missing` (component `trust`) | Configure the controller URL |
 | No stored identity, no usable identity and no registration token | Keeps running without connecting. Retries with a backoff of 5 s doubling to a 5 min cap (up to 10% jitter), writes the reason to the local system log, rewrites an unchanged reason once an hour, and enrolls through the normal path as soon as a valid token file appears. It never creates an identity itself | None (not connected). Local system log keys: `no_registration_token`, `identity_unreadable`, `token_file.<kind>` | Supply a valid registration token file |
-| The stored identity or clone marker cannot be read, or the device key becomes unusable | With a registration token and a compile-baked or install-pinned trust source, re-keys and registers as a new device naming the old one. Without a token, it logs, retries and keeps the stored identity | `identity.broken_trust` after the re-key; `client_cert.device_key_unusable` for an unusable key | Link or ban the locked new identity; or supply a token |
+| The stored identity or clone marker cannot be read, the device key becomes unusable, or the controller answers a running steward that it has no record of the device key | With a registration token and a compile-baked or install-pinned trust source, re-keys and registers as a new device naming the old one. Without a token, or while the trust source is TOFU, it logs, retries and keeps what is stored | `identity.broken_trust` after the re-key; `client_cert.device_key_unusable` for an unusable or unknown key | Link or ban the locked new identity, or restore it when the controller has no record of the old one; approve or deny a registration that waits; or supply a token and restart the service |
+| A re-admission, renewal, repair or registration response does not match the [controller root pin](#controller-root-pin) | Refuses the response and changes nothing on disk. Keeps running, keeps its present certificate and connection when it has one, and retries at the normal pace. The reason is written once to the local system log, under the same key, and the first heartbeat after the next connection carries it; it clears after a successful connection. A repair keeps its link closed until it completes, so its refusal shows only on the device | `trust.controller_root_refused` (component `controller_root`) | Bring the controller back under the pinned root; or [enroll the steward again](../deployment/steward-refresh-management.md#moving-a-steward-to-another-controller-root) on the device |
 | The client certificate renewal fails | Renews when less than the greater of 25% of its lifetime or 7 days remains, or when no valid client certificate is left; the check runs every 10 min plus up to 1 min jitter, and after a wake from sleep. Failure retries with a backoff of 1 min doubling to a 10 min cap, never from a weaker credential, and re-dials on the same connection after success | `client_cert.renewal_failed` | Check controller reachability and the tenant refresh policy |
-| The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored, the steward's signing certificates are replaced with the one in the response when it carries one (same check as a pushed certificate), and the same client re-dials its control and data connections with the new certificate and fetches its configuration (a report-only steward re-dials the control connection only). The control connection re-dial after an approval does not wait for the end of a reconnect wait that was already running: it starts after the first, short backoff interval. A fetch that gets no answer ends and is repeated, three attempts in all; a data connection that was not established is dialed again for that. A failed replacement is logged, keeps the previous signing certificates and does not stop the reconnect. The stored CA, server certificate, transport address and identity stay as they are | `identity.refused` | Approve the queued refresh (`cfg steward refresh approve`) or leave the refusal in place |
+| The controller refuses the identity mid-session | Re-admits in process with the device key. When the controller has no record of the device, the steward takes the [broken trust](#broken-trust-new-identity) path when its rules allow it. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored, the steward's signing certificates are replaced with the one in the response when it carries one (same check as a pushed certificate), and the same client re-dials its control and data connections with the new certificate and fetches its configuration (a report-only steward re-dials the control connection only). The control connection re-dial after an approval does not wait for the end of a reconnect wait that was already running: it starts after the first, short backoff interval. A fetch that gets no answer ends and is repeated, three attempts in all; a data connection that was not established is dialed again for that. A failed replacement is logged, keeps the previous signing certificates and does not stop the reconnect. The stored CA, server certificate, transport address and identity stay as they are | `identity.refused` | Approve the queued refresh (`cfg steward refresh approve`) or leave the refusal in place. For a revoked or decommissioned steward nothing is queued; to use the device again, [enroll it again](../deployment/steward-refresh-management.md#decommissioned-stewards) |
 | A long-running component panics | The panic is contained and logged with a sanitized value and stack; the loop continues. The next clean iteration clears the reason | `panic` under the component name (`heartbeat`, `convergence`, `dna_refresh`, `config_refetch`, `on_connect_sync`, `command_handler`, `event_emitter`, `telemetry_stream`, `osquery_stream`) with the message `<component> recovered from a panic` | Report the recurring component; the panic value never leaves the host |
 | The steward runs under a non-default account that lacks rights the default account has | Runs, reports the missing rights and never claims compliance it cannot establish | `account.insufficient_rights` (component `run_account`; status `degraded`) | Run the steward as SYSTEM or root, or grant the listed rights |
 | The Windows service exits with a failure | The service manager restarts it; see [Windows Service Recovery](#windows-service-recovery-and-launcher-backoff) | None; the controller sees a heartbeat gap | None |
@@ -2151,12 +2282,15 @@ bans the identity if the other party is not theirs, or links the possible duplic
 
 When the steward's own secrets or trust material cannot be trusted and a registration
 token is available, it re-keys and registers as a new device naming the old one
-(`clone_of`), declaring `clone_reason: broken_trust` so the controller admits it
-**locked**. The triggers are local: an unreadable or unparseable identity file, a
-corrupt clone marker, a pinned CA that does not verify, and an unusable device key.
-No controller message starts it.
+(`clone_of`), declaring `clone_reason: broken_trust`. When the controller approves this
+registration at once, it admits the new device **locked**; one that waits for an approval
+is decided by the operator in the queue. The triggers are an unreadable or unparseable
+identity file, a corrupt clone marker, a pinned CA that does not verify, and a device key
+that is unusable or, for a running steward, unknown to the controller. The controller
+gives that last answer to a certificate renewal or a re-admission request, on the HTTPS
+channel. No control stream message starts this path.
 
-State path: **new identity → locked → link | ban**.
+State path when admitted locked: **new identity → locked → link | restore | ban**.
 
 Rules, all enforced in `cmd/steward/broken_trust.go` and the controller's
 registration handler:
@@ -2169,14 +2303,20 @@ registration handler:
   retries; nothing is sent and the stored identity is not discarded.
 - **Marker first.** The clone marker is written before the old identity is discarded,
   so an interrupted re-key resumes the same fallback instead of starting another.
+- **Same controller root.** The marker carries the controller root that is still
+  readable, and the new registration must name it. With no readable root the
+  baked list or the installed CA file applies; a build without a list on a device
+  without that file accepts the CA as at a first registration
+  ([Controller root pin](#controller-root-pin)).
 - **Tenant from the token.** The controller keeps the claimed `clone_of` only when it
   names an existing steward of the token's tenant; otherwise the registration is
   admitted without an old ID and the response is identical.
 - **One pending identity per old ID.** A second locked admission naming an old ID that
   already has a pending locked identity is admitted without the old ID.
 
-The new identity reports `identity.broken_trust` and receives no config, commands or
-bundles until an operator links it to its previous identity or bans it. A link makes
+The new identity reports `identity.broken_trust`. While it is locked it receives no
+config, automated commands or bundles; an operator links it to its previous identity,
+restores it when it names none, or bans it. A link makes
 the endpoint's refused credential go through re-admission with its device key; the
 response names the old steward ID and the steward adopts it only because its clone
 marker records that same ID. Any other ID is refused and reported as

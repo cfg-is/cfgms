@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/features/config/signature"
+	"github.com/cfgis/cfgms/features/controller/agentremoval"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/controlplane/signerchain"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -931,7 +932,10 @@ func (s *Server) handleRepairComplete(w http.ResponseWriter, r *http.Request, de
 	if !ok || !s.consumeRepairNonce(w, r, record, deviceID, req.RepairID) {
 		return
 	}
-	resp, serials, newSerial, ok := s.rotateIdentity(w, r, record, rot, req)
+	// The nonce is used up, so a caller that goes away does not stop the steps that follow.
+	ctx = context.WithoutCancel(ctx)
+	r = r.WithContext(ctx)
+	resp, revocation, newSerial, ok := s.rotateIdentity(w, r, record, rot, req)
 	if !ok {
 		return
 	}
@@ -941,18 +945,17 @@ func (s *Server) handleRepairComplete(w http.ResponseWriter, r *http.Request, de
 	oldDeviceID := record.DeviceID
 
 	s.storeRepairResult(ctx, record, rot, req, respJSON)
-	s.recordRepairAudit(ctx, record, auditActionTamperRepairCompleted, business.AuditResultSuccess, map[string]interface{}{
-		"repair_id":       req.RepairID,
-		"completed_from":  extractSourceIP(r, s.trustedProxies),
-		"old_device_id":   oldDeviceID,
-		"new_device_id":   rot.newDeviceID,
-		"revoked_serials": serials,
-		"new_serial":      newSerial,
-		"completed_at":    time.Now().UTC().Format(time.RFC3339),
-	})
+	s.recordRepairAudit(ctx, record, auditActionTamperRepairCompleted, business.AuditResultSuccess, revocation.withAuditDetails(map[string]interface{}{
+		"repair_id":      req.RepairID,
+		"completed_from": extractSourceIP(r, s.trustedProxies),
+		"old_device_id":  oldDeviceID,
+		"new_device_id":  rot.newDeviceID,
+		"new_serial":     newSerial,
+		"completed_at":   time.Now().UTC().Format(time.RFC3339),
+	}))
 	s.logger.Info("Tamper repair completed",
 		"steward_id", logging.SanitizeLogValue(record.ID), "repair_id", logging.SanitizeLogValue(req.RepairID),
-		"revoked_serials", len(serials))
+		"revoked_serials", len(revocation.RevokedSerials))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -973,24 +976,26 @@ func (s *Server) repairLookupFailed(w http.ResponseWriter, r *http.Request, devi
 	s.writeStatusError(w, http.StatusInternalServerError, "failed to look up device")
 }
 
+// canCompleteRepair reports whether this node has what a completion needs before the nonce is
+// consumed: the nonce store, the certificate manager and the records of its own steward
+// certificates.
+func (s *Server) canCompleteRepair() bool {
+	return s.nonceStore != nil && s.certManager != nil && !s.stewardCertificatesPending.Load()
+}
+
 // checkRepairCompletion runs every check that happens before the nonce is
-// consumed: revocation first (before any proof), status, CSR and rotation format,
+// consumed: the steward status first (before any proof), status, CSR and rotation format,
 // then both proofs against the stored key. On false the response has been written
 // and nothing has changed.
 func (s *Server) checkRepairCompletion(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, deviceID string, req *RefreshCompleteRequest) (*repairRotation, bool) {
-	if record.Status == business.StewardStatusRevoked {
-		s.emitRefreshAudit(r.Context(), deviceID, record.TenantID,
-			business.AuditEventSecurityEvent, "refresh_rejected",
-			business.AuditResultDenied, business.AuditSeverityCritical,
-			map[string]interface{}{"decision": "denied", "reason": "revoked", "repair": true})
-		s.writeStatusError(w, http.StatusForbidden, "device is revoked")
+	if s.refuseRefreshByStatus(w, r, record, deviceID, "refresh_rejected", map[string]interface{}{"repair": true}) {
 		return nil, false
 	}
 	if record.Status != business.StewardStatusTampered {
 		s.refuseRepairComplete(w, r, record, deviceID, http.StatusConflict, "steward is not tampered", "not_tampered")
 		return nil, false
 	}
-	if s.nonceStore == nil || s.certManager == nil {
+	if !s.canCompleteRepair() {
 		s.writeStatusError(w, http.StatusServiceUnavailable, "repair is not available")
 		return nil, false
 	}
@@ -1035,28 +1040,30 @@ func (s *Server) consumeRepairNonce(w http.ResponseWriter, r *http.Request, reco
 // drop the refreshes queued under the old device ID, sign the CSR. A failure
 // after the rebind restores the old key; the repair is then failed and the
 // steward stays tampered. On false the response has been written.
-func (s *Server) rotateIdentity(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, rot *repairRotation, req *RefreshCompleteRequest) (resp *RefreshCompleteResponse, serials []string, newSerial string, ok bool) {
+func (s *Server) rotateIdentity(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, rot *repairRotation, req *RefreshCompleteRequest) (resp *RefreshCompleteResponse, revocation StewardRevocation, newSerial string, ok bool) {
 	ctx := r.Context()
 	if !s.rebindForRepair(w, r, record, rot, req.RepairID) {
-		return nil, nil, "", false
+		return nil, revocation, "", false
 	}
-	serials, err := revokeStewardSerials(s.certManager, record.ID)
+	revocation, err := s.revokeStewardCertificates(ctx, record.ID)
 	if err != nil {
 		s.logger.Error("repair: revocation failed", "steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
-		s.abortRepairRotation(w, r, record, rot, req.RepairID, "revoke_failed", "failed to revoke the previous certificates")
-		return nil, nil, "", false
+		s.abortRepairRotation(w, r, record, rot, req.RepairID, revocation, err, "revoke_failed", "failed to revoke the previous certificates")
+		return nil, revocation, "", false
 	}
-	s.evictStewardStream(record.ID)
+	s.evictStewardStream(record.ID, "steward credentials replaced")
 	if s.pendingRefreshStore != nil {
 		s.supersedeOpenRefreshes(ctx, record.DeviceID, record.TenantID)
 	}
-	resp, newSerial, err = s.buildRefreshClaimResponse(ctx, record, req.CSRPEM)
+	rebound := *record
+	rebound.DeviceID, rebound.IdentityKeyPub = rot.newDeviceID, rot.newKeyPub
+	resp, newSerial, err = s.buildRefreshClaimResponse(ctx, &rebound, req.CSRPEM)
 	if err != nil {
 		s.logger.Error("repair: certificate issuance failed", "steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
-		s.abortRepairRotation(w, r, record, rot, req.RepairID, "cert_issuance_failed", "failed to issue certificate")
-		return nil, nil, "", false
+		s.abortRepairRotation(w, r, record, rot, req.RepairID, revocation, err, "cert_issuance_failed", "failed to issue certificate")
+		return nil, revocation, "", false
 	}
-	return resp, serials, newSerial, true
+	return resp, revocation, newSerial, true
 }
 
 // rebindForRepair performs the compare-and-swap rebind against the key the
@@ -1066,6 +1073,7 @@ func (s *Server) rebindForRepair(w http.ResponseWriter, r *http.Request, record 
 	err := s.stewardStore.RebindStewardIdentityIf(r.Context(), record.ID, record.IdentityKeyPub, rot.newDeviceID, rot.newKeyPub, rot.newLevel, string(rot.newAlg))
 	switch {
 	case err == nil:
+		s.auditRemovalEndedByStore(r.Context(), record, agentremoval.Controller())
 		return true
 	case errors.Is(err, business.ErrIdentityKeyChanged) || errors.Is(err, business.ErrStewardNotFound):
 		s.refuseRepairComplete(w, r, record, record.DeviceID, http.StatusConflict, "the identity changed; repair was completed elsewhere", "identity_key_changed")
@@ -1080,26 +1088,46 @@ func (s *Server) rebindForRepair(w http.ResponseWriter, r *http.Request, record 
 
 // abortRepairRotation puts the old identity key back after the rebind and fails
 // the repair. The record still holds the old values: record is the pre-rebind
-// read.
-func (s *Server) abortRepairRotation(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, rot *repairRotation, repairID, reason, message string) {
+// read. cause is what stopped the rotation; when it is the status check, the answer is
+// the same refusal as at the first check, and the repair is recorded as failed. The event
+// names what revocation holds.
+func (s *Server) abortRepairRotation(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, rot *repairRotation, repairID string, revocation StewardRevocation, cause error, reason, message string) {
 	err := s.stewardStore.RebindStewardIdentityIf(r.Context(), record.ID, rot.newKeyPub, record.DeviceID, record.IdentityKeyPub, record.KeyProtectionLevel, record.KeyAlgorithm)
+	details := map[string]interface{}{}
 	if err != nil {
 		s.logger.Error("repair: rollback of rebind failed",
 			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+	} else {
+		err = s.putProvenanceBack(r.Context(), *record)
 	}
-	s.failRepairComplete(w, r, record, repairID, http.StatusInternalServerError, message, reason)
+	if err != nil {
+		details["rollback_failed"] = true
+	}
+	var statusErr *stewardStatusError
+	if errors.As(cause, &statusErr) {
+		s.recordRepairFailed(r.Context(), record, repairID, string(statusErr.record.Status), revocation, details)
+		s.refuseRefreshByError(w, r, cause, record.DeviceID, "refresh_rejected", map[string]interface{}{"repair": true})
+		return
+	}
+	s.recordRepairFailed(r.Context(), record, repairID, reason, revocation, details)
+	s.writeStatusError(w, http.StatusInternalServerError, message)
 }
 
 // failRepairComplete answers a completion that failed after the nonce was
 // consumed, with nothing swapped: the repair failed, the steward is still
 // tampered, and the operator asks again.
 func (s *Server) failRepairComplete(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, repairID string, status int, message, reason string) {
-	s.recordRepairAudit(r.Context(), record, auditActionTamperRepairFailed, business.AuditResultFailure, map[string]interface{}{
-		"repair_id": repairID,
-		"codes":     []string{controlplaneTypes.ReasonCodeRepairFailed},
-		"reason":    reason,
-	})
+	s.recordRepairFailed(r.Context(), record, repairID, reason, StewardRevocation{}, map[string]interface{}{})
 	s.writeStatusError(w, status, message)
+}
+
+// recordRepairFailed records that the repair ended without a rotation, why, and which
+// certificates it revoked.
+func (s *Server) recordRepairFailed(ctx context.Context, record *business.StewardRecord, repairID, reason string, revocation StewardRevocation, details map[string]interface{}) {
+	details["repair_id"] = repairID
+	details["codes"] = []string{controlplaneTypes.ReasonCodeRepairFailed}
+	details["reason"] = reason
+	s.recordRepairAudit(ctx, record, auditActionTamperRepairFailed, business.AuditResultFailure, revocation.withAuditDetails(details))
 }
 
 // storeRepairResult keeps the completion result for retries and writes the
@@ -1143,8 +1171,7 @@ func (s *Server) serveRepairRetry(w http.ResponseWriter, r *http.Request, device
 		s.repairDeviceNotFound(w, r, deviceID, req)
 		return
 	}
-	if record.Status == business.StewardStatusRevoked {
-		s.writeStatusError(w, http.StatusForbidden, "device is revoked")
+	if s.refuseRefreshByStatus(w, r, record, deviceID, "refresh_rejected", map[string]interface{}{"repair": true}) {
 		return
 	}
 	if status, reason := s.checkRepairRetry(record, res, req); reason != "" {

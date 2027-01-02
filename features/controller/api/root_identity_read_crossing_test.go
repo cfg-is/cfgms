@@ -73,9 +73,8 @@ func newIdentityReadFixture(t *testing.T) *identityReadFixture {
 	}{{"steward-identity-root", testRootTenantID, &fx.rootSerial}, {"steward-identity-msp", identityMSP, &fx.mspSerial}} {
 		require.NoError(t, stewardStore.RegisterSteward(ctx, &business.StewardRecord{
 			ID: s.id, TenantID: s.tenant, Hostname: s.id, Platform: "linux", Arch: "amd64"}))
-		c, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+		c := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 			CommonName: s.id, Organization: "Test CFGMS", ClientID: s.id, ValidityDays: 365})
-		require.NoError(t, err)
 		*s.serial = c.SerialNumber
 	}
 
@@ -375,6 +374,9 @@ func identityByIDRoutes(fx *identityReadFixture) []identityByIDRoute {
 		{"GET /api/v1/rbac/subjects/{id}/roles", func(f *identityReadFixture, c func(*http.Request, map[string]string) *http.Request) *httptest.ResponseRecorder {
 			return identityServe(s.handleGetSubjectRoles, http.MethodGet, "/", c, map[string]string{"id": f.mspAccountID})
 		}},
+		{"GET /api/v1/rbac/subjects/{id}/query-set", func(f *identityReadFixture, c func(*http.Request, map[string]string) *http.Request) *httptest.ResponseRecorder {
+			return identityServe(s.handleGetSubjectQuerySet, http.MethodGet, "/", c, map[string]string{"id": f.mspAccountID})
+		}},
 		{"GET /api/v1/accounts/{username}/webauthn/credentials", func(f *identityReadFixture, c func(*http.Request, map[string]string) *http.Request) *httptest.ResponseRecorder {
 			return identityServe(s.handleWebAuthnListCredentials, http.MethodGet, "/", c, map[string]string{"username": f.mspAccount})
 		}},
@@ -557,9 +559,8 @@ func TestRootIdentityReads_CertificateListOwnerLookupFault_FailsClosed(t *testin
 	} {
 		require.NoError(t, stewardStore.RegisterSteward(ctx, &business.StewardRecord{
 			ID: s.id, TenantID: s.tenant, Hostname: s.id, Platform: "linux", Arch: "amd64"}))
-		_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+		issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 			CommonName: s.id, Organization: "Test CFGMS", ClientID: s.id, ValidityDays: 365})
-		require.NoError(t, err)
 	}
 
 	// Corrupt the MSP steward's durable record so GetSteward returns a store error

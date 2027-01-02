@@ -14,13 +14,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/pkg/logging"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // The log lines of a variable that a person changes, of a nested workflow's output and of
 // a replayed call that fails name the variables and the destination.
 func TestLogLines_NameVariablesAndDestination(t *testing.T) {
 	const value = "run-variable-value"
-	logDir := logToFile(t)
+	logDir := pkgtesting.LogToFile(t)
 	engine, _ := createTestEngineWithDebug(t)
 	ctx := execStoreCtx("test-tenant")
 	execution, err := engine.ExecuteWorkflow(ctx, createTestWorkflow(), map[string]interface{}{"region": value})
@@ -50,7 +51,7 @@ func TestLogLines_NameVariablesAndDestination(t *testing.T) {
 	waitForWorkflowCompletion(t, nested, 10*time.Second)
 	require.NoError(t, logging.GetGlobalLoggingManager().Flush(context.Background()))
 	lines := map[string]string{}
-	for _, entry := range readLogEntries(t, logDir) {
+	for _, entry := range pkgtesting.ReadLogEntries(t, logDir) {
 		line, err := json.Marshal(entry)
 		require.NoError(t, err)
 		assert.NotContains(t, string(line), value)

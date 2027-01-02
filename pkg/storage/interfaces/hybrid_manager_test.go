@@ -591,6 +591,9 @@ func (s *mockRBACStore) DeleteRole(_ context.Context, _ string) error       { re
 func (s *mockRBACStore) SetRoleQuerySet(_ context.Context, _, _, _ string) error {
 	return nil
 }
+func (s *mockRBACStore) SetRoleQueryLimit(_ context.Context, _ string, _, _ int32) error {
+	return nil
+}
 func (s *mockRBACStore) UpdateRoleAndQuerySet(_ context.Context, _ *common.Role, _ string) error {
 	return nil
 }
@@ -613,6 +616,9 @@ func (s *mockRBACStore) ListSubjects(_ context.Context, _ string, _ common.Subje
 }
 func (s *mockRBACStore) UpdateSubject(_ context.Context, _ *common.Subject) error { return nil }
 func (s *mockRBACStore) DeleteSubject(_ context.Context, _ string) error          { return nil }
+func (s *mockRBACStore) SetSubjectQuerySet(_ context.Context, _, _, _, _ string) error {
+	return nil
+}
 func (s *mockRBACStore) StoreRoleAssignment(_ context.Context, _ *common.RoleAssignment) error {
 	return nil
 }

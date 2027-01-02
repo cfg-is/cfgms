@@ -60,7 +60,10 @@ func presenceGatedIDs(t *testing.T) []string {
 // permissionAssurance, so a new presence-gated permission is covered automatically.
 func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *testing.T) {
 	const path = "/api/v1/test/presence-action"
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeAdminTestCert(t, true)
+	// One server for all cases: each case mints a token of its own.
+	s := setupTestServer(t)
+	bindTestAdminCertOn(t, s, adminCert)
 
 	for _, id := range presenceGatedIDs(t) {
 		parts := strings.SplitN(id, ":", 2)
@@ -74,11 +77,8 @@ func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *te
 			return req
 		}
 		// serve binds a token to `bound`, then presents it on `actual`.
-		// It takes the subtest's t so the cleanups that hold s are released when
-		// that subtest ends, not when the parent test ends.
-		serve := func(t *testing.T, s *Server, bound, actual *http.Request, permID string, relay bool, expires time.Time) *httptest.ResponseRecorder {
+		serve := func(t *testing.T, bound, actual *http.Request, permID string, relay bool, expires time.Time) *httptest.ResponseRecorder {
 			t.Helper()
-			bindTestAdminCertOn(t, s, adminCert)
 			actual.Header.Set(presenceTokenHeader, storeBoundTokenWithExpiry(t, s, bound, permID, relay, expires))
 			rec := httptest.NewRecorder()
 			wrapWithAuth(s, parts[0], parts[1],
@@ -93,7 +93,7 @@ func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *te
 				name = "relay"
 			}
 			t.Run(id+"/"+name+"-minted-exact-request-passes", func(t *testing.T) {
-				rec := serve(t, setupTestServer(t), newReq(http.MethodPost, path+"?a=1", `{"x":1}`),
+				rec := serve(t, newReq(http.MethodPost, path+"?a=1", `{"x":1}`),
 					newReq(http.MethodPost, path+"?a=1", `{"x":1}`), id, relay, valid)
 				assert.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
 			})
@@ -119,15 +119,13 @@ func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *te
 		for field, mk := range mismatches {
 			t.Run(id+"/mismatched-"+field+"-refused", func(t *testing.T) {
 				bound, actual, permID := mk()
-				rec := serve(t, setupTestServer(t), bound, actual, permID, false, valid)
+				rec := serve(t, bound, actual, permID, false, valid)
 				require.Equal(t, http.StatusUnauthorized, rec.Code)
 				assert.Contains(t, rec.Body.String(), "presence_token_action_mismatch")
 			})
 		}
 
 		t.Run(id+"/second-use-refused", func(t *testing.T) {
-			s := setupTestServer(t)
-			bindTestAdminCertOn(t, s, adminCert)
 			token := storeBoundTokenWithExpiry(t, s, newReq(http.MethodPost, path, ""), id, false, valid)
 			handler := wrapWithAuth(s, parts[0], parts[1],
 				func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -144,7 +142,7 @@ func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *te
 		})
 
 		t.Run(id+"/expired-refused", func(t *testing.T) {
-			rec := serve(t, setupTestServer(t), newReq(http.MethodPost, path, ""),
+			rec := serve(t, newReq(http.MethodPost, path, ""),
 				newReq(http.MethodPost, path, ""), id, false, time.Now().Add(-time.Second))
 			require.Equal(t, http.StatusUnauthorized, rec.Code)
 			assert.Contains(t, rec.Body.String(), "presence_token_expired")
@@ -158,7 +156,7 @@ func ioNopCloser(s string) io.ReadCloser { return io.NopCloser(bytes.NewReader([
 func TestRequirePermission_PresenceTap_EscapedPathSegment(t *testing.T) {
 	const base = "/api/v1/test/presence-action/"
 	withPresencePermission(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeAdminTestCert(t, true)
 
 	present := func(s *Server, resource, action, token, target string) *httptest.ResponseRecorder {
 		req := requestWithTLSCert(http.MethodPost, target, adminCert)

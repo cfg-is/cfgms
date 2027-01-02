@@ -67,6 +67,12 @@ func clusterMemberDNA(t *testing.T, id string) *commonpb.DNA {
 	}
 }
 
+// checkedMembership is the cluster membership that config resolution reads for a
+// steward with a registry entry on svc.
+func checkedMembership(svc *ControllerService, stewardID string) ([]string, error) {
+	return (&clusterRegistryAdapter{controllerSvc: svc}).MemberClustersChecked(ctxkeys.WithSystem(context.Background()), stewardID)
+}
+
 // clusterOnlyConfigService returns a config service whose only configuration
 // for tenant-cm stewards is the cm-cluster cluster policy.
 func clusterOnlyConfigService(t *testing.T, controllerSvc *ControllerService) *ConfigurationServiceV2 {
@@ -119,9 +125,11 @@ func TestLoadFromStorage_UnreadableDNAFailsConfigResolution(t *testing.T) {
 	got, err := cfgSvc.GetConfiguration(ctx, req)
 	require.Error(t, err, "an unreadable stored DNA fails config resolution")
 	assert.Nil(t, got, "no \"no configuration\" answer while the DNA is unread")
-	_, err = svc.ListFleetStewardsCheckedFor(ctx, "cluster-member")
-	assert.Error(t, err, "the checked fleet list reports the unread DNA")
-	assert.Len(t, svc.ListFleetStewards(ctx), 1, "the unchecked fleet list is unchanged")
+	_, err = checkedMembership(svc, "cluster-member")
+	assert.Error(t, err, "the membership read reports the unread DNA")
+	listed := svc.ListFleetStewards(ctx)
+	require.Len(t, listed, 1, "the fleet list still lists the steward")
+	assert.True(t, listed[0].DNAUnread())
 
 	status, err := svc.ProcessHeartbeat(ctx, &controllerpb.HeartbeatRequest{StewardId: "cluster-member", Status: "active"})
 	require.NoError(t, err)
@@ -138,15 +146,15 @@ func TestLoadFromStorage_UnreadableDNAFailsConfigResolution(t *testing.T) {
 	require.Equal(t, commonpb.Status_OK, got.Status.Code, got.Status.Message)
 	require.Len(t, got.Config.Config.Resources, 1)
 	assert.Equal(t, "cluster-resource", got.Config.Config.Resources[0].Name)
-	_, err = svc.ListFleetStewardsCheckedFor(ctx, "cluster-member")
-	assert.NoError(t, err)
+	clusters, err := checkedMembership(svc, "cluster-member")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"cm-cluster"}, clusters)
 }
 
-// TestListFleetStewardsCheckedFor_StewardWithoutDNAIsNotAFault: an enrolled
-// steward that never synced DNA (a steward store record and no DNA history)
-// has no DNA, which is not a read fault: the checked list succeeds and config
-// resolution of another steward is unaffected.
-func TestListFleetStewardsCheckedFor_StewardWithoutDNAIsNotAFault(t *testing.T) {
+// TestMemberClustersChecked_StewardWithoutDNAIsNotAFault: a steward that never synced
+// DNA has no DNA, which is not a read fault. It has no clusters, and membership and
+// config resolution of another steward are unaffected.
+func TestMemberClustersChecked_StewardWithoutDNAIsNotAFault(t *testing.T) {
 	ctx := ctxkeys.WithSystem(context.Background())
 	svc, _ := clusterMemberService(t)
 	stewardStore := pkgtesting.SetupTestStorage(t).GetStewardStore()
@@ -155,9 +163,15 @@ func TestListFleetStewardsCheckedFor_StewardWithoutDNAIsNotAFault(t *testing.T) 
 	}))
 	svc.SetStewardStore(stewardStore)
 
-	stewards, err := svc.ListFleetStewardsCheckedFor(ctx, "cluster-member")
+	require.NoError(t, svc.RegisterSteward("no-dna-entry", "tenant-cm", "addr-2", "active"))
+
+	clusters, err := checkedMembership(svc, "no-dna-entry")
 	require.NoError(t, err)
-	assert.Len(t, stewards, 2)
+	assert.Empty(t, clusters)
+	clusters, err = checkedMembership(svc, "cluster-member")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"cm-cluster"}, clusters)
+	assert.Len(t, svc.ListFleetStewards(ctx), 3)
 
 	got, err := clusterOnlyConfigService(t, svc).GetConfiguration(ctx, &controllerpb.ConfigRequest{StewardId: "cluster-member"})
 	require.NoError(t, err)

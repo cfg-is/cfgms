@@ -28,13 +28,14 @@ const (
 	RunInitiatorRelay RunInitiatorKind = "relay"
 )
 
-// RunAuthority names whose permissions an execution acts with.
+// RunAuthority names who authorized the start of an execution. What the run may do comes
+// from the permission list of the version it runs.
 type RunAuthority string
 
 const (
 	// RunAuthorityCaller is the permissions of the person or key that started it.
 	RunAuthorityCaller RunAuthority = "caller"
-	// RunAuthorityGrant is the actions of the automation grant that started it.
+	// RunAuthorityGrant is the automation grant that started it.
 	RunAuthorityGrant RunAuthority = "grant"
 	// RunAuthorityOwner is the authority of a schedule or trigger's owner, checked at
 	// each fire (trigger.FireAuthorizer).

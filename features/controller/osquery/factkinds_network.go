@@ -5,6 +5,23 @@ package osquery
 
 var dnsUnix = query("SELECT type, address FROM dns_resolvers", "dns_resolvers")
 
+var routesUnix = query("SELECT destination, netmask, gateway, interface, metric FROM routes", "routes")
+
+const (
+	interfaceRows = " AS name, d.mac, a.address, a.mask AS netmask, d.mtu " +
+		"FROM interface_details d LEFT JOIN interface_addresses a ON a.interface = d.interface"
+	// On Windows the interface column holds the index of the adapter. An adapter
+	// without an address has its name only in connection_id, a tunnel only in description.
+	interfaceNameWindows = "coalesce(nullif(a.friendly_name, ''), nullif(d.connection_id, ''), nullif(d.description, ''), d.interface)"
+	// The pinned osquery puts the DNS suffixes of an adapter in front of its servers.
+	dnsServersWindows = "CASE WHEN dns_domain_suffix_search_order <> '' " +
+		"AND instr(dns_server_search_order, dns_domain_suffix_search_order) = 1 " +
+		"THEN ltrim(substr(dns_server_search_order, length(dns_domain_suffix_search_order) + 1), ', ') " +
+		"ELSE dns_server_search_order END"
+)
+
+var interfacesUnix = query("SELECT d.interface"+interfaceRows, "interface_details", "interface_addresses")
+
 var networkFactKinds = []FactKind{
 	live("network_interfaces", "Network adapters and their addresses.", columns(
 		"name", "interface name",
@@ -12,25 +29,35 @@ var networkFactKinds = []FactKind{
 		"address", "IP address",
 		"netmask", "network mask",
 		"mtu", "maximum transmission unit",
-	), onAll(query("SELECT d.interface AS name, d.mac, a.address, a.mask AS netmask, d.mtu "+
-		"FROM interface_details d LEFT JOIN interface_addresses a ON a.interface = d.interface",
-		"interface_details", "interface_addresses"))),
+	), map[string]LiveQuery{
+		"linux":   interfacesUnix,
+		"darwin":  interfacesUnix,
+		"windows": query("SELECT "+interfaceNameWindows+interfaceRows, "interface_details", "interface_addresses"),
+	}),
 	live("dns", "DNS resolver settings.", columns(
 		"type", "kind of entry",
 		"address", "server or search domain; on Windows the server list of one adapter",
 	), map[string]LiveQuery{
 		"linux":  dnsUnix,
 		"darwin": dnsUnix,
-		"windows": query("SELECT 'nameserver' AS type, dns_server_search_order AS address FROM interface_details "+
-			"WHERE dns_server_search_order <> ''", "interface_details"),
+		"windows": query("SELECT 'nameserver' AS type, servers AS address FROM (SELECT "+dnsServersWindows+
+			" AS servers FROM interface_details) WHERE servers <> ''", "interface_details"),
 	}),
-	live("routes", "Routing table.", columns(
+	live("routes", "Routing table.", ordered("netmask", OrderNumber, columns(
 		"destination", "destination address",
 		"netmask", "prefix length",
-		"gateway", "gateway address",
+		"gateway", "gateway address, empty on Windows for an IPv4 route that is not a default route",
 		"interface", "outgoing interface",
 		"metric", "route metric",
-	), onAll(query("SELECT destination, netmask, gateway, interface, metric FROM routes", "routes"))),
+	)), map[string]LiveQuery{
+		"linux":  routesUnix,
+		"darwin": routesUnix,
+		// There osquery gives an IPv4 route the gateway of its adapter, except on the loopback interface.
+		"windows": query("SELECT destination, netmask, gateway, interface, metric FROM routes "+
+			"WHERE netmask = 0 OR instr(destination, ':') > 0 "+
+			"UNION ALL SELECT destination, netmask, '' AS gateway, interface, metric FROM routes "+
+			"WHERE netmask <> 0 AND instr(destination, ':') = 0", "routes"),
+	}),
 	live("listening_ports", "Ports that accept connections.", columns(
 		"port", "port number",
 		"protocol", "IANA protocol number",

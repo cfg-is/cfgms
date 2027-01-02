@@ -212,7 +212,8 @@ answers 403 unless all four conditions hold:
 Every node of a controller cluster applies the same four conditions, so the download
 succeeds whichever node answers it. A node that does not hold the steward in its live
 registry (the steward registered or is connected through a peer node) reads the
-steward's record from the shared steward store, and checks its status there.
+steward's record from the shared steward store, and checks its status there. A node that
+cannot read the steward's record answers 403, whether or not it holds the steward.
 
 `?tenant=` selects the namespace the same way it does on the anonymous
 `/api/v1/public/steward-binaries/...` route. Only published and approved binaries are
@@ -324,7 +325,8 @@ steward-2890769947334169918            v0.5.11   committed  2026-06-08T14:30:00Z
 
 ## Step 5b: Roll back an upgrade
 
-Use `cfg steward upgrade rollback` to roll back a dispatched upgrade:
+Use `cfg steward upgrade rollback` to dispatch the steward of an upgrade back to an earlier
+version:
 
 ```
 cfg steward upgrade rollback --upgrade-id <id> [--to-version <ver>]
@@ -335,12 +337,38 @@ cfg steward upgrade rollback --upgrade-id <id> [--to-version <ver>]
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--upgrade-id` | Yes | Upgrade record ID to roll back |
-| `--to-version` | No | Target version to roll back to (optional; used with `--upgrade-id`) |
+| `--to-version` | No | Target version (default: the version the steward ran before the upgrade) |
 | `--url` | No | Controller API URL |
 
 Rollback requires an explicit `--upgrade-id`. There is no selector-based
 most-recent rollback — the upgrade record must be identified explicitly to
 prevent accidental fleet-wide rollbacks.
+
+### How the target is chosen
+
+When the controller creates an upgrade record, it stores in it the version that the steward
+last reported running. Without `--to-version` the rollback targets that version.
+
+`--to-version` is needed when the record holds no version to go back to:
+
+- the controller knew no version of the steward when it created the record, or one that it does
+  not store: a version is stored only in the form `vX.Y.Z` or `vX.Y.Z-suffix`, with at most 63
+  characters and no `..`;
+- the steward already ran the version that the upgrade dispatched;
+- the record was written by a controller release that did not store the previous version.
+
+The controller then answers `400 MISSING_VERSION` with a message that names `--to-version`,
+creates no record and sends no command.
+
+A target chosen either way must be published and approved for the platform and architecture
+of the upgrade; the answer is otherwise `404 BINARY_NOT_FOUND` or `403 NOT_APPROVED`.
+
+An accepted rollback creates a new upgrade record and sends the steward the same command as
+an upgrade. By default a steward refuses a target that is not newer than the version it runs.
+The rollback does not change that, so this command does not by itself bring a steward back to
+an older version.
+
+### Clusters
 
 In a controller cluster the rollback can be sent to any node: it needs only the
 upgrade record, which every node reads from the shared database. Without an
@@ -349,7 +377,7 @@ upgrade store the request returns `503 UPGRADE_STORE_UNAVAILABLE`.
 ### Examples
 
 ```bash
-# Roll back a specific upgrade
+# Roll back to the version the steward ran before the upgrade
 cfg steward upgrade rollback --upgrade-id abc123-upgrade-id
 
 # Roll back to a specific prior version
@@ -358,10 +386,11 @@ cfg steward upgrade rollback --upgrade-id abc123-upgrade-id --to-version v0.5.10
 
 ### Output
 
+The ID of the new upgrade record and the status of the request:
+
 ```
-DEVICE                                STATUS
-------                                ------
-steward-1780659937223058807           rolled_back
+Upgrade id: def456-upgrade-id
+Status: accepted
 ```
 
 ## Launchers
@@ -883,7 +912,10 @@ again too, as for the steps before the write. An uninstall drops the change (rem
 `pending.json`) and goes on.
 
 `cfgms-steward uninstall --purge` removes the `launchers/` directory with the rest of the
-launcher root.
+launcher root. On a Linux or macOS host that also runs a controller it removes only the
+launcher's own files there (`versions/`, `launchers/`, `state.json` and the other state files)
+and then the root when nothing else is in it. On Windows it always removes only these files and
+keeps the root.
 
 ## Upgrade state machine
 

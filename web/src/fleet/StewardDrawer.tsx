@@ -17,6 +17,8 @@ import DnaDrawer, { useStewardDna, type StewardDnaState } from './DnaDrawer.tsx'
 import ShellTab from './ShellTab.tsx'
 import LiveActivityTab from './LiveActivityTab.tsx'
 import RebootWindowEditor from './RebootWindowEditor.tsx'
+import NeverConnectedSection from './NeverConnectedSection.tsx'
+import type { Steward } from './columns.ts'
 
 type DrawerTabKey = 'dna' | 'config' | 'shell' | 'live'
 
@@ -75,9 +77,12 @@ function downloadJson(filename: string, value: unknown): void {
 
 export default function StewardDrawer({
   stewardId,
+  steward,
   onClose,
 }: {
   stewardId: string
+  /** The steward's row in the loaded fleet page, when it is on that page. */
+  steward?: Steward
   onClose: () => void
 }) {
   const [expanded, setExpanded] = useState(false)
@@ -201,6 +206,15 @@ export default function StewardDrawer({
             </svg>
           </button>
         </div>
+
+        {steward?.never_connected && (
+          <div className="db">
+            <NeverConnectedSection
+              neverConnected={steward.never_connected}
+              reasons={steward.health_reasons ?? []}
+            />
+          </div>
+        )}
 
         {/* Tab strip */}
         <div role="tablist" aria-label="Asset sections" onKeyDown={onTabKeyDown}>

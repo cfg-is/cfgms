@@ -29,6 +29,12 @@ const ManifestPath = "/api/v1/public/steward-revocation-manifest"
 // or non-https base rather than silently degrading a security-sensitive fetch to
 // plaintext or an unconfigured destination.
 func BuildManifestURL(controllerHTTPSBaseURL string) (string, error) {
+	return BuildControllerURL(controllerHTTPSBaseURL, ManifestPath)
+}
+
+// BuildControllerURL joins path to the steward's configured controller HTTPS REST
+// base. It refuses an empty, unparsable or non-https base.
+func BuildControllerURL(controllerHTTPSBaseURL, path string) (string, error) {
 	if controllerHTTPSBaseURL == "" {
 		return "", fmt.Errorf("controller HTTPS base URL is not configured")
 	}
@@ -40,7 +46,7 @@ func BuildManifestURL(controllerHTTPSBaseURL string) (string, error) {
 		return "", fmt.Errorf("controller HTTPS base URL must use https, got %q", base.Scheme)
 	}
 	resolved := *base
-	resolved.Path = strings.TrimSuffix(base.Path, "/") + ManifestPath
+	resolved.Path = strings.TrimSuffix(base.Path, "/") + path
 	resolved.RawQuery = ""
 	resolved.Fragment = ""
 	return resolved.String(), nil

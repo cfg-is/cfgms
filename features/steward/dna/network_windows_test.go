@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	pkgdna "github.com/cfgis/cfgms/pkg/dna"
 )
 
 func TestWindowsNetworkCollector(t *testing.T) {
@@ -45,22 +47,12 @@ func TestWindowsNetworkCollector(t *testing.T) {
 		}
 	})
 
-	t.Run("CollectFirewall", func(t *testing.T) {
-		attrs := make(map[string]string)
-		err := collector.CollectFirewall(ctx, attrs)
+	t.Run("FirewallProfiles", func(t *testing.T) {
+		profiles, err := collector.FirewallProfiles(ctx)
 		require.NoError(t, err)
-
-		assert.NotEmpty(t, attrs["windows_firewall_domain_profile"], "domain firewall profile must be set")
-		assert.NotEmpty(t, attrs["windows_firewall_private_profile"], "private firewall profile must be set")
-		assert.NotEmpty(t, attrs["windows_firewall_public_profile"], "public firewall profile must be set")
-
-		validStates := map[string]bool{"enabled": true, "disabled": true}
-		assert.True(t, validStates[attrs["windows_firewall_domain_profile"]],
-			"domain profile must be 'enabled' or 'disabled', got: %q", attrs["windows_firewall_domain_profile"])
-		assert.True(t, validStates[attrs["windows_firewall_private_profile"]],
-			"private profile must be 'enabled' or 'disabled', got: %q", attrs["windows_firewall_private_profile"])
-		assert.True(t, validStates[attrs["windows_firewall_public_profile"]],
-			"public profile must be 'enabled' or 'disabled', got: %q", attrs["windows_firewall_public_profile"])
+		for _, profile := range profiles {
+			assert.Contains(t, []string{pkgdna.FirewallOn, pkgdna.FirewallOff}, profile.State, profile.Name)
+		}
 	})
 
 	t.Run("CollectInterfaces_PopulatesInterfaceCount", func(t *testing.T) {
@@ -125,52 +117,5 @@ Persistent Routes:
 		attrs := make(map[string]string)
 		collector.parseWindowsRouteOutput("some unrelated output\n", attrs)
 		assert.Empty(t, attrs["default_gateway"])
-	})
-}
-
-func TestParseNetshFirewallOutput(t *testing.T) {
-	collector := &WindowsNetworkCollector{}
-
-	sampleOutput := `
-Domain Profile Settings:
-----------------------------------------------------------------------
-State                                 ON
-
-
-Private Profile Settings:
-----------------------------------------------------------------------
-State                                 OFF
-
-
-Public Profile Settings:
-----------------------------------------------------------------------
-State                                 ON
-
-Ok.
-`
-
-	t.Run("ParsesAllProfiles", func(t *testing.T) {
-		attrs := make(map[string]string)
-		collector.parseNetshFirewallOutput(sampleOutput, attrs)
-		assert.Equal(t, "enabled", attrs["windows_firewall_domain_profile"])
-		assert.Equal(t, "disabled", attrs["windows_firewall_private_profile"])
-		assert.Equal(t, "enabled", attrs["windows_firewall_public_profile"])
-	})
-
-	t.Run("EmptyOutput_NoAttributes", func(t *testing.T) {
-		attrs := make(map[string]string)
-		collector.parseNetshFirewallOutput("", attrs)
-		assert.Empty(t, attrs["windows_firewall_domain_profile"])
-		assert.Empty(t, attrs["windows_firewall_private_profile"])
-		assert.Empty(t, attrs["windows_firewall_public_profile"])
-	})
-
-	t.Run("AllDisabled", func(t *testing.T) {
-		output := "Domain Profile Settings:\nState OFF\nPrivate Profile Settings:\nState OFF\nPublic Profile Settings:\nState OFF\n"
-		attrs := make(map[string]string)
-		collector.parseNetshFirewallOutput(output, attrs)
-		assert.Equal(t, "disabled", attrs["windows_firewall_domain_profile"])
-		assert.Equal(t, "disabled", attrs["windows_firewall_private_profile"])
-		assert.Equal(t, "disabled", attrs["windows_firewall_public_profile"])
 	})
 }

@@ -22,6 +22,7 @@ import (
 // queued command is then sent. The test connects nothing itself, so it fails when New
 // does not give the run manager the dispatcher as its device lock releaser.
 func TestStartupWiring_CancelRunFreesDevice(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _ := relayWiringStart(t, relayWiringConfig(t))
 	id := capWiringRegister(t, srv)

@@ -154,6 +154,13 @@ type Engine struct {
 	secrets       secretsif.SecretStore
 	approvalStore business.ApprovalStore
 	approvalLease time.Duration
+	// claimEndWindow is how long the end of a resumed run tries to end the claim of its
+	// approval.
+	claimEndWindow time.Duration
+	// overdueClaims are the approvals whose steps are over on this node while the store
+	// could not end their claim (endClaim). This node does not claim them again, and its
+	// recovery ends them (endOverdueClaims). By approvalKey, guarded by mutex.
+	overdueClaims map[string]*business.WorkflowApproval
 	nodeID        string
 	baseCtx       context.Context
 	baseCancel    context.CancelFunc
@@ -206,8 +213,10 @@ func NewEngine(moduleFactory ModuleLoader, logger logging.Logger, secrets secret
 		moveResourceToClusterExecutor: moveResourceToClusterExecutor,
 		secrets:                       secrets,
 		approvalLease:                 defaultApprovalLease,
+		claimEndWindow:                approvalStoreTimeout,
 		nodeID:                        defaultApprovalNodeID(),
 		resuming:                      make(map[string]struct{}),
+		overdueClaims:                 make(map[string]*business.WorkflowApproval),
 		executionRetention:            DefaultExecutionRetention,
 		terminalSaveWindow:            terminalSaveWindow,
 		terminalSavePause:             terminalSavePause,
@@ -840,32 +849,47 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 		Done:                 make(chan struct{}),
 	}
 
-	// Store execution
 	e.mutex.Lock()
 	e.executions[executionID] = execution
 	e.mutex.Unlock()
+	e.launch(execution, workflow, releaseRestricted)
+
+	return execution, nil
+}
+
+// launch stores a new execution and runs its steps in the background; release ends what
+// holds the bounds of a restricted run. Shutdown cancels the run and waits for it and for
+// its store writes. Once Shutdown has begun nothing is started: the execution ends as
+// cancelled, as a run that a shutdown cuts short, and is stored only in that state. The
+// caller makes that one write, so it can come after Shutdown has returned.
+func (e *Engine) launch(execution *WorkflowExecution, workflow Workflow, release func()) {
+	logger := e.logger.WithTenant(execution.TenantID)
+	if !e.startBackground() {
+		execution.Finish(StatusCancelled, time.Now(), "", nil)
+		execution.Cancel()
+		release()
+		e.persistExecution(execution)
+		close(execution.Done)
+		logger.InfoCtx(execution.Context, "Workflow execution not started: the engine is shut down",
+			"operation", "workflow_execute",
+			"execution_id", execution.ID)
+		return
+	}
+	defer e.background.Done()
 	e.persistExecution(execution)
 
-	logger := e.logger.WithTenant(tenantID)
-
-	logger.InfoCtx(ctx, "Starting workflow execution",
+	logger.InfoCtx(execution.Context, "Starting workflow execution",
 		"operation", "workflow_execute",
-		"execution_id", executionID,
+		"execution_id", execution.ID,
 		"workflow", workflow.Name,
 		"step_count", len(workflow.Steps))
 
-	// Start execution in goroutine. Shutdown cancels the run and waits for it, so
-	// no store write happens after Shutdown returns.
-	stop := context.AfterFunc(e.baseCtx, cancel)
-	e.background.Add(1)
-	go func() {
-		defer e.background.Done()
+	stop := context.AfterFunc(e.baseCtx, execution.Cancel)
+	e.background.Go(func() {
 		defer stop()
-		defer releaseRestricted()
+		defer release()
 		e.executeWorkflowAsync(execution, workflow)
-	}()
-
-	return execution, nil
+	})
 }
 
 // executeWorkflowAsync executes the workflow asynchronously
@@ -893,9 +917,17 @@ func (e *Engine) runWorkflowSteps(execution *WorkflowExecution, workflow Workflo
 	// released by Done sees the terminal state already written through.
 	defer func() { storedTerminal = e.saveExecution(execution) }()
 
-	execution.SetStatus(StatusRunning)
-	e.persistExecution(execution)
+	// A run cancelled before it got here stays cancelled: its context is done, so no step runs.
+	if execution.SetStatus(StatusRunning) {
+		e.persistExecution(execution)
+	}
 
+	var once sync.Once
+	finish := func() {
+		if onFinished != nil {
+			once.Do(onFinished) // a panic in onFinished itself does not call it again
+		}
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			panicErr := NewWorkflowError(
@@ -910,6 +942,7 @@ func (e *Engine) runWorkflowSteps(execution *WorkflowExecution, workflow Workflo
 			e.logger.Error("Workflow execution panicked",
 				"execution_id", execution.ID,
 				"error", panicErr.FullError())
+			finish()
 		}
 	}()
 
@@ -917,9 +950,7 @@ func (e *Engine) runWorkflowSteps(execution *WorkflowExecution, workflow Workflo
 	err := e.executeSteps(execution.Context, steps, execution)
 
 	if e.endEarly(execution, workflow, err) {
-		if onFinished != nil {
-			onFinished()
-		}
+		finish()
 		return
 	}
 
@@ -960,9 +991,7 @@ func (e *Engine) runWorkflowSteps(execution *WorkflowExecution, workflow Workflo
 			"execution_id", execution.ID,
 			"duration", endTime.Sub(execution.StartTime))
 	}
-	if onFinished != nil {
-		onFinished()
-	}
+	finish()
 }
 
 // endEarly ends the run without the failed/completed bookkeeping when it has
@@ -1591,7 +1620,14 @@ func (e *Engine) executeConditionalStep(ctx context.Context, step Step, executio
 	return e.executeSteps(ctx, step.Steps, execution)
 }
 
-// CancelExecution cancels a running workflow execution
+// CancelExecution cancels a workflow execution this node runs, or one that waits for an
+// approval. A cancelled run stays cancelled on every node and after a restart: its approval
+// is closed in the store. When that fails it returns an error: a run that waits still waits,
+// and a run at work is stopped and its approval closed by the next recovery that can. Only
+// when the run could not be stored either does a restart, or the end of the claim lease,
+// resume it. An execution that completed or failed before the cancel is ErrExecutionEnded; a
+// second cancel of a cancelled one is not an error. A run that another node continues is
+// business.ErrApprovalAlreadyDecided, and goes on there.
 func (e *Engine) CancelExecution(executionID string) error {
 	e.mutex.RLock()
 	execution, exists := e.executions[executionID]
@@ -1601,12 +1637,63 @@ func (e *Engine) CancelExecution(executionID string) error {
 		return fmt.Errorf("%w: %s", ErrExecutionNotFound, executionID)
 	}
 
-	if execution.Cancel != nil {
-		execution.Cancel()
-		execution.Finish(StatusCancelled, time.Now(), "", nil)
-		e.persistExecution(execution)
+	if execution.Cancel == nil {
+		return nil
 	}
+	takenOver := e.takenOver(execution)
+	if takenOver {
+		e.letGoOf(execution) // before it is stopped: its end must not end the claim of the other node
+	}
+	// A run at work is cancelled before its context is, so a step that swallows the
+	// interruption cannot complete the run in between.
+	waits := execution.cancelUnlessWaiting(time.Now())
+	execution.Cancel()
+	execution.gateMu.Lock()
+	defer execution.gateMu.Unlock()
+	if execution.endedUncancelled() {
+		return ErrExecutionEnded
+	}
+	switch {
+	case takenOver:
+		return errRunContinued
+	case waits:
+		return e.cancelWaiting(execution)
+	}
+	return e.closeCancelled(execution)
+}
 
+// closeCancelled stores a run that was cancelled at work and closes its approvals. The caller
+// holds execution.gateMu.
+func (e *Engine) closeCancelled(execution *WorkflowExecution) error {
+	atGate := execution.waitsFor.Load() != nil
+	if !atGate {
+		e.persistExecution(execution) // first: it says that the run is over when the claim stays open
+	}
+	err := e.closeGates(execution)
+	if errors.Is(err, errRunContinued) {
+		e.letGoOf(execution)
+		return err
+	}
+	if atGate {
+		execution.unsettled.Store(false)
+		e.persistExecution(execution)
+		e.endCancelledTail(execution)
+	}
+	e.dropCheckpoint(execution)
+	return err
+}
+
+// cancelWaiting cancels a run that waits at its gate. The approval is closed first: when that
+// fails the run still waits. The caller holds execution.gateMu.
+func (e *Engine) cancelWaiting(execution *WorkflowExecution) error {
+	if err := e.closeGates(execution); err != nil {
+		return err
+	}
+	execution.Finish(StatusCancelled, time.Now(), "", nil)
+	execution.cancelUnlessWaiting(time.Now()) // stores that a cancel ended it
+	e.persistExecution(execution)
+	e.dropCheckpoint(execution)
+	e.endGrantBinding(execution)
 	return nil
 }
 
@@ -1620,13 +1707,9 @@ func (e *Engine) PauseExecution(executionID string) error {
 		return fmt.Errorf("execution not found: %s", executionID)
 	}
 
-	currentStatus := execution.GetStatus()
-	if currentStatus != StatusRunning {
-		return fmt.Errorf("cannot pause execution in status: %s", currentStatus)
+	if execution.GetStatus() != StatusRunning || !execution.SetStatus(StatusPaused) {
+		return fmt.Errorf("cannot pause execution in status: %s", execution.GetStatus())
 	}
-
-	// Set execution status to paused
-	execution.SetStatus(StatusPaused)
 
 	e.logger.Info("Paused workflow execution",
 		"execution_id", executionID,
@@ -1645,13 +1728,9 @@ func (e *Engine) ResumeExecution(executionID string) error {
 		return fmt.Errorf("execution not found: %s", executionID)
 	}
 
-	currentStatus := execution.GetStatus()
-	if currentStatus != StatusPaused {
-		return fmt.Errorf("cannot resume execution in status: %s", currentStatus)
+	if execution.GetStatus() != StatusPaused || !execution.SetStatus(StatusRunning) {
+		return fmt.Errorf("cannot resume execution in status: %s", execution.GetStatus())
 	}
-
-	// Set execution status back to running
-	execution.SetStatus(StatusRunning)
 
 	e.logger.Info("Resumed workflow execution",
 		"execution_id", executionID,

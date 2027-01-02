@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/cfgis/cfgms/api/proto/common"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // Bulk operations
@@ -85,14 +86,18 @@ func (s *DatabaseRBACStore) StoreBulkRoles(ctx context.Context, roles []*common.
 
 	// Use batch insert for efficiency
 	for _, role := range roles {
+		if err := business.CheckNamedQueryLimit(role.QueryLimit); err != nil {
+			return err
+		}
 		permissionIDsJSON, err := json.Marshal(role.PermissionIds)
 		if err != nil {
 			return fmt.Errorf("failed to serialize permission IDs for role %s: %w", role.Id, err)
 		}
 
 		query := `
-			INSERT INTO rbac_roles (id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE(NULLIF($9::text, ''), $10::text))
+			INSERT INTO rbac_roles (id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id, query_limit)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE(NULLIF($9::text, ''), $10::text),
+				COALESCE(NULLIF($11::integer, 0), $12::integer))
 			ON CONFLICT (id) DO UPDATE SET
 				name = EXCLUDED.name,
 				description = EXCLUDED.description,
@@ -137,40 +142,11 @@ func (s *DatabaseRBACStore) StoreBulkSubjects(ctx context.Context, subjects []*c
 
 	// Use batch insert for efficiency
 	for _, subject := range subjects {
-		roleIDsJSON, err := json.Marshal(subject.RoleIds)
+		args, err := subjectUpsertArgs(subject)
 		if err != nil {
-			return fmt.Errorf("failed to serialize role IDs for subject %s: %w", subject.Id, err)
+			return err
 		}
-
-		attributesJSON, err := json.Marshal(subject.Attributes)
-		if err != nil {
-			return fmt.Errorf("failed to serialize attributes for subject %s: %w", subject.Id, err)
-		}
-
-		query := `
-			INSERT INTO rbac_subjects (id, type, display_name, tenant_id, role_ids, is_active, attributes)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
-			ON CONFLICT (id) DO UPDATE SET
-				type = EXCLUDED.type,
-				display_name = EXCLUDED.display_name,
-				tenant_id = EXCLUDED.tenant_id,
-				role_ids = EXCLUDED.role_ids,
-				is_active = EXCLUDED.is_active,
-				attributes = EXCLUDED.attributes,
-				updated_at = NOW()
-		`
-
-		_, err = tx.ExecContext(ctx, query,
-			subject.Id,
-			int32(subject.Type),
-			subject.DisplayName,
-			subject.TenantId,
-			roleIDsJSON,
-			subject.IsActive,
-			attributesJSON,
-		)
-
-		if err != nil {
+		if _, err := tx.ExecContext(ctx, upsertSubjectSQL, args...); err != nil {
 			return fmt.Errorf("failed to store subject %s: %w", subject.Id, err)
 		}
 	}

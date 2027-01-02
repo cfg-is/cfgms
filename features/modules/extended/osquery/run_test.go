@@ -74,12 +74,15 @@ func TestRun_FixedArgumentsAndEnvironment(t *testing.T) {
 		"--config_plugin=filesystem", "--config_path=" + p("osquery.conf"),
 		"--disable_extensions",
 		"--extensions_autoload=" + p("extensions.load"), "--extensions_socket=" + p("osquery.em"),
-		"--disable_events", "--disable_audit", "--disable_carver", "--carver_disable_function",
+		"--disable_events", "--disable_carver", "--carver_disable_function",
 		"--disable_distributed", "--disable_enrollment",
 		"--disable_database", "--database_path=" + p("osquery.db"), "--ephemeral",
 		"--disable_logging", "--logger_path=" + p("log"),
 		"--disable_watchdog",
 		"--enable_tables=os_version,users",
+	}
+	if goruntime.GOOS != "windows" {
+		wantArgs = append(wantArgs, "--disable_audit")
 	}
 	if args := strings.Split(got["args"], "\n"); !slices.Equal(args, wantArgs) {
 		t.Errorf("arguments = %q\nwant        %q", args, wantArgs)
@@ -615,8 +618,9 @@ func TestRun_StartFailure(t *testing.T) {
 // The queries of this package pass the same check as every other query, on each
 // platform.
 func TestProductQueriesPassTheCheck(t *testing.T) {
-	for kind, sql := range kindToQuery {
+	for kind := range kindToQuery {
 		for _, platform := range []string{"linux", "darwin", "windows"} {
+			sql, _ := factQuery(platform, kind)
 			q, err := CheckQuery(platform, SafeTables(), sql)
 			if err != nil {
 				t.Errorf("%s on %s: %v", kind, platform, err)

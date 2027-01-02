@@ -15,7 +15,7 @@ import (
 // change and reads only safe tables.
 func FuzzCheckQuery(f *testing.F) {
 	for _, seed := range []string{
-		queryCPU, queryMemory, queryOS, queryBIOS,
+		queryCPU, queryMemory, queryOS, queryOSWindows, queryBIOS,
 		"SELECT * FROM processes",
 		"SELECT * FROM file",
 		"SELECT 'it''s' || x'41' FROM uptime -- x",
@@ -23,6 +23,7 @@ func FuzzCheckQuery(f *testing.F) {
 		"SELECT p.name AS n FROM processes p LEFT JOIN users u USING (uid) WHERE n LIKE '%a' ESCAPE '\\' ORDER BY 1 DESC NULLS LAST LIMIT 5 OFFSET 2",
 		"SELECT CASE days WHEN 1.5 THEN 'a' ELSE CAST(days AS text) END FROM uptime WHERE days IS NOT DISTINCT FROM 1",
 		"SELECT name FROM users, last WHERE uid IN (1, 2) AND EXISTS (SELECT 1 FROM time)",
+		"SELECT f.pid FROM process_open_files f JOIN processes p USING (pid) WHERE f.pid = 1 OR f.pid IN (2, 3) OR 4 = p.pid",
 		"SELECT a+a FROM (SELECT days+days AS a FROM uptime) GROUP BY a HAVING count(*) > 1",
 	} {
 		f.Add(seed)

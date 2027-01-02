@@ -39,6 +39,7 @@ import (
 // goroutines introduced by this helper are checked for leaks.
 func newClusterModeHAManager(t *testing.T, caCertPath string, certMgr *cert.Manager) *ha.Manager {
 	t.Helper()
+	requireSequential(t)
 
 	// Snapshot pre-existing goroutines; goleak.VerifyNone (registered below, runs last)
 	// will only flag goroutines that are NEW relative to this snapshot.
@@ -263,11 +264,10 @@ func makeCommercialTestCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey, [
 // Uses certMgr.GenerateClientCertificate so the cert is signed by the controller CA.
 func makeCommercialTestClientCert(t *testing.T, certMgr *cert.Manager) tls.Certificate {
 	t.Helper()
-	clientCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	clientCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "test-admin-client",
 		ValidityDays: 1,
 	})
-	require.NoError(t, err)
 
 	tlsCert, err := tls.X509KeyPair(clientCert.CertificatePEM, clientCert.PrivateKeyPEM)
 	require.NoError(t, err)

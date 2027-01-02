@@ -125,6 +125,70 @@ up to 5 seconds and are then answered with `503`, the code `CHANGES_PAUSED` and
 `Retry-After` in seconds. Such a request was not carried out and can be sent again. A
 session stays valid; a logout that is answered this way has not ended it.
 
+<a id="undecided-stewards"></a>
+### Stewards a selector could not decide
+
+A fleet selector or filter such as `os:linux` is decided by the DNA of each steward. For a
+steward that is connected to the node that answers, this is the DNA that the node holds of
+it. For any other steward, or when the node holds none, it is the DNA stored last. "Unread DNA" means that the node needs
+the stored DNA of a steward and cannot read it. When such a steward does not match by what
+the controller knows of it without the DNA, it is left out of the result.
+
+A term on tags (`tag:web-server`, `dna.tags:web-server`, or the `tag` parameter) is decided by the
+[tags the controller keeps](../architecture/controller-operating-model.md#controller-side-tag-store-issue-2542) together with a tag in the DNA. "Unread tags" means that
+the tag store cannot be read, or not for this steward. A steward with unread tags that does not
+match, but matches every term that is not on tags, is left out of the result for this reason. A node without
+a tag store is not such a case: no steward has controller tags there.
+
+The response then has a header with a JSON value, one header for each reason:
+
+```
+X-Stewards-Undecided: {"count":2,"reason":"dna_unreadable","steward_ids":["steward-a","steward-b"]}
+X-Stewards-Undecided-Tags: {"count":1,"reason":"tags_unreadable","steward_ids":["steward-c"]}
+```
+
+| Field | Meaning |
+|---|---|
+| `count` | Number of all the stewards left out for this reason that the caller may read |
+| `reason` | `dna_unreadable` or `tags_unreadable` |
+| `steward_ids` | Their IDs in sorted order, at most 50. The value is ASCII: other characters are JSON `\u` escapes |
+
+A header is absent when there is no such steward. A steward with unread DNA and unread tags is
+only in the first one. The headers name only stewards the caller may
+read. A route that acts on the stewards does not name a `deregistered` or `revoked` one
+(see [Targets of an action](#action-targets)). A header can be there on a refusal too, for
+example when nothing matched. A steward in [`GET /api/v1/stewards`](#get-apiv1stewards)
+with unread DNA has `dna_unreadable: true`, so the list shows all of them, not only
+the 50 the header lists. The list has no such field for unread tags. A list without `q` or a filter parameter leaves some stewards out
+[by default](#steward-list-defaults).
+
+These routes send them: `GET /api/v1/stewards` with `q` or a filter parameter,
+`POST /api/v1/fleet/resolve`, `POST /api/v1/config/push`, `POST /api/v1/jobs`,
+`POST /api/v1/stewards/upgrade`, `POST /api/v1/runs/command`,
+`POST /api/v1/query`, `POST /api/v1/query/raw`, `POST /api/v1/operator-payload/sign/begin`,
+`POST /api/v1/operator-payload/library-run/envelope`, `POST /api/v1/rollout` and
+`GET /api/v1/rollout/{rollout_id}` of a rollout in progress. The two rollout routes select by
+ring, not by tags, so they never send the second header.
+
+A script step and a `query_ring_health` step of a workflow send no header. They list the
+devices left out in their output as `undecided_devices`.
+
+What follows from unread DNA when a steward is targeted anyway, for example by its ID:
+
+- A library script with a parameter that takes its value from the DNA of the device
+  (a `dna_path` or an admin DNA binding) is refused for all devices of the step, and nothing
+  is queued, unless the run gives a value for that parameter.
+- A rolling batch job puts the steward in a batch of its own, because it can be in any
+  cluster.
+- The health counts of a rollout ring, and those of `query_ring_health`, count a steward
+  whose ring cannot be read when its latest upgrade to the version failed: as failed, or as
+  on-version when it reports that version now. They leave any other such steward out.
+
+What follows from unread tags when a steward is targeted anyway: a library script with a
+parameter whose value depends on the DNA path `tags` is also refused for all devices of the
+step, and nothing is queued, unless the run gives a value for that parameter. See
+[Library script parameters](../modules/script-module.md#library-script-parameters).
+
 ## Endpoints
 
 This is an integration/behavior guide, not a second exhaustive schema catalog.
@@ -179,7 +243,7 @@ A steward whose stored identity cannot reconnect re-admits with its device ident
 
 Issues a single-use nonce (60 s) for the device.
 
-**Response:** `200 {"nonce": "<base64url>", "server_ts": <unix nanoseconds>, "expires_in": 60}`. `403` revoked device, `404` unknown device.
+**Response:** `200 {"nonce": "<base64url>", "server_ts": <unix nanoseconds>, "expires_in": 60}`. `403` revoked or deregistered steward (no nonce is issued), `404` unknown device.
 
 #### POST /api/v1/stewards/{device_id}/refresh/complete
 
@@ -190,7 +254,7 @@ Submits the proof and a CSR over a fresh keypair generated on the steward.
 **Response:**
 - `200` — issued now (tenant policy `auto_accept`): `client_cert`, `ca_cert`, `issuer_chain`, `signing_cert` (the current signing certificate followed by its own issuer chain), `server_cert` (the same certificate alone), `steward_id`, `tenant_id`, `transport_address`. No private key is ever returned.
 - `202` — queued for approval: `{"status": "queued", "pending_id": "..."}`. A new request from the same device supersedes its open one.
-- `401` bad or expired proof, `403` revoked or refused by policy, `404` unknown device.
+- `401` bad or expired proof, `403` revoked or deregistered steward (whatever the tenant policy says) or refused by policy, `404` unknown device.
 
 #### POST /api/v1/stewards/{device_id}/refresh/claim
 
@@ -201,10 +265,12 @@ Collects the outcome of a queued request, with a fresh challenge's proof. The ap
 **Response:**
 - `200` — approved: the same certificate bundle as `/refresh/complete`'s `200`. Delivered exactly once; the entry is then `claimed`.
 - `202` — still pending.
-- `401` bad or expired proof, `403` rejected or revoked.
-- `404` — unknown, expired, already claimed, or belonging to another device: the steward files a new request. A `200` lost in transit therefore costs one more approval under `require_approval`.
+- `401` bad or expired proof, `403` rejected request, or revoked or deregistered steward.
+- `404` — unknown, expired, already claimed, belonging to another device, or signed for another steward (the device registered again since): the steward files a new request. A `200` lost in transit therefore costs one more approval under `require_approval`.
 
-Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`).
+Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`). An approval answers `403` when the steward is revoked or deregistered, and `409` when the request is no longer `pending`, or was made by an earlier steward of the device before it registered again; neither delivers a certificate. A decommission sets the `pending` and `approved` requests of the steward's device to `expired`.
+
+Each `403` for a revoked or deregistered steward writes an audit event (`refresh_challenge_rejected`, `refresh_rejected`, `refresh_claim_rejected` or `refresh_admin_approve_rejected`) whose `reason` is `revoked` or `deregistered`. The device of a deregistered steward can enroll again with a registration token (`POST /api/v1/register`); it is then a new steward. With an unchanged device key it needs a token that it has not used before: a token it used answers `409`.
 
 Each item in the `GET /api/v1/stewards/refresh/pending` array carries `hostname`, the steward-reported hostname for `device_id` resolved within the entry's own tenant. It is an empty string when the device is unknown, and is untrusted text.
 
@@ -221,13 +287,45 @@ List registered stewards. The returned set depends on the session's tenant scope
 - **Root-scoped session** (web account with `root_scope: true`, or mTLS admin bundle with empty tenant): a session subject to the tenant-crossing boundary (ADR-025) returns the root tenant's own stewards plus the stewards of every tenant covered by an active grant or break-glass crossing; stewards of other tenants are silently omitted, and `total` under pagination counts only the returned set. This applies to the `?q=` selector and filter parameters too. A root session not subject to the boundary (an unbound bootstrap certificate) returns stewards from all tenants.
 - **Tenant-scoped session** (web account with a `tenant_id`): returns only stewards in the session tenant's subtree — path-prefix inclusive, not exact-match. For example, a session scoped to `root/msp-a` sees stewards under `root/msp-a`, `root/msp-a/client-1`, etc.
 
+With `?q=` or a filter parameter, the response reports the stewards whose unread DNA or tags left them out: see [Stewards a selector could not decide](#undecided-stewards).
+
 Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or `?q=name:web-01`). The selector grammar is defined in `features/controller/fleet/selector`; the forms a tenant path may take and how it is refused are in [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping).
 
 **Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller on each of these routes except `/config` and `/config/effective`, which authorize such an ID against the caller's own tenant. On all of them a tenant-scoped caller still receives `404` for a steward outside its subtree. `/pending-deliveries` lists only the records whose owning tenant the caller can read, so a tenant-scoped caller is not shown a pending push made by a tenant above its own. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
 
+**Steward tags in a cluster.** The nodes of a cluster share the tags, so `GET`, `POST` and `DELETE /api/v1/stewards/{id}/tags` answer a caller that passes the access check with `500 INTERNAL_ERROR` when the node has an entry for the steward and the steward's recorded tenant cannot be read, or is another one when it is read again after the access check. No tag is shown or changed then. A single-node controller uses the tenant of its own entry when the recorded one cannot be read.
+
 <a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. A record becomes `lost` when its last heartbeat or connection, received by any controller node, is more than 60 seconds old. The node that last served the steward checks this when it stops hearing from it, and one node of the controller checks all active stewards every 30 seconds, starting 6 minutes after that node started. So a steward that goes silent while its controller node is down becomes `lost` too, and one that moves to another node within 60 seconds stays `active`. See [who writes `lost`](../architecture/controller-operating-model.md#who-writes-lost).
 
 **`last_seen`** is the steward's last heartbeat or authenticated connection, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
+
+<a id="never-connected"></a>**`never_connected`.** A steward joins in two steps: it registers over HTTPS, then it opens its control connection on the transport port. Commands and configuration use the control connection. A steward that did the first step and not the second has the object `never_connected` in every route that returns a steward: this list with and without `?q=`, `GET /api/v1/stewards/{id}` and `POST /api/v1/fleet/resolve`. Its `status` is `registered`, and its `connected_at` is the zero time `0001-01-01T00:00:00Z`.
+
+| Field | Description |
+|-------|-------------|
+| `registered_at` | Time the steward registered |
+| `waiting_seconds` | Seconds since then, by the controller's clock |
+| `last_attempt_at` | Time of the last recorded report of a failed connection attempt, by the controller's clock. Absent when there is none |
+
+`health_reasons` of such a steward holds one entry with the component `control_connection`: why the connection is not open. When the steward has reported a reason over HTTPS, the `message` is the controller's text for the code, followed by the address the steward dialled when that has at most 128 bytes and only the characters of a host and port.
+
+| `code` | Meaning |
+|--------|---------|
+| `connection.unknown` | The steward has not reported a reason |
+| `connection.address_unusable` | The address has no valid host and port, or is a wildcard such as `0.0.0.0` |
+| `connection.name_lookup_failed` | The host name did not resolve |
+| `connection.no_answer` | The attempt timed out: a firewall drops the port, or nothing listens on it. On Windows, an outbound rule of the device's own firewall usually gives this code and not `connection.blocked_on_device`, because Windows reports the send as successful |
+| `connection.refused` | The device's operating system reported a refusal. Rare: the transport uses UDP, where a closed port usually gives `connection.no_answer` |
+| `connection.network_unreachable` | The device has no route to the address |
+| `connection.blocked_on_device` | The device's own operating system did not permit the connection |
+| `connection.certificate_untrusted` | The device does not trust the certificate that answered |
+| `connection.certificate_name` | The certificate that answered is for another name |
+| `connection.certificate_expired` | The certificate that answered is outside its validity period |
+| `connection.certificate_refused` | The controller refused the steward's certificate |
+| `connection.identity_refused` | The controller refused the steward's identity |
+| `connection.failed` | Any other failure |
+
+The state comes from the steward's durable record, so every controller node gives the same answer. The state and the reason end when a controller node admits the steward's control connection; nobody has to clear them. A steward that connected before does not get it, also when it is `registered` again after a re-admission, or after a restore from `tampered`. A registration that waits for approval does not have it either: such a device is not registered yet (see `GET /api/v1/registration/pending`).
 
 <a id="steward-list-defaults"></a>**Stewards left out by default.** A list with no `q` and no filter parameter (`os`, `platform`, `arch`, `status`, `hostname`, `tag`) leaves out **deregistered**, **quarantined** and **operator-hidden** stewards. Each `include_*` parameter adds its own kind; a steward of two kinds, for example hidden and quarantined, needs both parameters. This is the same for every caller, root-scoped or tenant-scoped, and `limit` and `offset` do not change it: `total` counts the stewards that the list returns over all pages. A hidden steward that is `tampered` is listed. A list with `q` or with a filter parameter leaves out none of the three: it returns every steward that matches, whatever its status, and ignores the `include_*` parameters.
 
@@ -264,11 +362,13 @@ Get information about a specific steward, including connection state and active 
 **`compliance`** is always present in this answer and never in the steward list. It holds `status`, `resources_not_applied` and `resources_not_applied_omitted` with the values of the [compliance report](#compliance), or only `error`:
 
 - `not_permitted`: the caller does not hold `steward:read-compliance`.
-- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report asks for the step-up.
+- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report refuses such a caller. When the required sign-in level is above the caller's, the answer is a step-up challenge (`401`), or a plain `403` for an API key, which cannot step up. When only user presence is missing, the answer is the `401` challenge with `presence="required"`, for an API key too, although it cannot answer that challenge.
 - `unavailable`: the verdict cannot be determined, for example because a store cannot be read or does not answer within 5 seconds.
 
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
+
+A steward with a requested removal of its agent carries [`removal`](#remote-removal-of-the-agent), here and in the list. A deregistered steward keeps it.
 
 #### GET /api/v1/stewards/{id}/dna
 
@@ -474,6 +574,36 @@ tenant's own stewards: the root tenant's access does not extend to its
 descendants (ADR-025), and the request is refused. Root/unscoped callers may
 read any steward's configuration.
 
+**Steward outside the live registry.** A steward that is not in the live registry of
+the node that answers, for example one attached to another node, is served from
+its durable record: the configuration is resolved for the tenant in the record,
+and its role configs are selected by the stored DNA and the steward's tags. The read does not add the
+steward to the live registry. The answer is `500 INTERNAL_ERROR`, never a
+configuration that lacks a layer, in these cases:
+
+- the record or the stored DNA cannot be read;
+- the steward's tags cannot be read, and its tenant has a role config;
+- no DNA attributes of the steward are stored, and its tenant has a cluster policy
+  or a role config that selects by more than `id:` and does not exclude the
+  steward by it;
+- the node has no tag store, and a role config of the steward's tenant has a `tag:`
+  or `dna.tags:` term and its other terms match the steward.
+
+During the upgrade of a cluster to the revision that shares the steward tags, a
+role config that selects by a tag can be missing from the answer; see
+[Steward tags during the rollout](../operations/rolling-cluster-upgrade.md#steward-tags-during-the-rollout).
+
+A steward that is in the live registry of the node but not connected to it, for
+example one that the node loaded at its start, gets its role configs and cluster
+policies by the stored DNA too. The answer is `500 INTERNAL_ERROR` when that DNA
+cannot be read.
+
+A steward ID that the controller has no record of is answered
+`400 CONFIG_ERROR`.
+`GET /api/v1/stewards/{id}/config/effective` and
+`GET /api/v1/stewards/{id}/reboot-window` serve a steward from its durable record
+the same way; their answers for an ID with no record are in their own sections.
+
 **Parameters:**
 
 - `id` (path): Steward ID
@@ -495,9 +625,12 @@ write configuration only for a steward within its own tenant subtree; an
 out-of-subtree steward is rejected with `404 STEWARD_NOT_FOUND` (not `403`, to
 avoid disclosing that the steward exists in another tenant). Root callers retain
 authority across tenants, subject to the tenant-crossing boundary (see
-[Tenant Scope](#tenant-scope)). `GET /api/v1/stewards/{id}/config/effective` and
-`DELETE /api/v1/stewards/{id}/config` resolve and authorize the steward's tenant
-the same way.
+[Tenant Scope](#tenant-scope)). `GET /api/v1/stewards/{id}/config/effective`,
+`DELETE /api/v1/stewards/{id}/config` and `POST /api/v1/stewards/{id}/config/validate`
+resolve and authorize the steward's tenant the same way. When the recorded tenant of the
+steward cannot be read, each of them answers `500 INTERNAL_ERROR` to every caller, and
+nothing is stored, deleted or sent. So do `GET /api/v1/stewards/{id}/config` and the
+`reboot-window` routes of a steward.
 
 **Parameters:**
 
@@ -595,12 +728,34 @@ the steward itself.
 **Tenant scope:** the same as `GET /api/v1/stewards/{id}/config`: a scoped
 caller may read a steward of its own tenant or of a descendant of it, and a
 caller confined to the root tenant reads only that tenant's own stewards. A
-steward outside the caller's subtree, or not in the live registry of the
-controller node that answers, is rejected with `404 STEWARD_NOT_FOUND`.
+steward outside the caller's subtree, or one that the controller has no record
+of, is rejected with `404 STEWARD_NOT_FOUND`.
 
 **Parameters:**
 
 - `id` (path): Steward ID
+
+#### GET /api/v1/tenants/{tenant_id}/reboot-window
+
+Get the reboot window in effect for a tenant, resolved from the configuration of
+the tenant and the tenants above it, with its next occurrence and the schedule
+declared on the tenant itself.
+
+**Authentication:** Required  
+**Required permission:** `reboot_window:read`
+
+**Tenant scope:** a scoped caller may read its own tenant and every descendant of
+it, and gets the same answer as a caller of the target tenant. A tenant outside
+the caller's subtree, a tenant above the caller's own included, is refused with
+`403 CROSS_TENANT_ACCESS_DENIED`. The request of a caller confined to the root
+tenant is refused for every other tenant, with `500 INTERNAL_ERROR`: the root
+tenant's access does not extend to its descendants (ADR-025). A root caller
+subject to the boundary needs an active crossing for a tenant below root (see
+[Tenant Scope](#tenant-scope)).
+
+**Parameters:**
+
+- `tenant_id` (path): Tenant ID
 
 #### POST /api/v1/stewards/{id}/config/validate
 
@@ -610,9 +765,10 @@ Validate configuration for a steward without applying it.
 **Required permission:** `steward:validate-config`
 
 **Tenant scope:** a scoped caller may validate configuration only for a steward
-within its own tenant subtree. An out-of-subtree or unknown steward is rejected
-with `404 STEWARD_NOT_FOUND`. Root/unscoped callers may validate for any
-steward.
+within its own tenant subtree. An out-of-subtree steward is rejected with
+`404 STEWARD_NOT_FOUND`. A steward ID that the controller has no record of is
+validated for the caller's own tenant. Root callers may validate for any steward,
+subject to the tenant-crossing boundary (see [Tenant Scope](#tenant-scope)).
 
 **Parameters:**
 
@@ -624,6 +780,8 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 #### POST /api/v1/config/push
 
 Trigger an immediate fan-out of a configuration version to the stewards matched by `selector` within the configuration's tenant. Returns `202 Accepted` once the controller has tried to notify the matched stewards; it means that the push was accepted, not that every steward received it. Any controller node accepts the request.
+
+The response reports the stewards whose unread DNA or tags left them out: see [Stewards a selector could not decide](#undecided-stewards).
 
 A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet; a deregistered or revoked steward is never a target and gets no delivery record (see [Targets of an action](#action-targets)). The fan-out is always scoped to `tenant_id` and the tenants below it: an admin pushing a tenant-A-labelled config with `"all"` reaches only stewards in tenant A's subtree, never other tenants'.
 
@@ -741,6 +899,13 @@ Two routes add one immutable script version to the caller's tenant script librar
 
 Publishes a version; the script id is `metadata.id`. The script is created when it has no version yet and gains a version otherwise.
 
+**Required permission:** `script:publish`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="script:publish"` in the challenge.
+
 #### POST /api/v1/scripts/{id}/versions
 
 Publishes a version; the script id is the path `{id}`. When `metadata.id` is present and differs from `{id}`, the request is refused with `400` `ID_MISMATCH`; when it is empty, the path id is used. This is the route clients use, because it needs no read first.
@@ -749,7 +914,12 @@ CLI: `cfg script publish <file> --id <id> --version <v> --shell <shell> --platfo
 
 **Authentication:** Required, human channels only: a web session cookie, a `cfg` session bearer or an mTLS channel. An API key or an automation grant principal is refused with `403`.  
 **Required permission:** `script:publish` (the implicit administrator holds it; no default role holds it, and any other account holds it only when an operator grants it explicitly)  
-**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="script:publish"` in the challenge. The token is bound to the exact request body.
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="script:publish"` in the challenge. The token is bound to the exact
+request body.
 
 **Tenant:** the caller's own tenant only. A caller with no tenant is refused with `403` `NO_TENANT_SCOPE`. A root-scoped caller publishes into the root tenant's own library only; publishing into a tenant below root is not supported. A `tenant_id` field in the body is an unknown field (`400` `INVALID_REQUEST`), and a `tenant` or `tenant_id` query parameter is refused with `400` `INVALID_REQUEST`.
 
@@ -817,7 +987,7 @@ A failure after this request stored the version (moving `latest` or reading the 
 
 ### Script Version Permissions
 
-Each script version carries a permission list: existing permission ids from the RBAC registry (API actions and steward actions); it adds no new permissions. A run reaches the API only through the steward relay, and the relay serves exactly the run's scope, decided from the pinned versions' lists each time its command is dispatched: a library script runs only as a workflow script step, which gets (script version items ∩ workflow version items) ∪ the script basic set, so the workflow version's list must carry the script's items; a queue entry that is not a workflow step (only one stored by a controller before the upgrade) gets the script basic set, and an unpinned one no scope. A workflow a script starts through the relay carries the origin of the run whose grant it serves and stops when that origin is revoked. There is no never list for a run: the person who set a list held every item on it, with a presence tap, so the relay does not refuse a listed item for an assurance floor or a tenant's presence override. An unknown id is dropped and anything not listed is `403`. The relay serves a run only while its origin is live (the person, key, trigger or automation grant that started it; see [When a run's access ends](../architecture/controller-operating-model.md#script-api-relay)): every call after a revocation is `403`, and a call whose origin cannot be checked is `503`.
+Each script version carries a permission list: existing permission ids from the RBAC registry (API actions and steward actions); it adds no new permissions. A run reaches the API only through the steward relay, and the relay serves exactly the run's scope, decided from the pinned versions' lists each time its command is dispatched: a library script runs only as a workflow script step, which gets (script version items ∩ workflow version items) ∪ the script basic set, so the workflow version's list must carry the script's items; a queue entry that is not a workflow step (only one stored by a controller before the upgrade) gets the script basic set, and an unpinned one no scope. A workflow a script starts through the relay carries the origin of the run whose grant it serves and stops when that origin is revoked. There is no never list for a run: each item on a list was added by a signed-in account, a person's or an agent's, that held it and gave a presence tap for that edit, so the relay does not refuse a listed item for an assurance floor or a tenant's presence override. An edit is checked for what it adds only, so a later editor may keep an item without holding it, and the account recorded as the last to set the list need not hold all of it. An unknown id is dropped and anything not listed is `403`. The relay serves a run only while its origin is live (the person, key, trigger or automation grant that started it; see [When a run's access ends](../architecture/controller-operating-model.md#script-api-relay)): every call after a revocation is `403`, and a call whose origin cannot be checked is `503`.
 
 The effective list of a version is the person-set items, when a record exists and is bound to the version's current approval hash, together with the script basic set. Otherwise it is the basic set alone and the state is `received`: the version came from git sync, share-down or import, was never edited, or changed after its list was set. The basic set holds no API permission today, because running a script on the endpoint needs none. The record is stored per version in the owner tenant's config store; only the `PUT` route writes it. Library sync, share-down and import never do, and a git sync binding may not name the `content-permissions-` namespaces. A stored entry the route did not write (another source, or a key that is not exactly the version's) is not a person-set list: the version reads as `received` and the controller logs a warning. A record the route wrote that cannot be decoded fails closed: `GET` answers `500` `INTERNAL_ERROR`, a person's run of that version is refused, and a queued run of it ends `not_delivered` when it is dispatched.
 
@@ -890,7 +1060,13 @@ Reads the list of one version. No presence tap. The version is resolved from the
 Replaces the list of one version.
 
 **Authentication:** Required, a person only: a web session, a `cfg` session bearer or an mTLS admin certificate. An API key, a relay or a grant principal is refused with `403` `INSUFFICIENT_PERMISSIONS`.  
-**Assurance:** Strong session and a presence tap (`X-Presence-Token`).
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="script:admin"` in the challenge. `GET /api/v1/scripts`,
+`GET /api/v1/scripts/{id}` and `GET /api/v1/scripts/{id}/versions/{version}/permissions`
+share the permission but take no tap.
 
 ```json
 {"items": ["steward:read-scripts"], "approval_hash": "<hash>", "revision": 3}
@@ -955,7 +1131,9 @@ whose signed `targets` are not exactly the addressed steward. A refused envelope
 The controller forwards the signed envelope to the steward unchanged and never re-signs or
 strips it. For a WebAuthn proof it also attaches `webauthn_manifest`, a CA-signed roster of
 the credentials authorized for that steward's tenant, so the steward can verify the
-assertion independently. Nonce single-use is enforced by the steward.
+assertion independently. Nonce single-use is enforced by the steward. For a
+[removal of the agent](#remote-removal-of-the-agent) the controller enforces it, and a locked steward as well
+(`409 REMOVAL_SIGNATURE_NONCE_USED`).
 
 ### Steward Identity Clones
 
@@ -981,11 +1159,41 @@ Permission `steward:read`, tenant-scoped (a tenant outside the caller's scope is
 
 #### POST /api/v1/stewards/{id}/credentials/rotate
 
-Permission `steward:rotate-credentials`, **AssuranceStrong**. Revokes every client-certificate serial issued for the steward ID (refused immediately at control-plane admission, including on open streams) and sets the record to `archived`, so the next refresh is queued for approval regardless of policy. Returns `{"id", "status": "archived", "revoked_serials": [...], "next_step"}` and records the high-severity security audit event `steward_credentials_rotated` listing the serials. `404` for an unknown steward or one outside the caller's tenant scope; `409` for a revoked or deregistered steward.
+Permission `steward:rotate-credentials`, **AssuranceStrong**. Revokes the certificates of the steward ([below](#revoking-a-stewards-certificates)) and sets the record to `archived`, so the next refresh is queued for approval regardless of policy; only a steward that is locked meanwhile renews by the refresh policy of the tenant, and stays locked. Returns `{"id", "status": "archived", "revoked_serials", "previously_revoked_serials", "current_certificate", "next_step"}` and records the high-severity security audit event `steward_credentials_rotated` with the same three certificate fields. Repeating it on an archived steward succeeds. `404` for an unknown steward or one outside the caller's tenant scope; `409` for a revoked, deregistered or locked steward. When the revocation fails, `409` `STEWARD_CERTIFICATES_NOT_FOUND` included, the record gets its status back, unless another request changed the status meanwhile. The message says so when a store failed, or when another rotation of the steward has started or succeeded since and decides the status. `409` `STEWARD_NOT_ACTIVE` when another request changed the steward meanwhile.
 
 #### POST /api/v1/stewards/{id}/identity/move
 
-Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending_id": "..."}`. The pending registration must be in the steward's tenant, have `clone_of` equal to `{id}`, and be `pending`; otherwise `404` (a pending ID from another tenant or without `clone_of` is indistinguishable from an unknown one) or `409` (not pending). The steward record is rebound to the queued machine's device identity (`409` `DEVICE_ID_CONFLICT` if another live steward in the tenant holds it; nothing changes), its provenance baseline is cleared, the queued entry is pointed at the original steward ID and approved, and every serial previously issued for that ID is revoked. The queued machine claims under the original steward ID. Audit event `steward_identity_moved` (high). No other endpoint changes a steward's device identity.
+Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending_id": "..."}`. The pending registration must be in the steward's tenant, have `clone_of` equal to `{id}`, and be `pending`; otherwise `404` (a pending ID from another tenant or without `clone_of` is indistinguishable from an unknown one) or `409` (not pending). The steward record is rebound to the queued machine's device identity (`409` `DEVICE_ID_CONFLICT` if another live steward in the tenant holds it; nothing changes), its provenance baseline is cleared, the queued entry is pointed at the original steward ID, the certificates of that ID are revoked ([below](#revoking-a-stewards-certificates)), and the entry is approved. The queued machine claims under the original steward ID. Returns `{"id", "pending_id", "status", "next_step"}` with the three certificate fields. Audit event `steward_identity_moved` (high). A [repair](../architecture/controller-operating-model.md#restore-repair-and-ban) is the only other way a steward's device identity changes.
+
+The entry is approved also when the revocation fails. With the entry approved, the identity is moved, and the answer reports the failed revocation: `409` `STEWARD_CERTIFICATES_NOT_FOUND` when the current certificate is not known, otherwise `500`. `credentials/rotate` then finishes the revocation; after the `409`, run it when the previous machine has connected again, because that connection records its certificate. When the queued entry cannot be pointed at the original steward ID or cannot be approved (`409` `PENDING_CONFLICT` or `500`), the controller binds the record to the previous device again, and the identity is not moved unless that fails too. In the first case no certificate is revoked; in the second, certificates that were revoked stay revoked. The message says whether the identity was moved back, whether the revocation ran and succeeded, and what could not be undone. Repeat the move only when `GET /api/v1/registration/pending` lists the entry with a `steward_id` other than `{id}`. Otherwise deny the entry and call `credentials/rotate`; the steps are in the [runbook](../runbooks/steward-identity-clone.md#move).
+
+**Link of a locked copy.** When the queued entry belongs to a copy that was admitted locked, the request links the copy back to `{id}`: it revokes the certificates of the copy and then those of `{id}`, and `status` is `linked`. The certificate fields of the answer are those of `{id}`. A failed revocation of either stops the link at that step, and the request can be repeated. When the current certificate of `{id}` is not known, the link stops before it changes the copy. A repeated request that has only its last step left revokes nothing; its answer has empty lists and no `current_certificate`.
+
+#### Ban of a locked steward
+
+The route, its permission and its audit event are in the [controller operating model](../architecture/controller-operating-model.md#restore-repair-and-ban). It needs **AssuranceStrong** and takes an optional body `{"reason": "..."}`. The record becomes `revoked`, its certificates are revoked ([below](#revoking-a-stewards-certificates)) and its control stream is closed. Returns `{"id", "status": "revoked", "note"}` with the three certificate fields. `409` without a change when the steward is not locked. On `409` `STEWARD_CERTIFICATES_NOT_FOUND` the ban is in force, because the status refuses the steward on its own, and the audit event is recorded as a `failure`. After any other failed revocation the steward is locked again and the ban can be repeated; the message says so when the record stays `revoked`.
+
+#### Revoking a steward's certificates
+
+Rotate, move, link, ban and the completion of a repair revoke in the same way, and the result holds for the whole cluster, whichever node answers. They revoke every certificate that is recorded for the steward ID by any node, and every certificate for it in the directory of the node that answers. A revoked certificate is refused at control-plane admission on every node, and an open stream on it is closed at its next re-check. How the records are written is in the [controller operating model](../architecture/controller-operating-model.md#records-of-steward-certificates).
+
+| Field | Content |
+|---|---|
+| `revoked_serials` | The serials this request revoked |
+| `previously_revoked_serials` | The serials that were revoked before this request |
+| `current_certificate` | `serials` of the steward's current certificate, and `state`: `revoked_now` when this request revoked at least one of them, `revoked_before` when all of them were revoked already. It has two serials when a newer certificate was issued than the one the steward last connected with |
+
+`409` `STEWARD_CERTIFICATES_NOT_FOUND` means that no certificate of the steward is known to be its current one. The certificates that are known have been revoked, and the message says how many. A node learns the current certificate when it issues one to the steward or accepts a connection from it. What to do next depends on the action:
+
+- **Rotate:** repeat the request after the steward has come back online, or got a new certificate through a refresh, which can wait for an approval; or decommission the device when it is gone for good.
+- **Move:** do not repeat it. The identity is moved; call `credentials/rotate` when the previous machine has connected again ([Move](#post-apiv1stewardsididentitymove)).
+- **Link of a locked copy:** the message names the step that failed. Repeat the request after the steward whose certificate is not known has connected once: the steward `{id}`, or the copy at the step that retires it. When that steward can never connect again, the link cannot be completed; ban the copy when it is still locked.
+- **Ban:** nothing. The ban is in force, and a second ban is refused because the steward is not locked any more.
+- **Repair:** the steward completes a repair and gets a `500` instead. It stays locked; request another repair after it has connected again.
+
+A record on the steward's certificates that the controller cannot decrypt or parse fails the revocation, like a store that does not answer: no action that finds one answers success. Unless the store fails as well, the certificates that are known are revoked all the same and the record is replaced, so that the next request does not meet it again; the exceptions are in [Records of steward certificates](../architecture/controller-operating-model.md#records-of-steward-certificates). Then repeat a rotate, a ban or a link, request another repair, and after a move call `credentials/rotate`.
+
+`503` `SERVICE_UNAVAILABLE` from rotate, move, link and ban also means that the node has started and is still recording the certificates of its own directory. Nothing has been changed; retry.
 
 ### Script Runs
 
@@ -999,9 +1207,11 @@ A library script runs only as a step of a workflow run: run it now or on a sched
 - When every matched steward is offline, the request is refused with `400` `NO_CONNECTED_TARGETS`; no run, job or queue entry is created.
 - `skip_offline` is not part of the signed envelope. `targets` still lists every steward the signature authorizes, the offline ones included, and the caller must be allowed to act on every matched steward, also one that is left out. The `operator_payload.dispatch` audit event names the signed targets and, when stewards were left out, how many in `skipped_offline_count`.
 
+**Unread DNA or tags on `POST /api/v1/runs/command`.** The response reports the stewards whose unread DNA or tags left them out: see [Stewards a selector could not decide](#undecided-stewards).
+
 #### GET /api/v1/runs
 
-Permission `steward:read-scripts`. Returns an array of runs, newest first. `limit` (default 50, clamped to 1-500) and `offset` (default 0) select the page; a page shorter than `limit` is the last one.
+Permission `steward:read-scripts`. Returns an array of runs, newest first. `limit` (default 50, clamped to 1-500; a value below 0 or above 1000 is refused with `400`) and `offset` (default 0) select the page; a page shorter than `limit` is the last one.
 
 Without `tenant` a tenant-scoped caller gets the runs of its own tenant only, and a root-scoped caller every run it may read ([Operational record reads](#operational-record-reads-and-the-root-crossing-rule)). `?tenant=<id>` lists the runs of exactly that tenant: a tenant-scoped caller names its own tenant or one below it, a root-scoped caller the root tenant or a tenant its crossing covers. A tenant-scoped caller of the root tenant needs a crossing for a tenant below it too. A tenant that needs a crossing the caller does not have answers `401` with the tenant-crossing challenge; any other tenant, an unknown one, an empty value and a repeated parameter answer `404` `TENANT_NOT_FOUND`. `503` `SERVICE_UNAVAILABLE` means the run service or the tenants could not be read. A run now with `?tenant=` belongs to the tenant it names, so its list is read with the same `?tenant=`.
 
@@ -1058,6 +1268,8 @@ Every run now of a library script by a person carries that person's signature ov
   - `POST /api/v1/operator-payload/library-run/envelope` (operator certificate, no WebAuthn ceremony): `200` `{"data": {"envelope": {"content", "shell", "targets", "nonce", "expires_at"}}}`, the envelope the server would build, for a client that signs `operatorpayload.CanonicalBytes` of it locally with the person's operator X.509 signing certificate, as `cfg steward exec` signs an inline command. It needs `operator-payload:sign` and `workflow:execute` (checked as the execute's gate checks it: the permission and its assurance with the tenant's assurance policy; no tap) and stores nothing; the nonce is claimed once when the signature is used. A body that is not JSON is `400` `INVALID_JSON`.
 
   The script version resolves exactly as the execute resolves it, with the same refusals; `parameters` names only parameters the version declares, with literal values (`400` `INVALID_LIBRARY_RUN` otherwise, also for a `library_run` sent with `content` or `shell`, and on the envelope route for a body with no `library_run`); `execution_context` must be empty (`400` `INVALID_EXECUTION_CONTEXT`: a run now delivers none); a `library_run` needs `workflow:execute` (`403` `INSUFFICIENT_PERMISSIONS`); `503` `BINDINGS_UNAVAILABLE` when the admin DNA bindings cannot be read. The selector resolves into the signed `targets` among the devices of the run tenant only, as the run's step selects them: a person of a parent tenant who runs in a child (`?tenant=`) with `all` signs the child's devices, not the parent's. A selector that names a tenant is `400` `INVALID_SELECTOR`; one that matches no steward of the run tenant, or names with `id:` a device the run tenant does not hold, is `400` `NO_TARGETS_MATCHED`; the caller's tenant decision and the run tenant's target bound apply (`400` `BLAST_RADIUS_EXCEEDED`), and the server sets the nonce and an expiry 5 minutes ahead. A `sign/begin` that sends `shell` `library-script-run` itself is refused with `400` `RESERVED_SHELL`.
+
+  Both envelope routes report the stewards whose unread DNA or tags left them out of the signed `targets`: see [Stewards a selector could not decide](#undecided-stewards).
 - **What the execute checks.** Before anything starts, the controller rebuilds the envelope from the run it is about to start (the resolved script version, the request's parameter inputs and the run tenant's admin DNA bindings now, with the request's `targets`, `nonce` and `expires_at`) and verifies the proof as the caller's: an X.509 certificate bound to the caller's account with the chain, payload-signing marker and revocation checks of the Signed Action Envelope, or a passkey registered to the caller's account; either way the account holds `operator-payload:sign`. The signed `targets` are held to the run tenant's maximum target count, the bound `POST /api/v1/runs` applies to its signed targets, for either proof (`400` `BLAST_RADIUS_EXCEEDED`, audited as a denied `operator_payload.dispatch`), and each must be a device of the run tenant the caller may act in (`400` `INVALID_RUN_SIGNATURE` otherwise, a device of another tenant or an unknown one). The nonce is single-use, claimed in the controller's durable configuration store.
 - **Refusals.** `400` `RUN_SIGNATURE_REQUIRED` (a person's request without one); `400` `INVALID_RUN_SIGNATURE` (malformed: `expires_at` not RFC3339, no `targets` or `nonce`, a non-empty `execution_context`, not exactly one proof; or a signed target that is not a device of the run tenant); `400` `RUN_SIGNATURE_EXPIRED` (expired, or valid for more than 5 minutes from now); `400` `RUN_SIGNATURE_NOT_VERIFIED` (the proof is not the caller's signature over this run: another person's credential, or a changed script version, parameter value, admin DNA binding, target list, nonce or expiry); `400` `BLAST_RADIUS_EXCEEDED` (more signed targets than the run tenant allows); `403` `RUN_SIGNATURE_NOT_ALLOWED` (see above); `409` `RUN_SIGNATURE_NONCE_USED` (the nonce was already used); `503` `BINDINGS_UNAVAILABLE` when the bindings cannot be read, and `503` `SERVICE_UNAVAILABLE` when the nonce claim, the signed targets' check or the verification cannot be made. Every answer is `{"error", "code"}`, and nothing starts on a refusal.
 
@@ -1173,6 +1385,8 @@ The response is `202` with the ID the job is polled under:
 
 The job runs after the response is sent; read its progress with `GET /api/v1/jobs/{id}`. A deregistered or revoked steward is never a target and is not in `target_count` (see [Targets of an action](#action-targets)). Every other matched steward must be in a tenant the caller may write to; a request that matches a steward outside that scope is refused whole.
 
+The response reports the stewards whose unread DNA or tags left them out: see [Stewards a selector could not decide](#undecided-stewards).
+
 | Status | Code | Meaning |
 |--------|------|---------|
 | 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
@@ -1237,107 +1451,446 @@ What an action does:
 
 ### Fleet Query
 
-<a id="action-targets"></a>**Targets of an action.** A fleet selector matches stewards of every status. A route that acts on the matched stewards leaves out the `deregistered` and the `revoked` ones, because neither can ever receive the action: they are not authorized, counted, signed, recorded or sent to. This applies to `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/runs/command`, `POST /api/v1/jobs`, `POST /api/v1/osquery/query`, `POST /api/v1/config/push`, `POST /api/v1/stewards/upgrade` and to a script step of a workflow. A steward in any other status, `lost` included, stays a target. A selector that matches only deregistered or revoked stewards, also `id:<steward id>`, gets the answer the route gives for a selector that matches no steward. A script step that names a deregistered or revoked device by ID in its run input `targets`, or in the `devices` of a published or restricted step, is refused whole and queues nothing.
+<a id="action-targets"></a>**Targets of an action.** A fleet selector matches stewards of every status. A route that acts on the matched stewards leaves out the `deregistered` and the `revoked` ones, because neither can ever receive the action: they are not authorized, counted, signed, recorded or sent to. This applies to `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/runs/command`, `POST /api/v1/jobs`, `POST /api/v1/query`, `POST /api/v1/query/raw`, `POST /api/v1/config/push`, `POST /api/v1/stewards/upgrade` and to a script step of a workflow. A steward in any other status, `lost` included, stays a target. A selector that matches only deregistered or revoked stewards, also `id:<steward id>`, gets the answer the route gives for a selector that matches no steward. A script step that names a deregistered or revoked device by ID in its run input `targets`, or in the `devices` of a published or restricted step, is refused whole and queues nothing.
 
-`POST /api/v1/fleet/resolve` is a read: it returns the deregistered and revoked stewards too, each with its `status`. A client that uses it to preview an action leaves them out itself.
+`POST /api/v1/fleet/resolve` is a read: it returns the deregistered and revoked stewards too, each with its `status`. A client that uses it to preview an action leaves them out itself. The response reports the stewards whose unread DNA or tags left them out: see [Stewards a selector could not decide](#undecided-stewards).
 
-#### GET /api/v1/osquery/catalog
+### Remote Removal of the Agent
 
-Lists the catalog queries a fleet query may run, sorted by `id`, each with its parameter
-schema sorted by name and the platforms it exists for. The query text is never returned.
+A person asks for the removal of the CFGMS agent from a device. The controller sends the signed
+command `steward.remove` only to a steward that declares the capability `remote_removal_v1`. The
+steward of this version does not declare it. For a steward without it the removal waits, and
+`reason` says that the steward must be upgraded when the controller has tried to send the command
+and knows what the steward declares.
 
-**Required permission:** `osquery:list-catalog`
+#### POST /api/v1/stewards/{id}/removal
 
-Response (excerpt):
+**Required permission:** `steward:decommission`, at strong assurance.
 
-```json
-{"data": [{"id": "host_info", "params": [], "platforms": ["darwin", "linux", "windows"]},
-          {"id": "installed_packages", "params": [], "platforms": ["linux"]},
-          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}],
-           "platforms": ["darwin", "linux", "windows"]}],
- "timestamp": "2026-11-22T14:03:05Z"}
-```
+The request always carries a person's operator envelope over the action `steward.remove` for
+this steward (see [Signed Action Envelope](#signed-action-envelope)). The content to sign comes
+from `actions/prepare`, and the nonce, expiry and targets from
+`POST /api/v1/operator-payload/sign/begin` with selector `id:<steward id>`. The controller
+verifies the envelope before it writes anything.
 
-A parameter's `type` is `enum`: its value must be one of `allowed_values`.
+Body fields: `justification`, `nonce`, `expires_at`, `targets` and exactly one of `signature`
+or `webauthn`, with the rules of the [action routes](#post-apiv1stewardsidservicesnameactions).
+Another field is refused. The request counts against the same per-principal action budget.
 
-#### POST /api/v1/osquery/query
+**One signature, one request.** The controller claims the envelope's `nonce` durably after it
+has verified the envelope and counted the request against the budget. A second request with the
+same nonce is `409 REMOVAL_SIGNATURE_NONCE_USED`, also when the first one failed after the claim:
+sign the removal again. The nonce records of removals and of run signatures are separate.
 
-Runs one catalog query on every steward the `selector` matches, except a deregistered or
-revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
-responding. A steward has 10 seconds to answer. The query is dispatched from the controller node that serves the request.
-One node answers at most 8 of these requests at a time; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
-The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
-After dispatch the controller records an audit event with the catalog id and the targeted stewards.
+The steward does not need to be connected. A request for a steward with an open removal joins it
+and starts its count of sends again, and one after a failed removal takes it up again under the
+same `id`. A request for a steward that may still connect and holds a `finished` removal starts no
+removal: it retires the steward's identity and returns that removal.
 
-**Required permission:** `osquery:execute` (strong assurance with a presence tap: an
-`X-Presence-Token` header is required)
-
-Body fields: `catalog_id` (required; an `id` from the catalog), `params` (parameter values,
-validated against the catalog entry's schema) and `selector` (required fleet selector; a
-tenant prefix must lie within the caller's tenant subtree, and without one the caller's own
-subtree is used).
-
-```json
-{"data": {
-  "summary": {"matched": 4, "answered": 1, "partial": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
-  "results": [
-    {"steward_id": "s-1", "rows": [{"hostname": "h"}], "outcome": "answered"},
-    {"steward_id": "s-2", "error": "osquery: steward not connected to osquery stream", "outcome": "not_connected", "last_seen": "2026-11-22T13:40:00Z"},
-    {"steward_id": "s-3", "error": "osquery: not available on the steward: osquery is not installed on this device", "outcome": "failed"},
-    {"steward_id": "s-4", "rows": [{"hostname": "h"}], "reason": "the device cut the answer: row limit of 5000 rows reached", "outcome": "partial"}
-  ]},
- "timestamp": "2026-11-22T14:03:06Z"}
-```
-
-`summary` fields:
-
-| Field | Meaning |
-|-------|---------|
-| `matched` | Number of stewards the selector matched, without the deregistered and revoked ones; equals the number of entries in `results` |
-| `answered` | Number of results with outcome `answered` |
-| `partial` | Number of results with outcome `partial` |
-| `not_connected` | Number of results with outcome `not_connected` |
-| `failed` | Number of results with outcome `failed` |
-| `queried_at` | UTC time the controller dispatched the query |
-
-`answered + partial + not_connected + failed == matched` always holds. A selector that matches no
-steward returns 200 with all counts `0`, `queried_at` set, and `results` an empty array.
-
-Result fields (one entry per matched steward):
-
-| Field | Meaning |
-|-------|---------|
-| `steward_id` | The steward |
-| `rows` | Result rows, each a map of column name to value; omitted when there are none |
-| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` and `partial` |
-| `reason` | Why the rows of a `partial` result are not complete; omitted on every other result |
-| `outcome` | Always present: `answered`, `partial`, `not_connected` or `failed` |
-| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on every other result |
-
-`outcome` values:
-
-| Value | Set when |
-|-------|----------|
-| `answered` | The steward returned the whole result; `rows` may be empty |
-| `partial` | The steward returned an answer, but not all rows. `reason` says why: the device cut it at its row limit (5000) or size limit (4 MiB), or the controller cut it at the limit for one device (8 MiB) or for all devices of the whole question (32 MiB). `rows` is absent when no row fitted |
-| `not_connected` | The steward has no open query stream on the controller node that served the request, so nothing was sent to it. `error` is set. `last_seen` is the time of its last heartbeat in the fleet record; it is absent when the steward has never checked in |
-| `failed` | Any other end. The controller sent no query: the steward is locked down, its operating system is not known yet, or the catalog query does not exist for its platform. Or the steward gave no rows: it refused the query, was busy, has no osquery that it may run, stopped the query, sent an answer in a wrong form, or did not answer in time. `error` has the text |
+Response `202`: `{"data": <removal>}`
 
 | Status | Code | Meaning |
 |--------|------|---------|
-| 400 | `INVALID_JSON` | Body is not valid JSON |
-| 400 | `MISSING_CATALOG_ID` | `catalog_id` is empty |
-| 400 | `INVALID_CATALOG_ID` | `catalog_id` is not in the catalog |
-| 400 | `INVALID_PARAMS` | `params` do not match the catalog entry's schema |
-| 400 | `MISSING_SELECTOR` | `selector` is empty |
-| 400 | `INVALID_SELECTOR` | `selector` does not parse, for example because it gives [a term that takes one value](../administration/cli-selectors.md#grammar) more than once |
-| 401 | `AUTHENTICATION_REQUIRED` | No authenticated acting principal |
-| 401 | | Below strong assurance or missing presence token (step-up challenge), or tenant-crossing challenge |
-| 403 | `CROSS_TENANT` | The selector's tenant path names a tenant outside the caller's subtree, or does not resolve |
-| 404 | `STEWARD_NOT_FOUND` | A matched steward is in a tenant the caller may not act on, or has no tenant |
-| 500 | `INTERNAL_ERROR` | The fleet selector could not be resolved |
-| 503 | `LIVE_QUERY_BUSY` | This node already answers 8 live queries; no steward was asked. Try again in a few seconds |
-| 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node, or the tenant hierarchy could not be read for the selector's tenant path |
+| 400 | `INVALID_REQUEST`, `INVALID_TARGETS`, `MISSING_JUSTIFICATION`, `INVALID_JUSTIFICATION`, `MISSING_NONCE`, `INVALID_EXPIRES_AT`, `ENVELOPE_EXPIRED`, `ENVELOPE_TTL_EXCEEDED`, `INVALID_SIGNATURE` | Malformed request; `INVALID_SIGNATURE` here means that it carries two proofs |
+| 401 | | Below strong assurance (step-up challenge) or tenant-crossing challenge |
+| 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this removal |
+| 404 | `STEWARD_NOT_FOUND` | Steward unknown or outside the caller's tenant |
+| 409 | `STEWARD_RETIRED` | The steward's status admits no connection. When it was retired during the request and a command had gone out, the answer is `202` with the ended removal |
+| 409 | `REMOVAL_CONFLICT` | The stored removal kept changing, or the steward moved to another tenant during the request |
+| 409 | `REMOVAL_SIGNATURE_NONCE_USED` | The signature's nonce was used before |
+| 429 | `ACTION_BUDGET_EXCEEDED` | The action budget is used up |
+| 500 | `INTERNAL_ERROR` | The removal could not be recorded or read. It may be recorded: read the steward before the next request |
+| 503 | `SERVICE_UNAVAILABLE`, `MANIFEST_UNAVAILABLE` | No store or removal service, the nonce could not be checked, or no WebAuthn manifest for a locked steward. No removal is recorded |
+| 503 | `REMOVAL_RETIRE_FAILED` | The agent is removed, but its steward could not be retired. Request the removal again |
+
+#### The `removal` object
+
+`id`, `state`, `requested_at`, `requested_by`, `updated_at`, `sent_at`, `started_at`,
+`ended_at`, `reason` and `left` (what stays on the device). Of these, unset ones are omitted,
+except `id`, `state`, `requested_at` and `updated_at`.
+
+| `state` | Meaning |
+|---------|---------|
+| `pending` | No command is known to have reached the steward. The controller sends one when the steward connects, if it declares the capability and is not locked |
+| `waiting_signature` | The steward was locked when the controller last acted on the removal. A person has to send a signed request while it is connected |
+| `sent` | The command is sent, or it is not known whether it was delivered |
+| `started` | The device started the removal job |
+| `finished` | The job reported that the agent is removed. The controller retires the steward's identity |
+| `failed` | The removal did not finish; `reason` says why. A later `finished` report of the same removal replaces this state, as long as the report route still accepts the steward's certificate (it does not once the steward is deregistered, banned, archived or dormant) |
+| `cancelled` | The removal ended and takes no report |
+
+A removal in `pending`, `waiting_signature`, `sent` or `started` is open. These end an open
+removal without the device's report:
+
+- `DELETE /api/v1/stewards/{id}`, `POST /api/v1/stewards/{id}/credentials/rotate` (one that could
+  not revoke the certificates or end the rotation leaves the removal open), a tamper ban,
+  the retirement of a locked copy that is linked to its old identity, and a move to another tenant.
+  When the controller knows that no command for the removal was sent it becomes `cancelled`.
+  Otherwise it becomes `failed`, and `reason` says that what happened on the device is not known.
+- A change of the steward's device identity (`identity/move`, the link of a locked copy, a tamper
+  repair). The removal becomes `cancelled`, also after a send, so that a report cannot retire the
+  machine that now holds the identity. The same change also makes a `failed` removal `cancelled`
+  and drops a `finished` one. It stays so when the controller undoes the change because a later
+  step failed: request the removal again.
+
+A connect acts on an open removal as follows:
+
+- An unlocked steward gets a `sent` command again after 1 minute without an answer, and a
+  `started` one after 15 minutes without a report.
+- A locked steward does not get the command again. A `sent` removal becomes `waiting_signature`
+  after 1 minute without an answer; a `started` one stays `started`.
+- After 10 sends since the last request, a connect that finds the answer overdue ends the
+  removal as `failed`.
+- When the answer is not overdue yet, the controller node that holds the connection looks once more
+  when it is. It looks once more after 1 minute when it is not known whether the steward supports
+  the removal, or when the send failed for another reason than a missing connection.
+
+Only a locked steward receives the person's proof. When a signed request cannot reach a locked
+steward, `reason` says to sign again while the device is connected. A failed or refused answer to
+a command older than the last one sent changes nothing.
+
+A change of state that a request, a send, an answer or a report makes writes one audit event: `steward.removal_requested`, `_waiting_signature`,
+`_sent`, `_started`, `_finished`, `_failed` or `_cancelled`. `_sent` is written only after a
+command went out or may have gone out; a send that leaves the state as it was writes nothing, and
+a send that did not happen writes no `_sent` event. The actor of `_requested` is the person who asked; of an event that a
+person's decommission, ban, rotation, move or link of a locked copy caused, that person;
+the steward for its answer or report; and the controller (`system`) otherwise. The event of a
+removal that a tenant move ended is in the source tenant. A `finished` removal that a change of the
+identity drops writes none. Each accepted request is also audited as
+`steward_action.request` with the justification and the signing credential.
+
+#### POST /api/v1/public/steward-removal-report
+
+The removal job on the device posts its outcome here. The steward's client certificate
+authorizes the request, and its common name names the steward. Requests are limited per source
+address (240 per minute).
+
+Body, at most 16 KiB, no other fields: `execution_id`, `outcome` (`finished` or `failed`),
+`reason` (required for `failed`, absent for `finished`; at most 1000 bytes) and `left` (at most 20
+notes of at most 300 bytes each). Text is UTF-8 without control characters and without invisible
+format characters (Unicode category `Cf`, among them those that change the text direction).
+
+For `finished` the controller deregisters the steward when its status still admits a connection,
+expires its open refresh requests, closes the connection that the answering node holds and writes
+`steward.decommissioned` under the person who asked for the removal (`system` when a tenant move
+cleared that name). A banned or already retired steward keeps its status.
+
+Sending the same report again is of use after a `5xx` or `429` answer, and for a short time after a
+`401`, `403` or `404`, which a rollout or a proxy can cause. It changes no other `4xx` except `408` and `425`.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 204 | | The outcome is recorded, or the removal is `finished` already: it stays so after a `failed` report, and the steward is retired when it was not yet |
+| 400 | `INVALID_REPORT` | The body breaks the rules above |
+| 401 | `AUTHENTICATION_REQUIRED` | No client certificate |
+| 403 | `FORBIDDEN` | The certificate is revoked, or names no steward that may connect |
+| 409 | `UNKNOWN_REMOVAL` | `execution_id` is not the steward's removal, or that removal is `cancelled` |
+| 429 | | Over the per-source limit. The body is plain text, with a `Retry-After` header |
+| 503 | `SERVICE_UNAVAILABLE` | The report or the retirement could not be stored, the certificate could not be checked, or the removal service is not available |
+
+Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
+
+### Questions about the fleet
+
+A question names one fact kind and filters on its columns. A `stored`
+kind is answered from what the controller holds, so no steward is contacted and offline
+devices answer too. A `live` kind is asked of the connected devices. A `mixed` kind is asked
+of the connected devices on some platforms and answered from what the controller holds on
+others. The web page `/query`
+and `cfg query` ask fact kinds. A [raw query](#post-apiv1queryraw) is one SQL `SELECT` over
+the tables that the query sets of the caller allow. It is always live. The web page and
+`cfg query raw` send it too.
+
+A person or an agent account asks, with the [query sets](#query-sets) and the
+[query limit](#query-limit) of its roles. API keys, automation grants and scripts on devices
+are refused. An assignment with conditions does not count.
+
+The query sets of a caller are the sets of its roles that reach the tenant of the device,
+added up. An account with its [own query set](#own-query-set-of-an-account) has that set
+alone instead, in the same tenants. The query limit comes from the roles in both cases, and
+an account without a role cannot ask.
+
+#### GET /api/v1/query/kinds
+
+The fact kinds the caller may ask of its own tenant now, the operators, and the tables it may
+name there in a raw query.
+
+**Required permission:** `osquery:list-catalog`
+
+```json
+{"data": {"kinds": [{"name": "uptime", "description": "Time since the device started.", "source": "live",
+                     "columns": [{"name": "days", "description": "whole days", "order": "number"}],
+                     "platforms": ["darwin", "linux", "windows"]}],
+          "operators": ["equals", "not_equals", "contains", "starts_with", "greater", "less"],
+          "raw": true,
+          "raw_tables": [{"name": "uptime", "platforms": ["darwin", "linux", "windows"],
+                          "columns": ["days", "hours", "minutes", "seconds", "total_seconds"]}]},
+ "timestamp": "2026-12-30T14:03:05Z"}
+```
+
+`platforms` of a kind is present for a live and a mixed kind. `order` of a column is `number`,
+`version` or `release`, and is absent for a column of texts, which the operators `greater` and `less` do not take.
+
+| Kind | Source | Linux and macOS | Windows |
+|------|--------|-----------------|---------|
+| `software` | `mixed` | Asked of the device | Answered from the DNA that the controller holds. No Windows device is contacted |
+| `firewall_state` | `mixed` | macOS: asked of the device. Linux: `not_available` | Answered from the DNA that the controller holds. No Windows device is contacted |
+
+For Windows `firewall_state` has one row for each of the profiles `domain`, `private` and
+`public`. The `state` is `on` or `off`, the state in force also when group policy sets it, or
+`unknown` when the device could not read it. A device with an `unknown` profile is `partial`.
+
+For Windows the `software` list holds the programs installed for the whole machine. Store apps and
+programs installed for one user only are not included. A device whose platform is not known is
+treated as a live one and is `not_available`.
+
+For Windows the kind `os` has the name with the edition, for example `Windows 11 Pro`, and a `version` that ends in the
+update revision, for example `10.0.26200.6584`. It ends in the build when the device could not read the revision. A
+steward of an older version reports Windows 11 as `Windows 10` and no revision. `greater` and `less` do not decide
+for a version without the revision where the filter has a revision of the same build: the row counts in `not_compared`. Each update changes the version; to
+find a release of Windows, compare `build`, and `name` too where a client and a server share the build. A raw query on
+the osquery table `os_version` of Windows 11 gives another name, such as `Microsoft Windows 11 Pro`, and the
+version without the revision, such as `10.0.26200`. The revision is in the column `revision`.
+
+`raw` is `true` when a query set of the caller that allows raw queries has at least one table
+to read in its own tenant. A raw query also needs the permission `osquery:execute`.
+`raw_tables` are the tables of those sets, and `[]` when `raw` is `false`. `platforms` are
+those on which the table is safe; the query check refuses it on the others. `columns` are
+those that a query may name on at least one of these platforms.
+
+#### POST /api/v1/query
+
+**Required permission:** `osquery:execute`  
+**Assurance:** Strong session. No presence tap.
+
+```json
+{"kind": "os", "filters": [{"column": "name", "op": "contains", "value": "server"}], "selector": "all"}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `kind` | Name of the fact kind |
+| `filters` | At most 8; a row must pass all of them. A value has at most 256 bytes and no control character |
+| `selector` | [Fleet selector](../administration/cli-selectors.md#grammar). A tenant prefix must lie within the caller's tenant subtree, and without one the caller's own subtree is used |
+| `devices` | Steward ids, at most 10000. Give either `selector` or `devices` |
+
+The body has at most 1 MiB and no other field. Deregistered and revoked stewards are left out. With `selector`, the response reports the stewards whose unread DNA or tags left them out: see [Stewards a selector could not decide](#undecided-stewards).
+
+| Operator | A row passes when |
+|----------|-------------------|
+| `equals`, `not_equals` | The column is, or is not, the value |
+| `contains`, `starts_with` | The column contains, or starts with, the value |
+| `greater`, `less` | The column has the `order` `number` and both are numbers, compared as 64-bit floating point; or the `order` `version` or `release` and both are versions, compared part by part |
+
+Text operators ignore the case of ASCII letters only, and `%` and `_` stand for themselves. A
+number is an optional minus sign and digits with an optional decimal point between digits. A
+value that the device did not report is the empty text, which passes `not_equals`. A platform
+does not report every column of the stored kinds.
+
+A version is whole numbers with one dot between two of them. The numbers are compared from the left,
+and a number that one version lacks is 0: `1.10` is greater than `1.9`, `159.0.4402.78` is less
+than `160`, and `1.0` is neither greater nor less than `1`. Each number has at most 18 digits.
+
+A column with the `order` `release` (`version` and `kernel_version` of the kind `os`) also takes a
+version with more text after its numbers, when the text starts with a space, `-`, `+` or `_`. The
+numbers decide from the left where both have a number and the two differ: `13 (trixie)` is greater than
+`12`, and `6.1.0-18-amd64` is less than `6.6`. Where the numbers of a value with more text end first, or the
+numbers are equal and a value has more text, the order is not known, unless the two texts are the same: `13 (trixie)` is not compared
+with `13` or `13.1`, and `5.14.0-427.el9` is not compared with `5.14.0-503`. A version of Windows that ends in the
+build, such as `10.0.26200`, does not say the update revision of the device: it is not compared with a revision of
+the same build, such as `10.0.26200.6584`.
+
+`greater` and `less` put no other value in an order, for example the package version `1:2.30-1ubuntu4` or
+`2.0rc1`, or an empty value. Such a row is not in `rows`. When no filter leaves it out, it
+counts in `not_compared` of the device, and `summary` has the sum. So a device with no rows and a
+`not_compared` above 0 can have a match. For a `partial` device the number is that of the rows that arrived.
+
+To narrow an answer, send the `device_id` values of the devices that have rows as `devices`,
+with one more filter or another kind. The controller keeps nothing between the requests.
+
+##### Order of the refusals
+
+Each step refuses before the next one runs.
+
+1. The request and the question: 400 `INVALID_JSON`, `INVALID_TARGET` or `INVALID_QUESTION`.
+2. The caller: 403 `SCRIPT_CANNOT_ASK`, `CALLER_CANNOT_ASK` or `NO_QUERY_ROLE`.
+3. The limit of the role: 429 `QUERY_LIMIT_REACHED` with `Retry-After`.
+4. The devices: 400 `INVALID_SELECTOR`, 403 `CROSS_TENANT`, 404 `STEWARD_NOT_FOUND`, or the
+   tenant-crossing challenge (401) for a root caller.
+5. The query sets, decided for each tenant of the devices: 403 `KIND_NOT_ALLOWED` when every
+   device is refused, or when no device matched and the kind is not allowed in the tenant of
+   the account. Otherwise the devices of a refused tenant have the outcome `refused`.
+6. 503 `QUERY_BUSY`: for a question that asks devices, and for each raw query, when this node already runs 8 live
+   requests, this route and `POST /api/v1/query/raw` together;
+   for a question that reads stored facts when it already answers 8 such questions. A question
+   over a mixed kind that does both needs both places, and takes both or none. Raw queries hold only [some of the 8](#post-apiv1queryraw).
+7. Devices that are asked: a filter value that the query check refuses is 400
+   `INVALID_QUESTION`.
+8. The audit record: 503 `AUDIT_UNAVAILABLE`, and nothing is read or asked.
+
+When this node could not check the query of a platform, the devices of that platform are `failed`
+and the reason ends with "the query could not be checked, try again". It says nothing about the query.
+
+503 `SERVICE_UNAVAILABLE` means that the source of the kind or the fleet query is not
+configured on this node. 500 `INTERNAL_ERROR` can mean that the controller could not read which
+tenant each device belongs to. Nothing is asked then.
+
+##### Answer
+
+```json
+{"data": {
+  "kind": "uptime", "source": "live", "columns": ["days", "hours", "minutes", "total_seconds"],
+  "asked_at": "2026-12-30T14:03:05Z",
+  "summary": {"devices": 2, "with_rows": 1, "answered": 1, "partial": 0, "not_reached": 1,
+              "not_available": 0, "no_data": 0, "failed": 0, "refused": 0, "unknown_ids": 0,
+              "not_compared": 0},
+  "devices": [
+    {"device_id": "s-1", "hostname": "h-1", "tenant_id": "acme-corp", "outcome": "answered", "source": "live",
+     "observed_at": "2026-12-30T14:03:06Z", "last_seen": "2026-12-30T14:02:00Z",
+     "rows": [{"days": "3", "hours": "1", "minutes": "2", "total_seconds": "262920"}]},
+    {"device_id": "s-2", "hostname": "h-2", "tenant_id": "acme-corp", "outcome": "not_reached", "source": "live",
+     "last_seen": "2026-12-29T09:00:00Z", "reason": "no connection of the device for live questions was found"}
+  ]},
+ "timestamp": "2026-12-30T14:03:06Z"}
+```
+
+The `source` of each entry is that of its device. The `source` of the answer is `stored` or
+`live` when all devices of the question have that source, else `mixed`; with no device it is
+the source of the kind. The stored part of a question is read first, then the devices are
+asked, within one time limit and one 32 MiB budget for their rows.
+
+`notes` is a list of texts that say what the rows do not hold, and is left out when there is
+none. An answer with a Windows device whose software came from stored facts has the note
+`Windows: the list holds the programs installed for the whole machine. Store apps and programs
+installed for one user only are not included.` The devices that a selector could not decide are in
+the headers [`X-Stewards-Undecided` and `X-Stewards-Undecided-Tags`](#undecided-stewards), not in `notes`.
+
+Every device that matched has one entry, ordered by hostname and then id, and
+`answered + partial + not_reached + not_available + no_data + failed + refused` equals
+`devices`. `with_rows` counts the entries with at least one row. `unknown_ids` counts the ids
+in `devices` that named no device for this caller. `observed_at` is the time a live answer
+came. For stored facts it is the time of the last DNA update that the controller stored, or the
+time the record was written when it holds no time. A connected device sends an update when a fact
+changed or a fetched configuration was applied, so an older time does not mean that the device is
+offline. For `custom_properties` it is the time the tags were last changed. `last_seen` is present when a heartbeat is on record.
+
+| Outcome | Meaning |
+|---------|---------|
+| `answered` | The whole result; there may be no rows. For a live kind, rows that are the same in every column come once |
+| `partial` | Not the whole answer; `reason` says why. For a cut list it names the limit: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list, and for stored `firewall_state` it names the profiles that the device could not read, whose `state` is `unknown` |
+| `not_reached` | Device that is asked: no open query stream of the device was found, on this node or, in a cluster, on the node to which the controller has the device connected. That node is asked when [`internal_delivery_listen_addr`](../reference/config-schema.md) is set on every node |
+| `not_available` | Device that is asked: the platform has no query for the kind, or is not known, or the device cannot tell the fact; `reason` says which |
+| `no_data` | Stored facts: the controller holds no such fact. A device without custom properties is `answered` with no rows |
+| `failed` | Any other end; `reason` says which, for example that the controller node that holds the connection of the device could not be asked. The work on the devices ends 12 seconds after the request started |
+| `refused` | The query sets do not allow the kind, or a raw query, in the tenant of the device, or the query check refuses the raw query for the device |
+
+#### POST /api/v1/query/raw
+
+**Required permission:** `osquery:execute`  
+**Assurance:** Strong session. No presence tap.
+
+```json
+{"sql": "SELECT name, version FROM os_version", "selector": "all"}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `sql` | One `SELECT` of 1 to 8192 bytes that passes the [query check](../architecture/modules/osquery.md#query-check) |
+| `selector`, `devices` | As for `POST /api/v1/query`: give either one |
+
+A person or an agent account that holds the permission may send a raw query when a query set of
+its roles has `allow_raw` and at least one table. The query may read the tables of the sets with `allow_raw` only; a table of
+another set is refused. This is decided for each tenant of the devices, and each device is
+checked with the tables that are allowed in its own tenant. The steward checks the query again
+before it runs it.
+
+The body rules, the order of the refusals, the query limit, the alarm, the 8 live places and
+the time limit are those of `POST /api/v1/query`. These steps differ:
+
+- Step 1: there is no `INVALID_QUESTION`. An empty or wrong `sql` is refused in step 7.
+- Step 5: 403 `RAW_NOT_ALLOWED` when no device is in a tenant where the sets allow raw queries,
+  or when no device matched and they allow none in the tenant of the account. Otherwise the
+  devices of such a tenant have the outcome `refused`.
+- Step 6: raw queries hold at most 4 of the 8 live places of a node, and those of one account
+  at most 2. A raw query over either number is 503 `QUERY_BUSY` too. When the account itself has 2
+  running, the message says so: wait until one of them has ended. Else the
+  places of the node are taken: try again in a few seconds. A raw query keeps its place until its answer is written.
+- Step 7: 400 `QUERY_REFUSED` with the reason when the check passes for no device. Nothing is
+  asked and no audit record is stored. When it passes for some devices, those for which it
+  does not pass have the outcome `refused` with the reason, and those for which this node could not
+  check it are `failed`. When it passes for no device and this node could not make one of the
+  checks, the answer is 503 `QUERY_NOT_CHECKED`: try again. When no device matched, or the platform of none is known,
+  the check must pass on one of Linux, macOS and Windows.
+
+The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
+`columns` holds the columns of all devices that have rows, each once, in the order of the
+devices. The columns of one device are sorted by name, not in the order of the `SELECT`. The rows of a device have the columns that this device returned, so a row can lack
+some of `columns`. Do not name a column `cfgms_cannot_tell`: the controller keeps that name for
+itself. A device whose platform is not known is `not_available`, unless its tenant is
+refused in step 5.
+
+##### Audit
+
+Before anything is read or asked, the controller stores a `fleet.question` record in the
+tenant of the account and one in each other tenant that has a device in the question. A
+record holds the account, the kind, its source, the filters or the raw query, and the address and user agent
+of the client. The record in the tenant of the account also holds the first 1024 bytes of
+the `selector` when the request had one. It also has `unknown_ids`, the number of ids in
+`devices` that named no device for this caller, when there are any. A record does not hold the
+answer. The filters, and the text of a raw query, are in the record of every tenant that has a device in the question,
+so its auditors can read them.
+
+`device_count` and `device_ids` are the devices of that tenant in the question for which the
+roles of the account allow it, also when a device is not connected or has no stored fact.
+`refused_count` and `refused_device_ids` are the other ones; for a raw query also those for
+which the query check refuses it. The result is `denied` when all devices of the tenant are
+refused, else `success`. One record holds at most 1000 ids: a tenant with more devices has
+more records, numbered with `record` and `records`, and the counts in each are those of the
+whole tenant. A question that is refused as a whole has no record. When a record cannot be
+stored, the answer is 503 `AUDIT_UNAVAILABLE` and nothing is asked; records of the question
+that were stored before it stay.
+
+A [question of a workflow run](../architecture/modules/osquery.md#a-question-of-a-workflow-run)
+has such records too. They hold the workflow in place of the account, `run_id` and
+`query_set_id`, and no address and no user agent.
+
+The record of a raw query has the resource type `raw_query` and no filters. `tables` lists the
+tables that the query reads. `query` is the text that the devices get, with one space between
+its parts. The record holds it as a list of pieces: put together they are the text, without what was redacted. In a
+string literal, what follows a word like `password` or `token` and an `=` or `:` is redacted, up to
+the next comma or line break, or to the end of a value in double quotes. The
+text outside of string literals is always whole. `query_redacted` is `true` when something was
+taken out of the text.
+
+##### Alarm
+
+An unusual number of questions, or of target devices, raises an alarm. The alarm refuses and
+stops nothing. It counts each account over a fixed window of 1 hour, on all controller nodes
+that share a rate counter store, else on each node by itself. When the shared counter cannot
+be used, the node counts by itself and logs a warning.
+
+| Measure | What is counted | The alarm is raised when the count passes |
+|---------|-----------------|--------------------------------------------|
+| `questions` | Each question that the [query limit](#query-limit) admits, also one that is refused later | 5 times the query limit |
+| `devices` | The devices that the questions target, also those that are refused | 1000 times the query limit |
+
+The query limit is the highest of the account's roles at the time of the question. The alarm
+is raised once in a window for each measure, by the first question that finds the count above
+the line. When the shared counter fails within a window, a node may raise it once more by its
+own count, or count too few questions to raise it.
+
+The controller logs a warning, sends at most one mail to the administrator contacts of the tenant of
+the account through the controller-wide sender, and stores a `fleet.question_alarm` record
+(security event, critical) in that tenant. The record holds `account_id`, `measure`, `count`,
+`line`, `query_limit`, `window`, `sender` and `notification`, which is the outcome of the
+mail: `sent`, `partial`, `failed`, `not_configured` or `no_contacts`. The mail names the
+account, the tenant, the measure, the count, the line, the query limit and the time. It holds
+no question text and no device name. What to do:
+[fleet question alarm](../operations/production-runbooks.md#fleet-question-alarm).
+
+A workflow whose runs ask questions is counted in the same way, for each of its tenants by
+itself, with a limit of 600 questions in a minute that no role changes. Its record holds
+`workflow_id` in place of `account_id`, and its mail names the workflow.
 
 ### Steward Service and Process Actions
 
@@ -1357,7 +1910,11 @@ re-implements canonicalization. The nonce, expiry and targets come from
 `POST /api/v1/operator-payload/sign/begin` with selector `id:<steward id>`, never from here.
 
 **Required permission:** `steward:service-control` for `target_kind` `service`,
-`steward:process-control` for `process`
+`steward:process-control` for `process`, `steward:decommission` for `steward`
+
+For `target_kind` `steward` the `action` is `remove` and `target_name` is the steward ID in the
+path ([Remote Removal of the Agent](#remote-removal-of-the-agent)). This kind also answers for a
+steward that is not connected.
 
 Response: `{"data": {"content": "<base64 canonical action content>", "shell": "steward-action"}}`
 
@@ -1626,6 +2183,15 @@ registration to a tenant. Root callers may provision for any steward, subject to
 tenant-crossing boundary (see [Tenant Scope](#tenant-scope)) for every existing steward
 the certificate would name.
 
+**Steward status:** a request whose `steward_id` or `common_name` names a revoked or
+deregistered steward is refused with `409 STEWARD_NOT_ACTIVE`. The certificates that such a
+steward already has can still be revoked.
+
+**Record of the certificate:** when `common_name` has the form of a steward ID and at most
+128 characters, the certificate is recorded for every node of the cluster before the
+response is sent. When the record cannot be written, the certificate is revoked and the
+request fails with `500 INTERNAL_ERROR`.
+
 **Certificate subject:** for a tenant-scoped caller, `common_name` is always the
 resolved steward's own ID and `organization` is always the steward certificate
 organization; an explicit value for either is accepted only when it already matches,
@@ -1636,6 +2202,8 @@ caller may choose `common_name`. For every caller, the certificate's organizatio
 always the steward certificate organization — any other `organization` is refused with
 `403 FORBIDDEN` — and a `steward_id` or `common_name` naming a controller cluster node is
 refused with `403 FORBIDDEN`, so this endpoint never mints a controller peer identity.
+When the cluster membership cannot be read, the answer is `503 SERVICE_UNAVAILABLE` and no
+certificate is issued.
 
 **Validity ceiling:** `validity_days` may not exceed 825. A request above the ceiling
 is refused with `400 BAD_REQUEST` — the requested period is never silently clamped
@@ -1879,6 +2447,10 @@ principal that is not account-bound with `403 ACCOUNT_BINDING_REQUIRED`. In each
 nothing is issued. A certificate issued without the extension is refused by the
 controller and the steward; request a new credential.
 
+**Name:** a principal whose name is the ID of a controller cluster node is refused with
+`403 FORBIDDEN`. When the cluster membership cannot be read, the answer is
+`503 SERVICE_UNAVAILABLE`. In both cases nothing is issued.
+
 **Request Body:**
 
 ```json
@@ -1919,6 +2491,10 @@ permission is registered for this endpoint.
 presented certificate's own serial — there is no separate caller-supplied target.
 An unset caller scope, or one that disagrees with the resolved account's own tenant,
 is refused with `403 NO_ACCOUNT_BINDING` (Issue #4316 fail-closed contract).
+
+**Name:** an account whose username is the ID of a controller cluster node is refused with
+`403 FORBIDDEN`. When the cluster membership cannot be read, the answer is
+`503 SERVICE_UNAVAILABLE`. In both cases the presented certificate stays valid.
 
 **Request Body:**
 
@@ -2025,6 +2601,9 @@ ID or a list of more than 100 is refused with `400 VALIDATION_ERROR`. An empty o
 **Query set:** `query_set_id` is optional; a role created without it has
 `minimal-technician`. See [Query sets](#query-sets).
 
+**Query limit:** `query_limit` is optional, 1 to 6000; a role created without it, or with 0,
+has 60. Another value is `400 INVALID_QUERY_LIMIT`. See [Query limit](#query-limit).
+
 A refused request stores nothing.
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
@@ -2066,7 +2645,7 @@ request
 
 - `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
   and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
-  read-only
+  read-only, except for the [query limit](#query-limit) of a default tenant role
 
 **Justification:** as for `POST /api/v1/rbac/roles`.
 
@@ -2079,7 +2658,10 @@ time are carried over from the stored role.
 **Request Body:** `name`, `description` and `permissions`, validated as for
 POST /api/v1/rbac/roles, and optionally `query_set_id`. They replace the stored values. An ID
 that is not listed is refused also when the role already holds it: leave it out to remove it.
-Without `query_set_id`, or with an empty one, the role keeps its query set.
+Without `query_set_id`, or with an empty one, the role keeps its query set. An update does
+not change the query limit: a `query_limit` that is neither 0 nor the stored value is
+`400 INVALID_QUERY_LIMIT`. Change it with
+[`PUT /api/v1/rbac/roles/{id}/query-limit`](#query-limit).
 
 #### DELETE /api/v1/rbac/roles/{id}
 
@@ -2092,7 +2674,7 @@ Delete a role of the caller's own tenant or a tenant below it.
 
 - `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
   and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
-  read-only
+  read-only, except for the [query limit](#query-limit) of a default tenant role
 
 **Justification:** as for `POST /api/v1/rbac/roles`.
 
@@ -2104,9 +2686,11 @@ caller without a tenant crossing, `401` with the crossing challenge.
 A query set names the fact kinds and osquery tables a caller may ask for, and whether it
 allows raw queries (`allow_raw`). With a set that allows them, a person and an agent account
 alike may write a raw query; API keys and scripts may not. Every role has one set
-(`query_set_id` in the role create, read, list and update bodies). The set is stored and
-managed now; the query workspace that follows enforces it, the rule for raw queries included.
-It does not change who may run `osquery:execute`.
+(`query_set_id` in the role create, read, list and update bodies), and an account may have
+[its own](#own-query-set-of-an-account).
+[`POST /api/v1/query`](#questions-about-the-fleet) enforces the fact kinds of the sets, and
+[`POST /api/v1/query/raw`](#post-apiv1queryraw) the tables of the sets that allow raw queries.
+A set does not change who holds `osquery:execute`.
 
 | Route | Permission | Assurance |
 |---|---|---|
@@ -2116,6 +2700,14 @@ It does not change who may run `osquery:execute`.
 | `POST /api/v1/rbac/query-sets` | `rbac:create-query-set` | Strong and a presence tap |
 | `PUT /api/v1/rbac/query-sets/{id}` | `rbac:update-query-set` | Strong and a presence tap |
 | `DELETE /api/v1/rbac/query-sets/{id}` | `rbac:delete-query-set` | Strong and a presence tap |
+
+**Assurance:** the three writes (`POST`, `PUT` and `DELETE`) take a Strong session and a presence
+tap: a fresh `X-Presence-Token` for each request. The reads take no tap.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with the permission of the
+route in the challenge: `permission="rbac:create-query-set"`
+for `POST`, `permission="rbac:update-query-set"` for `PUT` and
+`permission="rbac:delete-query-set"` for `DELETE`.
 
 **Shipped sets** are `minimal-technician`, `agent-default` and `all`. They are computed by
 the controller from the reviewed table list, are marked `read_only`, and a change is
@@ -2134,9 +2726,14 @@ and carries the `version` it was made from; a different stored version is
 `409 VERSION_CONFLICT`. An unknown body field is refused. A save is refused with
 `400 INVALID_QUERY_SET` for a shipped name or one that differs from it only in letter case,
 spaces, `_`, `.` or `-`, an unknown fact kind, a table that is not
-reviewed or is blocked, or a fact kind whose tables are not all in the set. A read shows
-what the set grants now: a table that a later version blocks, and each fact kind that
-needs it, are left out.
+reviewed or is safe on no platform (risky or closed), or a fact kind whose tables are not all in the set. A read
+shows what the set grants now: a table that is risky or closed on every platform, and each
+fact kind that needs it, are left out. The
+[osquery page](../architecture/modules/osquery.md#safe-table-review) describes closed, risky
+and safe tables.
+
+The catalogue of `/query-sets/kinds` also has `risky_tables`: `name` and `risks`
+(`platforms` and `reason`). A query over a risky table is refused on those platforms.
 
 **Tenant scope:** as for roles. A set outside the caller's subtree that the list does not show is
 `404 QUERY_SET_NOT_FOUND`, and a client tenant's set needs a tenant crossing from a root
@@ -2146,32 +2743,142 @@ because a role may name them: these are `read_only` and show only `id`, `tenant_
 `description`, `fact_kinds`, `tables` and `allow_raw`. `GET /api/v1/rbac/query-sets/{id}`
 returns such a set in the same form; a change or delete of it is `404 QUERY_SET_NOT_FOUND`. A role may name a shipped set, or a custom set of its own
 tenant or of a tenant above it; any other ID is `400 INVALID_QUERY_SET`, with the same text
-as an ID that does not exist. A set that a role uses is not deleted
-(`409 QUERY_SET_IN_USE`). Deleting a tenant deletes its sets.
+as an ID that does not exist. A set that a role or an account uses is not deleted
+(`409 QUERY_SET_IN_USE`); the message is `Query set is in use by N role(s) and M account(s)
+in your scope`, and it counts those in the caller's scope.
+Deleting a tenant deletes its sets.
+
+A create that names a tenant that does not exist is `400 INVALID_QUERY_SET`; a caller whose
+scope does not hold the named ID gets the scope refusal instead.
 
 **People only:** a script relay run and every other automation caller is refused with
 `403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set or changes the set
-of a role, whatever its permission list says.
+of a role or of an account, whatever its permission list says.
 
-**Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
-`role.query_set_change` are stored before the change, and a failure record follows when the
-change is not made. A set's record lists its fact kinds and tables, and for an update also
-what was added and removed and the previous `allow_raw`. A role's record holds the previous
-set, the new set and the justification. When
+**Audit:** `query_set.create`, `query_set.update`, `query_set.delete`,
+`role.query_set_change` and `subject.query_set_change` are stored before the change, with the result `success`. When the
+store then refuses the change (for example `409 QUERY_SET_NAME_TAKEN`), a second record of
+the same action follows with the result `failure`: a `failure` record after a `success` record
+of the same change means that nothing was changed. The first record stays as it was stored.
+A set's record lists its fact kinds and tables, and for an update also
+what was added and removed and the previous `allow_raw`. The record of a role or an account
+holds the previous set, the new set and the justification. When
 the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
 changes.
 
 **`PUT /api/v1/rbac/roles/{id}/query-set`** changes the query set of a role and nothing
-else, with the body `{"query_set_id": "<set-id>"}`. It takes `rbac:update-role` with a
-presence tap, the tenant rules of a role update and the `role.query_set_change` audit record.
+else, with the body `{"query_set_id": "<set-id>"}`. It takes the tenant rules of a role update
+and the `role.query_set_change` audit record.
 `X-Justification` (10 to 1000 characters) is required here, and in a role create or update
 that names a new set: without it the answer is `400 JUSTIFICATION_REQUIRED`. When the set was
 changed by someone else in between, the answer is `409 VERSION_CONFLICT` and nothing changes.
 Use it to change the set, so that a permission change made at the same time is not
 overwritten.
 
+**Required permission:** `rbac:update-role`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:update-role"` in the challenge.
+
 With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
 `cfg role set-query-set <role-id> --query-set <set-id> --justification <text>`.
+
+#### Own query set of an account
+
+An account may have a query set of its own. It decides what the account may ask, alone, in
+place of the sets of its roles, in every tenant that at least one role of the account
+reaches. It can allow more or less than the roles do. In a tenant that no role reaches it
+grants nothing. An own set that does not exist, or that is a custom set of a tenant that is
+not the account's or above it, grants nothing: the sets of the roles do not apply instead.
+The query limit still comes from the roles.
+
+**`PUT /api/v1/rbac/subjects/{id}/query-set`**, with the account ID and the body
+`{"query_set_id": "<set-id>"}`, sets it; `""` takes it away, and the sets of the roles apply
+again. A body without `query_set_id` is `400 INVALID_QUERY_SET`. The account may name a
+shipped set, or a custom set of its own tenant or of a tenant above it; any other ID is
+`400 INVALID_QUERY_SET`. A subject that is no account is `400 NOT_AN_ACCOUNT`. The tenant
+rules are those of [assigning a role](#accounts-and-rbac-roles), and
+`X-Justification` (10 to 1000 characters) is required. The stored value given again is `200`
+and nothing is written. When the set was changed by someone else in between, the answer is
+`409 VERSION_CONFLICT` and nothing changes. The change is recorded as
+`subject.query_set_change`. No other request body sets this value.
+`cfg account set-query-set <username> --query-set <set-id> --justification <text>` calls it,
+and `--remove` in place of `--query-set` sends `""`. `cfg account show-query-set <username>`
+reads the value.
+
+While nodes of the previous version still run, such a node answers from the sets of the
+roles. An own set limits an account only when every node is upgraded. The own set stays
+when the roles of the account are revoked, and counts again when the account gets a role.
+
+**Required permission:** `rbac:update-role`, as for the query set of a role  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:update-role"` in the challenge.
+
+**`GET /api/v1/rbac/subjects/{id}/query-set`** returns `{"id": "...", "query_set_id": "..."}`,
+empty for none. **Required permission:** `rbac:list-subject-roles`.
+
+An account that moves to another tenant loses its roles and its own set. The audit event
+`account.roles_removed` names the removed roles (`role_ids`) and the removed own set
+(`removed_query_set`), also when the account had no role. Deleting an account removes both.
+
+#### Query limit
+
+Every role has a query limit (`query_limit` in the role create, read, list and update bodies
+and in `GET /api/v1/rbac/subjects/{id}/roles`): the number of questions one holder of the
+role may ask in a minute, 1 to 6000, 60 unless another is chosen.
+[`POST /api/v1/query`](#questions-about-the-fleet) and
+[`POST /api/v1/query/raw`](#post-apiv1queryraw) count the questions together and enforce the
+limit. The lines of the
+[alarm](#alarm) on unusual use are multiples of the limit, so they follow a change of it.
+
+**`PUT /api/v1/rbac/roles/{id}/query-limit`** changes the limit of a role and nothing else,
+with the body `{"query_limit": 120}`. It takes an `X-Justification` header (10 to 1000
+characters) and the tenant rules of a role update;
+system roles are refused, and so is an automation caller (`403 INSUFFICIENT_PERMISSIONS`).
+A value outside 1 to 6000 or an unknown body field is `400 INVALID_QUERY_LIMIT`. The stored
+value given again is `200` and nothing is written. When the limit was changed by someone
+else in between, the answer is `409 QUERY_LIMIT_CONFLICT` and nothing changes.
+
+**Required permission:** `rbac:update-role`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:update-role"` in the challenge.
+
+**Audit:** `role.query_limit_change`, with the previous limit, the new limit and the
+justification, is stored before the change with the result `success`. As for a
+[query set](#query-sets), a `failure` record after it means that nothing was changed. When it cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE`. A
+role create with a limit other than 0 or 60 needs a person and is recorded the same way (previous
+limit 0); when it also names a query set, the one record is `role.query_set_change` and
+holds both.
+
+With `cfg`: `cfg role set-query-limit <role-id> --per-minute <n> --justification <text>`;
+`cfg role assigned --account <username>` shows the set and limit of each role.
+
+**Agent role:** each new tenant gets the default role Tenant Agent
+(`<tenant>.tenant.agent`): read-only, query set `agent-default`, 600 per minute. The limit of a
+default tenant role can be changed as above; its name, permissions and query set cannot. For
+an existing tenant a person creates a role with that set and limit with
+`POST /api/v1/rbac/roles` (no `cfg` command creates an RBAC role):
+
+```json
+{"name": "Agent", "tenant_id": "<tenant-id>",
+ "permissions": ["steward.read", "config.read", "module.read", "tenant.read"],
+ "query_set_id": "agent-default", "query_limit": 600}
+```
+
+To give an existing custom role that set and limit:
+
+```bash
+cfg role set-query-set <role-id> --query-set agent-default --justification "<text>"
+cfg role set-query-limit <role-id> --per-minute 600 --justification "<text>"
+```
 
 ### API Key Management
 
@@ -2493,6 +3200,8 @@ List devices quarantined at registration and awaiting approval. Approved, denied
 
 **Tenant scope:** a tenant-scoped caller sees the entries of its own tenant and of every descendant tenant (an MSP sees its clients' pending stewards), ordered by registration time, oldest first. A tenant outside the caller's subtree is never listed, including one whose ID merely starts with the caller's ID. An unscoped caller sees all tenants. `POST /api/v1/registration/approve-all`, `POST /api/v1/registration/approve-by-cidr` and `GET /api/v1/registration/approve-by-cidr/preview` act on the same set: the caller's tenant plus its descendants.
 
+An entry can name a steward that has a record already (a steward admitted locked, or the target of an identity move). When that steward is revoked or deregistered, `POST /api/v1/registration/{id}/approve` answers `409`, the bulk approvals and the preview leave the entry out. It can be denied, or, when it belongs to the [link of a locked copy](#post-apiv1stewardsididentitymove) that stopped part-way, completed by repeating that request. An entry approved before that gives no certificate: `GET /api/v1/registration/status/{pending_id}` answers `409` and an audit event `registration_rejected` has the reason.
+
 Each item:
 
 - `hostname` — reported by the device itself and not authenticated. It is sanitised on write (control characters and `<>&"'` and backtick removed, capped at 253 characters). Treat it as a hint and render it as text.
@@ -2697,7 +3406,7 @@ Compliance status for a specific steward.
 - `status`: compliance status from the drift signal and the last configuration run — `"compliant"`, `"warning"`, or `"critical"`.
 - `connection_status`: liveness/connectivity state. The steward's fleet status, for example `"active"` or `"lost"`, decided by the same rule as in the steward list (see [`status` and `lost`](#steward-status)). Never used to compute `status`.
 - `alert_level`: mirrors severity of `status` — `"info"`, `"warning"`, or `"critical"`.
-- `last_checked`: ISO 8601 timestamp of the most recent DNA snapshot, or the last heartbeat if no snapshot exists.
+- `last_checked`: ISO 8601 timestamp, the same time as the steward's `last_seen` (see [Steward Management](#steward-management)).
 - `days_until_breach`: reserved for future patch-deadline integration; currently always `0`.
 
 **Error responses:**
@@ -2731,7 +3440,7 @@ Full compliance report for a specific steward.
 
 #### GET /api/v1/compliance/summary
 
-Fleet-wide compliance summary across all stewards.
+Fleet-wide compliance summary across all stewards except deregistered ones. A decommissioned steward leaves the counts at once. Stewards of every other status are counted, and hidden ones too. The [default steward list](#steward-list-defaults) leaves out hidden and quarantined stewards, so it can be shorter.
 
 **Authentication:** Required  
 **Required permission:** `compliance:read-summary`
@@ -2763,7 +3472,7 @@ Per-device compliance list for one tenant — the drill-down behind a By-tenant 
 **Response fields:**
 
 - `devices`: array of `{steward_id, hostname, status}` sorted by steward ID. `status` is `compliant`, `warning` or `critical`, from the drift signal and the last configuration run exactly as in the summary.
-- `total`, `limit`, `offset`: pagination envelope; `total` is the tenant's full device count.
+- `total`, `limit`, `offset`: pagination envelope; `total` is the number of the tenant's devices on all pages. The list holds the same devices as the summary counts, so no deregistered ones.
 
 Per-device policy deadlines and outstanding patches are on the steward's Compliance tab, not here.
 
@@ -3237,21 +3946,26 @@ A role config that is applied to no steward because its selector names a tenant 
 
 Create a role config in the target tenant (`tenant` query parameter). A create over an existing name replaces that role config.
 
-**Authentication:** Required
-**Required permission:** `role:write`
+**Authentication:** Required  
+**Required permission:** `role:write`  
 **Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
-request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="role:write"`
-in the challenge.
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="role:write"` in the challenge. `DELETE /api/v1/roles/{name}` shares the
+permission but takes no tap.
 
 **Request Body:** `name`, `selector` and `fragment` (a partial steward configuration).
 
 `selector` uses the [selector syntax](../administration/cli-selectors.md) without a tenant path: a role applies to stewards of its own tenant only. A selector that carries a tenant path, the role's own tenant included, is refused with `400` and code `INVALID_SELECTOR`. The message is the same whichever tenant the path names, and nothing is stored. A selector that does not parse, for example because it gives [a term that takes one value](../administration/cli-selectors.md#grammar) more than once, is refused with the same code and the parse error, and nothing is stored.
 
+**Delivery:** a create, a replace and a `DELETE /api/v1/roles/{name}` record and send a `sync_config` delivery for each steward of the role's tenant that matches the new, the replaced or the deleted selector, whichever controller node the steward is attached to. The request does not wait for the sends. A deregistered or revoked steward gets none. A steward for which the node cannot evaluate a selector, for example because its stored DNA cannot be read, and that matches no other selector of the edit, gets none either: the node logs a WARN, and the steward gets the change at a later scheduled configuration check, when its configuration can be resolved. The delivery follows the rules of a [configuration update](#config-delivery-status): one that cannot be sent stays `pending` and is sent when the steward connects again. A failed delivery never fails the request.
+
 ### Rollback Management
 
 Rollback endpoints are registered only when a `RollbackManager` is wired in (`SetRollbackManager()`). They are available in all deployments that include the rollback feature.
 
-Every rollback endpoint is bounded to the caller's tenant subtree by the rollback manager, which resolves the target's owning tenant from the steward registry — the same device→tenant authority the reports endpoints use. A tenant-scoped caller receives `403 Forbidden` for a target owned outside its subtree and for a target the registry does not own at all; the response names no target, so it neither confirms nor denies the existence of another tenant's steward. `GET /api/v1/rollback/history` filters instead of failing: it returns only the operations inside the caller's subtree. A manager wired without an ownership authority fails closed — a tenant-scoped caller receives `503 Service Unavailable`, never unauthorized data. Root-scoped admin certificates are unrestricted.
+Every rollback endpoint is bounded to the caller's tenant subtree by the rollback manager, which resolves the target's owning tenant from the steward registry — the same device→tenant authority the reports endpoints use. A tenant-scoped caller receives `403 Forbidden` for a target owned outside its subtree and for a target the registry does not own at all; the response names no target, so it neither confirms nor denies the existence of another tenant's steward. `GET /api/v1/rollback/history` filters instead of failing: it returns only the operations inside the caller's subtree. A manager wired without an ownership authority fails closed — a tenant-scoped caller receives `503 Service Unavailable`, never unauthorized data. Root-scoped admin certificates are unrestricted. When the recorded tenant of the target steward cannot be read, a rollback endpoint answers `500` and does nothing; an operation that is recorded for a tenant outside the caller's subtree is `404` then too.
 
 #### GET /api/v1/rollback/points
 
@@ -3640,7 +4354,12 @@ Make one published version of the caller's own workflow available to every desce
 
 **Authentication:** Required  
 **Required permission:** `workflow:share` (`workflow:write` alone is not enough)  
-**Assurance:** Strong and a presence tap (`X-Presence-Token`, `permission="workflow:share"` in the challenge). An API key is refused with `403` even when it holds the permission.
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request. An API key is refused with `403` even when it holds the permission.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="workflow:share"` in the challenge. `DELETE /api/v1/workflows/{id}/share`
+shares the permission but takes no tap.
 
 **Request Body:** `{"version": "1.2.0"}`. Unknown fields, a second JSON value and an invalid version are `400`.
 
@@ -3688,7 +4407,19 @@ Trigger immediate execution of a workflow.
 
 **Authentication:** Required
 
-**Required permission:** `workflow:execute`, strong assurance with a presence tap for a human session. Saving a workflow (`POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}`, permission `workflow:write`) takes the same tap. Scoped API keys and triggers need no tap. The steps of a running workflow take no per-step tap. A `script` step runs only from a version published with a tap; see [Workflow publication](#workflow-publication) and [Script step](#script-step).
+**Required permission:** `workflow:execute`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key that holds the permission needs no tap
+and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:execute"` in the challenge. A person's run
+now of a library script (`script-run-<id>`) carries the person's signature over the run in place of
+the tap ([A person's run signature](#a-persons-run-signature)).
+`DELETE /api/v1/runs/{run_id}`, `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}` and
+`GET /api/v1/scripts/{id}/versions/{version}/run-workflow` share the permission but take no tap.
+
+A run that a trigger's schedule starts needs no tap. The steps of a running workflow take no per-step tap. A `script` step runs only from a version published with a tap; see [Workflow publication](#workflow-publication) and [Script step](#script-step).
 
 A run needs an authenticated principal; a request without one is refused with `401` (`AUTHENTICATION_REQUIRED`). The run executes in the target tenant (`tenant_id`), never in the tenant that owns the version, and runs the version the [name resolution](#workflow-engine) picks (a holder's latest version, or the version an ancestor shares); an ambiguous name is `409` `WORKFLOW_NAME_AMBIGUOUS` and starts nothing. When that version is held by an ancestor, its Publication is verified against the owner tenant, its script steps read, pin and dispatch their library scripts from the owner tenant's library (devices are still selected in the run tenant), and nested workflow references resolve in the owner tenant's store.
 
@@ -3775,7 +4506,7 @@ input and the rule it broke; the supplied value is never echoed.
 }
 ```
 
-**Response:** before the engine sees it, the start passes the one start check ([Automation Grants](../security/automation-grants.md#one-start-check)): `403 Forbidden` `START_NOT_PERMITTED` when the caller does not hold `workflow:execute` in the run tenant, `409` `SHARED_VERSION_NOT_VERIFIED` for a shared version (above), `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` when the version that runs carries a [Publication](#workflow-publication) that no longer verifies (also when the workflow has no script step; an unpublished version is not refused for this, except in a start a script of a trigger's run asks through the relay, below), `503` `START_CHECK_UNAVAILABLE` only when the check could not be made. A person's run of a published version whose publication binds the workflows it calls is refused `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` when a bound version, at any depth, no longer holds, and otherwise calls each workflow at its bound version. A person's own run of an unpublished version that calls other workflows starts; each version it calls is checked when it loads, as a direct start of it is (see **Composed workflows** under [Workflow Engine](#workflow-engine)): a called version whose publication no longer verifies fails the calling step and the run, and nothing of it runs. A start that a script asks through the relay for a run under an automation grant (or a trigger bound to one) is held to the grant: `409` `APPROVAL_PENDING` or `403` `CONTENT_NOT_APPROVED` for a version not approved for automation, `409` `WORKFLOW_CALLS_OTHER_WORKFLOWS` for a version that calls other workflows its publication does not bind (publish it again to bind them), `403` `OUTSIDE_GRANT_REACH` for a run tenant that is unavailable or outside the grant's reach. A run that such a run started by running a trigger now stays under the same grant. A start made by a run passes every grant that applies: when that trigger is itself bound to a grant, the run tenant must lie in the reach of both grants, and both must be usable. A start that a script asks through the relay for a run of a trigger under no grant is held to the rule of the trigger's run: the version must carry a [Publication](#workflow-publication) that verifies now (`409` `WORKFLOW_PUBLICATION_NOT_VERIFIED`, also for a version with no publication; a script's one-step workflow `script-run-<id>` instead needs a person's tapped publish of that script version that still stands, `409` `VERSION_NOT_PUBLISHED` when there is none) and bind every workflow it calls (`409` `WORKFLOW_CALLS_OTHER_WORKFLOWS` otherwise; an unpublished version that calls workflows is refused with this code first); it need not be approved for automation, and the run it starts calls each workflow at the version its publication binds. A start a script asks for a run whose trigger or grant was revoked, expired, removed, disabled or set up again since the run started is `403` `RUN_ORIGIN_ENDED`, with the refusal `reason`. Any other definite refusal is `403` `START_REFUSED` with its `reason`. Each is audited as a denied `workflow.run` and nothing ran. A `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` or `WORKFLOW_CALLS_OTHER_WORKFLOWS` of the start check also carries `publication` (except a `WORKFLOW_PUBLICATION_NOT_VERIFIED` for a version with no publication, or a script's one-step workflow, that a trigger's run asks through the relay), a [publication state](#publication-state) that says why and which called workflow to publish first, and its `error` is that state's `message`; the called workflows are named only when the run tenant is the tenant that holds the version (a targeted run of an ancestor's version gets the reason alone) and, for a start a script asks through the relay, the run's authority may list workflows there (see [publication state](#publication-state)). `SHARED_VERSION_NOT_VERIFIED` never carries one. A refusal the engine makes at admission carries none.
+**Response:** before the engine sees it, the start passes the one start check ([Automation Grants](../security/automation-grants.md#one-start-check)): `403 Forbidden` `START_NOT_PERMITTED` when the caller does not hold `workflow:execute` in the run tenant, `409` `SHARED_VERSION_NOT_VERIFIED` for a shared version (above), `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` when the version that runs carries a [Publication](#workflow-publication) that no longer verifies (also when the workflow has no script step; an unpublished version is not refused for this, except in a start a script of a trigger's run asks through the relay, below), `503` `START_CHECK_UNAVAILABLE` only when the check could not be made (also when the signer's record of a publication could not be read). A person's run of a published version whose publication binds the workflows it calls is refused `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` when a bound version, at any depth, no longer holds, and otherwise calls each workflow at its bound version. A person's own run of an unpublished version that calls other workflows starts; each version it calls is checked when it loads, as a direct start of it is (see **Composed workflows** under [Workflow Engine](#workflow-engine)): a called version whose publication no longer verifies fails the calling step and the run, and nothing of it runs. A start that a script asks through the relay for a run under an automation grant (or a trigger bound to one) is held to the grant: `409` `APPROVAL_PENDING` or `403` `CONTENT_NOT_APPROVED` for a version not approved for automation, `409` `WORKFLOW_CALLS_OTHER_WORKFLOWS` for a version that calls other workflows its publication does not bind (publish it again to bind them), `403` `OUTSIDE_GRANT_REACH` for a run tenant that is unavailable or outside the grant's reach. A run that such a run started by running a trigger now stays under the same grant. A start made by a run passes every grant that applies: when that trigger is itself bound to a grant, the run tenant must lie in the reach of both grants, and both must be usable. A start that a script asks through the relay for a run of a trigger under no grant is held to the rule of the trigger's run: the version must carry a [Publication](#workflow-publication) that verifies now (`409` `WORKFLOW_PUBLICATION_NOT_VERIFIED`, also for a version with no publication; a script's one-step workflow `script-run-<id>` instead needs a person's tapped publish of that script version that still stands, `409` `VERSION_NOT_PUBLISHED` when there is none) and bind every workflow it calls (`409` `WORKFLOW_CALLS_OTHER_WORKFLOWS` otherwise; an unpublished version that calls workflows is refused with this code first); it need not be approved for automation, and the run it starts calls each workflow at the version its publication binds. A start a script asks for a run whose trigger or grant was revoked, expired, removed, disabled or set up again since the run started is `403` `RUN_ORIGIN_ENDED`, with the refusal `reason`. Any other definite refusal is `403` `START_REFUSED` with its `reason`. Each is audited as a denied `workflow.run` and nothing ran. A `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` or `WORKFLOW_CALLS_OTHER_WORKFLOWS` of the start check also carries `publication` (except a `WORKFLOW_PUBLICATION_NOT_VERIFIED` for a version with no publication, or a script's one-step workflow, that a trigger's run asks through the relay), a [publication state](#publication-state) that says why and which called workflow to publish first, and its `error` is that state's `message`; the called workflows are named only when the run tenant is the tenant that holds the version (a targeted run of an ancestor's version gets the reason alone) and, for a start a script asks through the relay, the run's authority may list workflows there (see [publication state](#publication-state)). `SHARED_VERSION_NOT_VERIFIED` never carries one. A refusal the engine makes at admission carries none.
 
 **Response:** `403 Forbidden` `START_REFUSED` when the engine refuses a start whose version owner and run-record owner differ; nothing ran.
 
@@ -3797,7 +4528,15 @@ input and the rule it broke; the supplied value is never echoed.
 
 Run one workflow across several tenants of the caller's subtree at once (an MSP-wide run). The controller starts one run per target tenant. Each run is locked to its tenant alone, exactly as a [targeted run](#post-apiv1workflowsidexecute) with `?tenant=<target>&origin=<caller tenant>`: it executes, is stored and is audited under that tenant, its start is authorized by the caller's own permissions there, its permissions come from the permission list of the version it runs, and it has its own outcome. No run acts in two tenants, and one failed run does not hide the others.
 
-**Required permission:** `workflow:execute`, through the same gate as execute: strong assurance and a presence tap for a human session, no tap for a scoped API key. An automation-grant credential is refused (`403` `AUTOMATION_ROUTE_DENIED`).
+**Required permission:** `workflow:execute`. An automation-grant credential is refused (`403` `AUTOMATION_ROUTE_DENIED`).  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key that holds the permission needs no tap
+and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:execute"` in the challenge.
+`DELETE /api/v1/runs/{run_id}`, `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}` and
+`GET /api/v1/scripts/{id}/versions/{version}/run-workflow` share the permission but take no tap.
 
 **Workflow:** the caller's own tenant's workflow `{id}` at its latest version. A name the caller's tenant does not hold answers `404` `{"error":"workflow \"<id>\" not found"}`, as an unknown workflow does; a workflow a descendant holds, or an ancestor shares, is not a fan-out source.
 
@@ -4005,6 +4744,8 @@ A run another tenant started is `404`, as it is not in the request tenant; a run
 - `404 Not Found` — execution ID does not exist in the request tenant or does not belong to the named workflow
 - `403 Forbidden` — the run's definition owner is not a holder of the name for the request
 - `409 Conflict` — execution is already in a terminal state (`completed`, `failed`, or `cancelled`)
+- `409 Conflict` `EXECUTION_NOT_WAITING` — the approval of the execution was decided or has expired, or another controller node has claimed the steps after it. This cancel does not end the execution: read it again. When it is then at work on the node that answers, a new cancel can end it
+- `500 Internal Server Error` — the approval of the execution could not be closed. Read the execution again. `awaiting_approval`: it still waits, and the cancel can be repeated. `cancelled`: it was at work and is stopped, a repeated cancel answers `409`, and no controller of this release continues it while it is in the run history, also after a restart; the controller closes the approval that the execution was resumed from itself when the store works again. An approval that the execution was just creating can stay in the pending list until it is decided (`409`) or expires. Only when the execution could not be stored either (the whole store was down) can a controller run its remaining steps: after a restart, or once the claim has lapsed, 10 minutes after the execution was resumed
 
 ### Workflow Version Permissions
 
@@ -4032,7 +4773,7 @@ The list of a version is the one set in its owner tenant. A version an MSP share
 
 The record is stored per version in the owner tenant's config store under namespace `content-permissions-workflow`, and counts only while it is bound to the version's current approval hash, which covers the canonical content hash: when the stored body of a version changes, its list no longer counts. The `GET`, `PUT`, compare-and-set, audit and refusal rules are those of [Script Version Permissions](#script-version-permissions), with the differences below.
 
-**Required permission:** `workflow:read` for `GET` (no presence tap), `workflow:write` for `PUT` (strong assurance and a presence tap; a person only).
+**Required permission:** `workflow:read` for `GET` (no presence tap), `workflow:write` for `PUT` (a person only, with a [presence tap](#put-apiv1workflowsidversionsversionpermissions)).
 
 #### GET /api/v1/workflows/{id}/versions/{version}/permissions
 
@@ -4075,6 +4816,13 @@ A refused `?tenant=` answers as on the other workflow read routes.
 #### PUT /api/v1/workflows/{id}/versions/{version}/permissions
 
 Replaces the list of one version in the caller's own tenant's workflow library, as the script `PUT`: `?tenant=` is not read, because the editor's permissions are held in its own tenant. The body, the checks and their order, the audit (`content_permissions.set`, resource type `workflow_permissions`, detail `kind` `workflow`, with the version's `content_hash`) and the answers are those of the [script `PUT`](#put-apiv1scriptsidversionsversionpermissions): every item added must be held by the editor, items already on the list may stay, the request carries the `approval_hash` and `revision` of the last `GET`, and an edit made against another body of the version is refused with `409` `VERSION_CHANGED`. A version shared down from an ancestor is not in the caller's library and answers `404` `NOT_FOUND`. A version that is not a semantic version answers `404`.
+
+**Required permission:** `workflow:write`; a person only, an API key is refused with `403`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="workflow:write"` in the challenge.
 
 CLI: `cfg workflow permissions show <id> --version <v>` and `cfg workflow permissions set <id> --version <v> [--permission <perm> ...] [--content-hash <hash>]`. `set` reads the version first and sends its approval hash and revision; without `--permission` it sets an empty list (which still marks the version edited); with `--content-hash` it refuses unless the version holds that content. `cfg workflow promote-hv-role` puts `steward:write-config` and `cluster:write-policy` on the list of the version it saves before it runs it: it refuses when the stored version does not hold exactly the content it posted, prints the items it added, and refuses when the name does not resolve to that version.
 
@@ -4125,7 +4873,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/workflows/approvals/{approval_id}/decision
 
-Approve or reject a pending approval. Approving resumes the suspended run; rejecting fails it.
+Approve or reject a pending approval. Approving resumes the suspended run; rejecting fails it. Cancelling the run closes its approval: it leaves the list and takes no decision any more.
 
 **Authentication:** Required. The `workflow:approve` permission requires strong assurance: a caller below it receives `401` with a `WWW-Authenticate: CFGMS-StepUp` challenge. If the approval step names an `approver_permission`, the caller must also hold that permission.
 
@@ -4134,7 +4882,7 @@ Approve or reject a pending approval. Approving resumes the suspended run; rejec
 
 **Response:** `200 OK`
 
-`resumed` is `false` when the decision was recorded but the resume could not start immediately; engine recovery resumes it.
+`resumed` is `false` when the decision was recorded but this request did not resume the run. Engine recovery tries again while the run can be resumed. A run whose saved state cannot be restored is not resumed and is recorded as `failed`. Read the execution for its state.
 
 **Error responses:**
 
@@ -4142,7 +4890,8 @@ Approve or reject a pending approval. Approving resumes the suspended run; rejec
 - `401 Unauthorized` — step-up required
 - `403 Forbidden` — the caller lacks the step's `approver_permission`, or started the run (`code: SELF_APPROVAL`)
 - `404 Not Found` — no such approval in the caller's tenant (or the tenant named with `?tenant=`), or a `?tenant=` the caller may not act in (`TENANT_NOT_FOUND`)
-- `409 Conflict` — the approval was already decided or has expired
+- `500 Internal Server Error` — the approval could not be read, or the decision could not be recorded. When the store fails for longer, the decision can be recorded all the same, without an audit event: read the execution again
+- `409 Conflict` — the approval was already decided or has expired, or its run was cancelled or has ended. Such a run is not resumed, now or later. The approval of a cancelled run can still be pending when a controller of an earlier release cancelled it, or when the cancel answered `500`: the decision is then recorded and audited, and the answer is this `409`. When this request cannot find that out (for example, a read fails or recovery handles the approval at that moment), the answer is `200` with `resumed` `false`, and recovery closes the approval without resuming the run
 
 Every decision writes a `workflow.approval_decided` audit event recording the principal, approval, decision and justification.
 
@@ -4164,7 +4913,11 @@ every trigger route needs a Strong session. Five routes also take a presence tap
 six take no tap:
 `GET /api/v1/triggers/health`, `GET /api/v1/triggers`, `GET /api/v1/triggers/{id}`,
 `DELETE /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/disable` and
-`GET /api/v1/triggers/{id}/executions`. A scoped API key that holds `trigger:manage` needs
+`GET /api/v1/triggers/{id}/executions`. Two reads outside this section share
+`trigger:manage` and take no tap either:
+[`GET /api/v1/accounts/{username}/set-up`](#get-apiv1accountsusernameset-up) and
+[`GET /api/v1/deleted-accounts/{id}/set-up`](#get-apiv1deleted-accountsidset-up).
+A scoped API key that holds `trigger:manage` needs
 no tap and no Strong session on the `trigger:manage` routes. An API key is refused with
 `403` on create, update and claim even when it holds `trigger:create`, `trigger:update`
 and `workflow:execute`: only a person with a tap creates, changes or claims a trigger.
@@ -4217,10 +4970,21 @@ check every run passes.
 - `authorized_by`, `authorized_at` — who last set the owner, workflow, scope, authority,
   version or pinned content, and when.
 - `attention` — computed on every read: `owner_unknown` (no owner), `not_pinned` (no
-  pinned version), `stopped` (the trigger was stopped), `cannot_run` (the trigger could
-  not be set up to fire; `status_reason` says why).
-- `status_reason` — why a trigger with `status` `error` does not fire, found when the
-  controller loads it and never stored: for a schedule that cannot run, the sentence a
+  pinned version), `stopped` (the trigger was stopped and `stopped` says why, or its
+  `error_handling` stopped its schedule and `status_reason` says so), `schedule_off` (the
+  `schedule` of an `active` trigger has `enabled` false, so no run starts at its times; an update
+  with `enabled` true turns it on, an enable of the trigger does not), `cannot_run` (the
+  trigger could not be set up to fire, or, on `GET /api/v1/triggers` and
+  `GET /api/v1/triggers/{id}`, it is `active` and a fire finds no version to run
+  (`version_not_found`, see fire check 6); `status_reason` says why). A pinned version that
+  cannot be read is not marked, also when its stored record no longer decodes;
+  each fire is then refused with `authorization_unavailable`, in `last_fire`.
+- `status_reason` — for an `active` trigger whose `error_handling` stopped its schedule: when,
+  and after how many failed starts (see `schedule.next_execution`). For an `active` trigger
+  marked `cannot_run`: why a fire finds no version to run, and what to do. When both hold it
+  says both. For any other trigger,
+  why a trigger with `status` `error` does not fire, found when the
+  controller loads it: for a schedule that cannot run, the sentence a
   create with it is refused with (`schedule_invalid`), for example `the schedule cannot run: it names a
   date that never comes`; for anything else a general sentence, and the controller log has
   the detail. A set-up refuses such a schedule, so it is met on a trigger stored by an
@@ -4267,7 +5031,7 @@ check every run passes.
 - `pinned_publication` — on `GET /api/v1/triggers` and `GET /api/v1/triggers/{id}`, for each `active` trigger with a
   pinned version: the [publication state](#publication-state) of that version as a fire
   would find it, checked in the trigger's tenant (a state may be kept up to 30 seconds)
-  (absent for a script's one-step workflow and for a pinned version that cannot be read). `pinned_content_changed` marks a pinned
+  (absent for a script's one-step workflow and for a pinned version that is not found or cannot be read). `pinned_content_changed` marks a pinned
   version that verifies but was changed and published again since it was pinned.
 
 - `schedule.next_execution` — on the reads of a schedule trigger, the next time (UTC) the
@@ -4279,14 +5043,23 @@ check every run passes.
   `max_consecutive_failures` reached). It does not include `jitter`, which can start a run
   up to that many seconds later.
 
-  The run count and an `error_handling` stop do not hold for good: only the memory of the
-  node that ran the schedule keeps them. The schedule runs again after that node restarts,
-  also when it is the only node (a scheduled run does not store `current_runs`, so the
-  restart forgets the runs since the trigger was last changed), and when another node takes
-  over the scheduler, which can already answer a `next_execution` for it. A change to the
-  trigger (an update, a claim, or a disable followed by an enable) lifts an
-  `error_handling` stop and can start the count again. To stop a schedule for good, disable
-  the trigger or set the schedule's `end_time`.
+  An `error_handling` stop is stored with the trigger, so every node answers it, and the
+  schedule stays stopped after a restart and when another node takes over the scheduler. The
+  trigger stays `active`: a run now still starts, and the runs it already started go on. The
+  `attention` marker `stopped` and `status_reason` say that the schedule is stopped. An update,
+  a claim or an enable lifts the stop (the web console offers a disable, then an enable).
+  Failed starts in a row are counted on every node together, in
+  `error_handling.current_consecutive_failures`: a start that was refused counts, except
+  with `authorization_unavailable` (the reason of a check that could not be made), a start of any
+  one of several runs is no failure, and a run now is not counted. A scheduled run that starts, an
+  update, a claim, an enable and a disable begin the count again.
+
+  The run count for `max_runs` does not hold for good: only the memory of the node that ran the
+  schedule keeps it. The schedule runs again after that node restarts, also when it is the only
+  node (a scheduled run does not store `current_runs`, so the restart forgets the runs since the
+  trigger was last changed), and when another node takes over the scheduler, which can already
+  answer a `next_execution` for it. A change to the trigger can start the count of runs again.
+  To stop a schedule for good, disable the trigger or set the schedule's `end_time`.
 
   A schedule names times on the clock of its `timezone`. A time that a clock change skips
   (02:30 on the day the clocks go forward from 02:00 to 03:00) is skipped, not run late:
@@ -4312,8 +5085,9 @@ check every run passes.
   - A trigger that is disabled and enabled again starts from the moment it is enabled: a time
     that was due before that is not run.
 
-  Three cases are outside this. In each of them a run that seems to be missing can still start
-  late, so do not start it by hand at once. First let the nodes list the stored triggers again,
+  Three cases are outside this. A run that seems to be missing can still start late in each of
+  them, except for a time that only the first of two changes named (the first case), so do not
+  start it by hand at once. First let the nodes list the stored triggers again,
   or finish the upgrade; a few minutes after that (longer with a `jitter`), look at the runs of
   the trigger (`GET /api/v1/triggers/{id}/executions`).
   - Every 15 seconds a node takes over the changes that other nodes made. When it takes over
@@ -4397,7 +5171,10 @@ the caller (`run_now_by`), and the run's origin stays the trigger.
    `owner_lost_access` when every drop had that reason, else `no_target` (also when the
    scope names no tenant at all, such as `clients` with no active client). A drop never
    stops the trigger.
-6. `version_not_found` — the pinned version does not exist; `version_not_verified` — it
+6. `version_not_found` — the pinned version does not exist, or, for a script's one-step
+   workflow, more than one library of the trigger's tenant chain holds the script id or the
+   version cannot run as a workflow (when the version, a library or the record of who
+   published the version cannot be read, the fire is refused with `authorization_unavailable`); `version_not_verified` — it
    has no publication, its publication no longer verifies (for example its passkey was
    removed from its publisher, or an administrator revoked what its publisher set up; its
    publisher being disabled or losing `workflow:publish` does not stop it), or its content
@@ -4466,11 +5243,45 @@ gets its own `trigger.fire` naming only `trigger_id`, the trigger's tenant,
 These copies also carry the trigger's name as their resource name and the owner as the
 acting user; the name is free text its owner writes, so do not put another client's name in
 the name of a trigger that runs across clients.
-The set-up copy under a tenant a `tenants` scope names says only that the tenant is in
-that trigger's scope (`trigger_id`, the trigger's tenant, the owner). Each dropped tenant also gets a
-denied `trigger.fire` under the trigger's tenant only, naming `tenant` and `reason`; nothing
-is filed under a tenant that was dropped. Runs missed while a trigger did not fire are
-never replayed.
+Each dropped tenant also gets a denied `trigger.fire` under the trigger's tenant only, naming
+`tenant` and `reason`; nothing is filed under a tenant that was dropped. Runs missed while a
+trigger did not fire are never replayed.
+
+Each set-up action (`trigger.create`, `trigger.update`, `trigger.claim`, `trigger.enable`,
+`trigger.disable`, `trigger.revoke`, `trigger.delete`) is audited in full under the trigger's
+tenant. An action that was made also gets a copy under each other tenant it affects: every tenant a
+`tenants` scope names, or for `clients` every direct child tenant at that moment, suspended ones
+included, and for an update or a claim also each tenant that only the scope before it covered.
+A tenant that was deleted or moved out of the subtree of the trigger's tenant gets none. The
+copy names `trigger_id`, the trigger's tenant (`trigger_tenant`), the `owner`, and `in_scope`:
+`false` when the change took this tenant out of the scope, else `true`. It carries the
+trigger's name as its resource name and the person who acted as its acting user, and lists no
+other tenant. A denied action gets no copy, nor does an update or a claim that lost to a change
+made at the same time, or a revocation that was not made.
+
+These failures get a record with the result `failure` and a `reason`, with copies under the
+affected tenants:
+
+| Action | `reason` | What it means |
+|---|---|---|
+| create, update, claim | `audit_failed` | The change could not be recorded in full, so it was refused (`503`): it was not made, or it was undone |
+| create | `store_failed` | The trigger store did not confirm the new trigger, for example because its ID is taken. The new trigger was not stored, unless the store wrote it and only the answer was lost |
+| create | `register_failed` | The trigger could not be put into operation and was deleted again |
+| create, update, claim | `register_failed_not_undone`, `audit_failed_not_undone` (not for a create) | The change was stored, could then not be put into operation or recorded, and the store did not confirm the undo: take the change as made and look at the trigger |
+
+A create is recorded before the trigger is stored, so the `failure` can follow a
+`trigger.create` with the result `success`. Each copy of a `failure` names the `reason` too. It has
+`in_scope` only for the two reasons that end in `_not_undone`, and then for the changed scope,
+which is not the current one when the undo applied after all or the trigger was changed again. A
+copy without `in_scope` does not say whether the trigger's scope covers this tenant. The `owner` in
+a `failure` is the one the change asked for, so for a claim the person who tried it.
+
+A create, an update or a claim whose new scope cannot be read is denied before it is made. When
+the affected tenants cannot be read as the change is recorded, for example one that only the scope
+before it covered, it is refused with `audit_failed`, and the `failure` is recorded under the
+trigger's tenant and the affected tenants that could be read. An enable, a disable, a revocation
+or a delete is made all the same, and is recorded under the trigger's tenant and the affected
+tenants that could be read.
 
 The fire record is a read-modify-write of the stored trigger: it re-reads the record and
 writes back only `last_fire` (and, for a stop, `stopped` and the status) in the stored
@@ -4489,7 +5300,8 @@ list or read of the trigger.
 **Set-up refusals:** create, update and claim answer a refusal with
 `{"error": "<message>", "code": "<reason>", "timestamp": "..."}`. Codes include
 `not_pinned` and `version_invalid` (`400`), `schedule_invalid` (`400`: the schedule cannot
-run; the message says why), `version_not_found` (`400`),
+run; the message says why), `trigger_invalid` (`400`: the definition is not valid; the message
+names the field and the reason), `notify_unsupported` (`400`), `version_not_found` (`400`),
 `version_not_published` (`403`), `permission_missing` (the caller lacks the permission,
 or the owner would be refused at fire time) and `not_a_person` (`403`),
 `not_owner` (`409`), `no_authorizer` and `no_principal` (`403`), `authority_kind_invalid`,
@@ -4581,8 +5393,8 @@ Health status of the trigger subsystem.
 
 Create a new trigger. The controller generates the `id` unless the body names one. The
 store write is insert-only, so a create never replaces a stored trigger: a body `id`
-that is already taken, in any tenant, is refused with the same `500` and message as any
-other failed create, saying nothing about the trigger that holds it.
+that is already taken, in any tenant, is refused with the same `500` and message as a create
+the controller could not store, saying nothing about the trigger that holds it.
 
 **Authentication:** Required  
 **Required permission:** `trigger:create` and `workflow:execute`  
@@ -4596,13 +5408,47 @@ request. An API key is refused with `403`.
 the trigger's tenant and published. The caller becomes the trigger's `owner`. `variables`
 are stored and passed to every run; for a version whose script steps read run inputs they
 must be inputs the version takes (`inputs_invalid` otherwise). A `schedule` or `webhook`
-fires only with `"enabled": true`.
+fires only with `"enabled": true`; a create without it leaves the schedule off, and an active
+trigger then carries the `attention` marker `schedule_off`.
 
 A `schedule` that cannot run is refused with `400` and code `schedule_invalid`, whatever the
 trigger's `status`, and `error` says why: `cron_expression` is missing, does not have 5 or 6
 fields or has a value a field does not take, `timezone` is not known, or the expression
 names a date that never comes (`0 0 31 2 *`). `PUT /api/v1/triggers/{id}` and
 `POST /api/v1/triggers/{id}/enable` refuse it in the same way.
+
+A create and an update refuse any other invalid definition, whatever the trigger's `status`,
+with `400` and code `trigger_invalid`; `error` names the field and the reason. The rules: `name`,
+`workflow_name` and `type` are required, and `type` is one of the four above; a `webhook`
+trigger has a `webhook` block with a `path`; a `siem` trigger has a `siem` block with at least one
+entry in `event_types`, a `window_size` above 0 and at most 24 hours, a `field` and an `operator`
+in each condition, and a value above 0 and none below 0 in a `threshold`; an `id` has no `/`, `\` or `..`. The `id` of a
+trigger with a webhook credential has at most 190 bytes, no null byte and none of `: * ? < > | "`,
+because the credential is stored under a name that holds it.
+
+A value that is not known is refused in the same way: a `status` other than `active`, `inactive`
+or `paused` (an update may send back the `error` a read answered), an `error_handling.on_error`,
+a `webhook.authentication.type` or an `operator` in `siem.conditions` that is not one of the
+values in the [OpenAPI description](openapi.yaml), a `regex` condition whose `value` is not a
+regular expression, an empty entry in `event_types`, an `error_handling.max_consecutive_failures`
+below 0, and a `name` of only spaces. A trigger that an earlier release stored with such a value
+stays as it is and is answered with it; an update may send that value back and change something
+else.
+
+`error_handling.on_error` is `continue`, `pause` or `disable`; `pause` and `disable` both stop the
+schedule after a failed start, and with `continue` it stops after `max_consecutive_failures` failed
+starts in a row (0 sets no limit). A start refused with `authorization_unavailable` is not a failed
+one: it neither stops the schedule nor counts, however often it comes. Both act only on the starts of a schedule, and have no effect
+on webhook, SIEM and manual starts. A trigger sends no notification:
+`on_error` `notify` and a non-empty `error_handling.notification_channels` are refused on a create
+and an update with `400` and code `notify_unsupported`. A trigger that an earlier release stored
+with them stays readable: it is answered with no channels and with `on_error` `continue` in place
+of `notify`, which is what it does, and an update can send that back.
+
+These fields are only stored with the trigger and answered as sent: `workflow_path`,
+`concurrency`, `conditions` (the field of the trigger, not `siem.conditions`), `monitoring`,
+`error_handling.retry_policy`, `siem.priority`, `siem.aggregation.count_by`, and of the `webhook`
+block `method`, `headers`, `content_type`, `rate_limit` and `allowed_ips`.
 
 `timezone` is an IANA time zone name (`Europe/Berlin`, `UTC`). A create, and an update that
 changes the time zone, refuse `Local` (also `localtime` and `posixrules`) with
@@ -4651,7 +5497,7 @@ trigger that an earlier release stored with it still runs that way; change it to
 
 #### GET /api/v1/triggers
 
-List triggers with optional filtering.
+List triggers with optional filtering, sorted by trigger ID.
 
 **Authentication:** Required
 
@@ -4659,14 +5505,15 @@ List triggers with optional filtering.
 
 - `type` — `schedule` | `webhook` | `siem` | `manual`
 - `status` — `active` | `inactive` | `paused` | `error` | `deleted`
-- `tenant_id` — tenant path prefix filter
+- `tenant_id` — exact tenant filter
 - `tags` — comma-separated list
 - `created_after` / `created_before` — RFC 3339 timestamps
-- `attention` — `owner_unknown` | `not_pinned` | `stopped` | `cannot_run` | `any` (a trigger with at
-  least one marker); any other value is `400`. `?attention=owner_unknown` lists the
+- `attention` — `owner_unknown` | `not_pinned` | `stopped` | `schedule_off` | `cannot_run` | `any` (a trigger
+  with at least one marker, or with a `pinned_publication` whose `verifies` is false, also when it
+  could not be checked); any other value is `400`. `?attention=owner_unknown` lists the
   triggers an admin must claim or delete (`cfg workflow trigger claim` or
   `cfg workflow trigger delete`).
-- `limit` / `offset` — pagination (default limit: server-defined)
+- `limit` / `offset` — pagination (without `limit` every matching trigger is returned)
 
 **Response:**
 
@@ -4702,6 +5549,9 @@ fire's `stopped`. The status is the one in the body; a body with no `status`, or
 `error` a read answered, keeps the stored one. A trigger revoked with its owner's
 access (`stopped.reason` `owner_access_revoked`) stays revoked and `inactive` whatever the
 body says.
+
+An update replaces the whole definition: a field the body leaves out (`tags`, `monitoring` or
+`error_handling`, for example) is cleared, so send back what a read answered.
 
 **Authentication:** Required  
 **Required permission:** `trigger:update` and `workflow:execute`  
@@ -4785,7 +5635,9 @@ with code `schedule_invalid` and the reason (audited the same way).
 `X-Presence-Token` for each request. A scoped API key needs no tap.
 
 **Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
-with `permission="trigger:manage"` in the challenge.
+with `permission="trigger:manage"` in the challenge. The introduction of
+[Workflow Triggers](#workflow-triggers) names the routes that share the permission but
+take no tap.
 
 **Parameters:**
 
@@ -4835,7 +5687,9 @@ bound grant): the run record names the trigger (`started_by.kind` `trigger`) and
 `X-Presence-Token` for each request. A scoped API key needs no tap.
 
 **Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
-with `permission="trigger:manage"` in the challenge.
+with `permission="trigger:manage"` in the challenge. The introduction of
+[Workflow Triggers](#workflow-triggers) names the routes that share the permission but
+take no tap.
 
 **Parameters:**
 
@@ -4953,6 +5807,12 @@ The controller must have the automation grant store installed for the grant and 
 | `POST /api/v1/automation/grants` | `automation-grant:create` | strong, presence tap |
 | `GET /api/v1/automation/grants` | `automation-grant:read` | none beyond the permission |
 | `DELETE /api/v1/automation/grants/{id}` | `automation-grant:revoke` | strong, no tap |
+
+**Assurance:** `POST /api/v1/automation/grants` takes a Strong session and a presence tap: a fresh
+`X-Presence-Token` for each request. The revoke takes no tap.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="automation-grant:create"` in the challenge.
 
 ##### POST /api/v1/automation/grants
 
@@ -5084,6 +5944,13 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 | `POST /api/v1/automation/approvals/workflows` | `content-approval:approve` | strong, presence tap |
 | `DELETE /api/v1/automation/approvals/workflows/{id}/{version}/{approval_hash}` | `content-approval:revoke` | strong, no tap |
 
+**Assurance:** `POST /api/v1/automation/approvals/scripts` and
+`POST /api/v1/automation/approvals/workflows` take a Strong session and a presence tap: a fresh
+`X-Presence-Token` for each request. The two withdraw routes take no tap.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="content-approval:approve"` in the challenge.
+
 - **List** returns `{ "mode": "...", "scripts": [...] }` (or `"workflows"`): every version in the caller's library with `content_hash`, `approval_hash`, `state` (`approved` or `pending`) and the `approval` record (`approved_by`, `approved_at`, `method`). Workflow entries also carry `reason`. A script entry with an approval carries `counts_for_run_now`: whether the stored approval still counts as a person's tap, which run now and the version's one-step workflow under a trigger or grant need, decided on the controller by the rule below, with `run_now_reason` when it does not (`its approver's tap no longer counts`, or `whether its approver's tap counts could not be decided` when the approver's records could not be read). It is not `state`: in approve mode, and in signed mode when the owner tenant trusts no keys or the version carries no signature, a workflow's script step counts a stored approval by its presence, so such a step can still run a version whose approval does not count for run now. Another person approving the version again renews it; the web script approval panel shows such an approval as "Not counted for run now", with the reason, and offers Approve, and `cfg automation approval list` shows it in its `RUN NOW` column.
 - **Approve** takes `script_id` (or `workflow_id`), `version`, `approval_hash` (required) and `content_hash` (optional; must equal the stored one). `201 Created` with the entry. The approval of a script version whose header does not request pre-approval (no `cfgms-preapproved: automation` line in the leading comment block, or an invalid one) is still recorded, and counts as a person's publication for run now, but the entry carries a `note`: for a missing line it names the line to add in the script's comment syntax (for example `# cfgms-preapproved: automation`, or `REM cfgms-preapproved: automation` for `cmd`); for an invalid header it says the header is not valid, without quoting it. An automation grant does not run the version until the header carries the line. `cfg automation approve script` and the web approval panel show the note. `400` `MISSING_FIELDS`, `404` `NOT_FOUND`, `409` `HASH_MISMATCH` (the body no longer names what the controller holds), `422` `NOT_APPROVABLE`. Audit event `content_approval.approve`.
 - **Approve** of a script version by a person whose own approval would not count as a person's tap (what that person set up was revoked moments ago, within the clock allowance, or the controller holds no account or deleted-account record of the caller) is `409` `APPROVAL_WOULD_NOT_COUNT`, whether or not an approval is stored; nothing is written or audited. A person's tapped approval of a script version stops counting when what that person set up is revoked (the same rule as for run now, above); a workflow approval counts while it is stored, so the workflow route never answers this. An approve of a version that already has an approval record decides against that record, then writes only if the record is unchanged, so approvals at the same time leave one record. While the stored approval still counts it is kept as it is: the answer is `200 OK` with `outcome` `already_approved` and `approval` naming the stored approver and time, and nothing is written. When that approval was already stored when the approve decided, no audit event is recorded; when it was stored during the approve, the caller's `content_approval.approve` event is already recorded and a `content_approval.approve_not_stored` event is attempted (below). When a stored script approval no longer counts, another person's approval replaces it: `201 Created` with `outcome` `renewed`, `approval` naming the new approver and `replaced` naming who approved before and when; the `content_approval.approve` event records `replaced_approved_by` and `replaced_approved_at`, and the earlier approval's event stays. The person who made the approval that no longer counts cannot renew it: `409` `APPROVAL_SAME_APPROVER`, nothing changed. An approval with no record before it answers `201 Created` with `outcome` `approved`. An approve that decides to write records its `content_approval.approve` event first; if the event cannot be stored nothing is written and the answer is `500` `AUDIT_UNAVAILABLE`. It then makes one conditional write that is stored only if the record is still the one it decided on, and is not decided again. When that write loses (another approval or a withdrawal changed the record in between) or fails, the controller reads the record back and then tries to record a `content_approval.approve_not_stored` event naming the approval of the earlier event (`actor`, `approved_at`) and the `cause`; if that fails too, or the controller stops between the two writes, the approve event stands alone, so check an approve event against the stored approval. The answer comes from what is stored: `200 OK` `already_approved` naming the stored approval when one that counts is stored, `409` `APPROVAL_CHANGED` when the record changed and none that counts is stored, or `503` `APPROVAL_STORE_UNAVAILABLE` when the write failed. When the record cannot be read back either, whether the approval was stored is unknown: no `approve_not_stored` event is written and the answer is `503` `APPROVAL_STORE_UNAVAILABLE` saying the approval could not be confirmed as stored; read the approvals before approving again. An answer never names an approver whose approval was not stored. A withdrawal is a conditional delete of the same record, so an approve decided before it cannot bring the withdrawn approval back. `cfg automation approve` and the web approval panels name the stored approver when it was kept and the replaced one when it was renewed.
@@ -5098,6 +5965,12 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 | `GET /api/v1/automation/libraries/{kind}/mode` | `content-library:read` | none beyond the permission |
 | `PUT /api/v1/automation/libraries/{kind}/mode` | `content-library:set-mode` | strong, presence tap |
 
+**Assurance:** `PUT /api/v1/automation/libraries/{kind}/mode` takes a Strong session and a presence
+tap: a fresh `X-Presence-Token` for each request.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="content-library:set-mode"` in the challenge.
+
 `{kind}` is `script` or `workflow` (`400` `INVALID_KIND` otherwise). Each tenant has one library per kind, with the mode `signed` (default), `approve` or `comment`. `GET` returns `{ "kind": "script", "mode": "signed" }`. `PUT` takes `{ "mode": "approve" }` (`400` `INVALID_MODE` for any other value) for the caller's own tenant's library; there is no parent floor. Setting the mode the library already has goes through the same permission, tap and audit. Audit event `content_library.mode_change` (high), recorded before the change; `503` `AUDIT_UNAVAILABLE` leaves the mode unchanged.
 
 #### Unattended rollout setting
@@ -5107,6 +5980,12 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 | `GET /api/v1/rollout-settings/unattended` | `rollout-automation:read` | none beyond the permission |
 | `PUT /api/v1/rollout-settings/unattended` | `rollout-automation:set` | strong, presence tap, no API key |
 
+**Assurance:** `PUT /api/v1/rollout-settings/unattended` takes a Strong session and a presence tap:
+a fresh `X-Presence-Token` for each request.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rollout-automation:set"` in the challenge.
+
 One setting for the whole cell, off by default. `GET` returns `{ "enabled": false, "changed_by": "", "changed_at": null }` until a value is stored. `PUT` takes `{ "enabled": true }` (`400` `INVALID_REQUEST` for a missing or non-boolean value) and returns the stored setting. Setting the value the cell already has goes through the same permission, tap and audit. The setting is one value for every tenant, so `PUT` is open only to a caller with no tenant confinement (root scope); a tenant-scoped caller, even one holding `rollout-automation:set`, is refused with `403 FORBIDDEN`. `GET` is unchanged. Audit event `unattended_rollouts_changed` (high; principal, previous and new value), recorded before the change; `503` `AUDIT_UNAVAILABLE` leaves the setting unchanged.
 
 While the setting is off, a rollout credential is refused on `POST /api/v1/rollout`, `POST /api/v1/stewards/upgrade`, `POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}`, `POST /api/v1/installer/launchers/{version}/{platform}/{arch}` and `POST /api/v1/launcher-rollout` (see [Start a rollout](#start-a-rollout) for the refusals). The setting is read on every gated request, with no cache, so a change takes effect on the next request. `POST /api/v1/rollout/{rollout_id}/halt`, `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback`, `POST /api/v1/launcher-rollout/halt` and `POST /api/v1/launcher-rollout/rollback` are not gated: the credential can halt and roll back with the setting off. Every other principal is not affected by the setting. For the rollout credential and the deploy-agent flow, see [Test cell deploy agent](../operations/test-cell-deploy-agent.md).
@@ -5114,6 +5993,8 @@ While the setting is off, a rollout credential is refused on `POST /api/v1/rollo
 #### Start a rollout
 
 `POST /api/v1/rollout` with `{ "target_version": "v1.2.3", "tenant_id": "acme-corp" }` starts a ring-by-ring rollout and returns `202` with `{ "rollout_id": "...", "status": "in_progress" }`. A steward belongs to a ring through its `deployment_ring` DNA attribute.
+
+The response reports the stewards whose unread DNA left them out: see [Stewards a selector could not decide](#undecided-stewards).
 
 `target_version` is required: a missing or empty value is refused with `400` `MISSING_FIELDS`. It must match `^v\d+\.\d+\.\d+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$`, for example `v1.2.3` or `v1.2.3-rc1`; any other value, including one without the leading `v`, is refused with `400` `INVALID_VERSION`.
 
@@ -5132,7 +6013,7 @@ The start is refused, and no rollout record is created, in these cases:
 | `503` | `FLEET_QUERY_UNAVAILABLE` | The fleet query is not configured, or the fleet query for the stewards in the tenant scope failed, so the controller cannot tell which binaries the rollout would reach. |
 | `503` | `BINARY_STORE_UNAVAILABLE` | Binary storage is not available, so no stored binary can be checked. |
 | `503` | `APPROVAL_UNAVAILABLE` | The steward binary approval store is missing, or reading a stored binary or its approval record failed. The message is `Steward binary approval status unavailable`. |
-| `409` | `NO_RING_MEMBERS` | No steward in the tenant scope is assigned to any deployment ring. Nothing would be rolled out, so the controller does not report a rollout it cannot deliver. |
+| `409` | `NO_RING_MEMBERS` | No steward in the tenant scope is known to be in a deployment ring. The message says when the ring of some stewards is unknown, because their stored DNA cannot be read. Nothing would be rolled out, so the controller does not report a rollout it cannot deliver. |
 | `500` | `RING_QUERY_ERROR` | The fleet query that counts ring members failed. |
 | `500` | `NO_RINGS` | No deployment rings are configured. |
 
@@ -5152,6 +6033,15 @@ A launcher rollout declares which launcher stewards run (ADR-013 Amendment 1): t
 | `POST /api/v1/launcher-rollout` | `installer:dispatch:steward` | strong, presence tap; an API key needs no tap; the rollout credential only while [unattended rollouts](#unattended-rollout-setting) are on |
 | `POST /api/v1/launcher-rollout/halt` | `installer:dispatch:steward` | strong, no tap; not gated by the unattended-rollouts setting |
 | `POST /api/v1/launcher-rollout/rollback` | `installer:dispatch:steward` | strong, no tap; not gated by the unattended-rollouts setting |
+
+**Assurance:** `POST /api/v1/launcher-rollout` takes a Strong session and a presence tap from a
+human session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the
+permission needs no tap and no Strong session. Halt and rollback take no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="installer:dispatch:steward"` in the challenge.
+`POST /api/v1/rollout/{rollout_id}/halt` and
+`POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` also share the permission but take no tap.
 
 The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id": "<tenant>"}`, plus `"version"` for start and rollback; unknown fields are refused. Every route answers `200` with the declaration stored at that level after the request, never the value a steward inherits:
 
@@ -5181,6 +6071,7 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 | 404 | `TENANT_NOT_FOUND` | Unknown tenant, or (reads) one outside the caller's scope |
 | 409 | `NO_LAUNCHER_DECLARATION` | Rollback on a level that declares no launcher; use start |
 | 409 | `ROLLBACK_NOT_OLDER` | Rollback to a version that is not older than the declared one; use start |
+| 500 | `INTERNAL_ERROR` | A write with a `steward_id` while the recorded tenant of the steward cannot be read; nothing is stored or sent. Also: the stored document cannot be read, parsed or written |
 | 503 | `UNATTENDED_ROLLOUTS_UNAVAILABLE` | Start by the rollout credential while the setting cannot be read |
 | 503 | `BINARY_STORE_UNAVAILABLE`, `APPROVAL_UNAVAILABLE` | The approved-launcher check cannot be made (including when the tenant subtree a tenant-level write reaches cannot be read); it fails closed |
 | 503 | `FLEET_QUERY_UNAVAILABLE` | The stewards the write reaches cannot be read, so the controller cannot tell which platforms need an approved launcher |
@@ -5217,15 +6108,15 @@ Loads the exact stored version, resolves every library script its script steps r
 
 `script_bindings` holds one entry per distinct `script_id` and `script_version` the steps name, with the approval hash of that exact library version (the hash a script approval is bound to: content, shell, timeout and parameter schema under the workflow's tenant). It is `[]` for a version without script steps. The bindings are part of what the passkey assertion signs.
 
-`workflow_bindings` holds one entry per workflow the version calls anywhere in its definition (a `workflow` step, an `error_workflow` step, a composite component or a workflow-level error workflow, nested steps included), sorted by name: the highest version the workflow's tenant holds of that workflow that is not deprecated and whose own publication verifies now (the check a run start makes, a revocation of what its signer set up included), with that version's canonical content hash and, when that version itself calls workflows, `bindings_hash`: the hex SHA-256 of the canonical JSON of that version's own `workflow_bindings` (sorted by name, each entry with its own `bindings_hash`). `bindings_hash` is absent for a version that calls no workflow. A newer version that is deprecated, not published, or whose publication no longer verifies, is not bound. Only those four places are calls: a `workflow_name` key inside data a step carries (an `http` body, a `webhook` payload, a `notify` message, a transform, step config or variables) is not. It is `[]` for a version that calls no workflow. The bindings are part of what the passkey assertion signs, and the publisher sees them in this answer before the passkey prompt: the web console lists them under "This also approves:", and `cfg workflow publish` prints them before it signs. A version that calls more than 64 distinct workflows is refused before any called workflow is read. A calling version stays bound to those versions: a run calls each workflow at the version its publication binds (see **Composed workflows** under [Workflow Engine](#workflow-engine)), never a later one, and a start is refused while a bound version no longer holds. Because each binding fixes the workflow bindings of the version it binds, the publication fixes the version of every workflow the composition calls, at every depth: when a called version is published again (or removed, saved again and published) and its publication then binds other versions, every caller that binds it is refused at start, and at the call in a run, until that caller is published again. A caller whose binding of a version that calls workflows carries no `bindings_hash` (one published before bindings hashes were signed) is refused until it is published again; a binding of a version that calls no workflow carries none and needs none. To bind a newer published version of a called workflow, at any depth, publish each version above it again, from the one that calls it up.
+`workflow_bindings` holds one entry per workflow the version calls anywhere in its definition (a `workflow` step, an `error_workflow` step, a composite component or a workflow-level error workflow, nested steps included), sorted by name: the highest version the workflow's tenant holds of that workflow that is not deprecated and whose own publication verifies now (the check a run start makes, a revocation of what its signer set up included), with that version's canonical content hash and, when that version itself calls workflows, `bindings_hash`: the hex SHA-256 of the canonical JSON of that version's own `workflow_bindings` (sorted by name, each entry with its own `bindings_hash`). `bindings_hash` is absent for a version that calls no workflow. A newer version that is deprecated, not published, or whose publication no longer verifies, is not bound. When the publication of a newer version cannot be checked, the publish is refused (`503` `WORKFLOW_REFERENCE_UNCHECKED`) rather than bound to an older one. Only those four places are calls: a `workflow_name` key inside data a step carries (an `http` body, a `webhook` payload, a `notify` message, a transform, step config or variables) is not. It is `[]` for a version that calls no workflow. The bindings are part of what the passkey assertion signs, and the publisher sees them in this answer before the passkey prompt: the web console lists them under "This also approves:", and `cfg workflow publish` prints them before it signs. A version that calls more than 64 distinct workflows is refused before any called workflow is read. A calling version stays bound to those versions: a run calls each workflow at the version its publication binds (see **Composed workflows** under [Workflow Engine](#workflow-engine)), never a later one, and a start is refused while a bound version no longer holds. Because each binding fixes the workflow bindings of the version it binds, the publication fixes the version of every workflow the composition calls, at every depth: when a called version is published again (or removed, saved again and published) and its publication then binds other versions, every caller that binds it is refused at start, and at the call in a run, until that caller is published again. A caller whose binding of a version that calls workflows carries no `bindings_hash` (one published before bindings hashes were signed) is refused until it is published again; a binding of a version that calls no workflow carries none and needs none. To bind a newer published version of a called workflow, at any depth, publish each version above it again, from the one that calls it up.
 
 `stopped_callers` names the published workflow versions of the same tenant that this publish stops until each is published again: the version being published already carries a publication, its new `workflow_bindings` differ from it, and the listed version binds it, directly or through other workflows. Only a version whose publication verifies now is listed, deprecated ones included; one that already fails is not. When the version being published is deprecated and its workflow has no other version that verifies, publish a version of it that is not deprecated first: a caller never binds a deprecated one. The order is the one to publish them again in: every listed version of a called name before the listed versions that call that name, otherwise by name and version; workflows whose names call each other in a cycle (through different versions) have no such order, and one of them may need publishing twice. Publishing a caller again binds the highest published version, not deprecated, of each workflow it calls, which can be newer than the one it bound before; `begin` of that publish lists those versions, and the web console and `cfg` show them before the tap. `enabled_trigger` is `true` when an enabled trigger of the tenant pins that name and version; a trigger in `error` counts as enabled. It is `[]` when the publish stops nothing, for example a first publish or unchanged bindings. The field informs only: `begin` does not refuse for it. When the list, or the triggers, cannot be read, `begin` still succeeds and adds `stopped_callers_unavailable: true`; the list is then empty, or complete with every `enabled_trigger` `false`. The controller spends at most 5 seconds on it; out of time, `begin` answers without it: the list is empty and `stopped_callers_unavailable` is `true`. The web console shows the list before the passkey prompt and `cfg workflow publish` prints it before it signs.
 
-Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `OUTBOUND_DESTINATION_NOT_LITERAL` when an `http`, `webhook` or `notify` step does not write the scheme, host and port of its `url` literally; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `409` `WORKFLOW_REFERENCE_UNRESOLVED` when a workflow the version calls has no version in the workflow's tenant that is not deprecated and whose publication verifies, is called by `workflow_path` or names no workflow, or is a `script-run-*` name, or when the version calls more than 64 distinct workflows; the message names the called workflow where there is one to name (a called workflow with no version that verifies, or a `script-run-*` name) and gives the counts for more than 64, and no ceremony is started (publish the called workflow first); `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
+Errors: `400` `INVALID_VERSION` or `SESSION_REQUIRED`; `400` `OUTBOUND_DESTINATION_NOT_LITERAL` when an `http`, `webhook` or `notify` step does not write the scheme, host and port of its `url` literally; `400` `SCRIPT_REFERENCE_UNRESOLVED` when a script step names no `script_id` or no `script_version`, or names a version the workflow tenant's library does not hold under exactly that version string (an alias such as `latest` is refused), and no ceremony is started; `409` `WORKFLOW_REFERENCE_UNRESOLVED` when a workflow the version calls has no version in the workflow's tenant that is not deprecated and whose publication verifies, is called by `workflow_path` or names no workflow, or is a `script-run-*` name, or when the version calls more than 64 distinct workflows; the message names the called workflow where there is one to name (a called workflow with no version that verifies, or a `script-run-*` name) and gives the counts for more than 64, and no ceremony is started (publish the called workflow first); `503` `WORKFLOW_REFERENCE_UNCHECKED` when the publication of a called version, which the message names, could not be checked; `403` `FORBIDDEN`, `404` `NOT_FOUND`, `409` `NO_CREDENTIALS`, `503` `WEBAUTHN_NOT_CONFIGURED`.
 
 ##### POST /api/v1/workflows/{id}/versions/{version}/publish/finish
 
-Body: the WebAuthn assertion produced for the `begin` challenge. The controller reloads the version and resolves its script references and its called workflows again, rebuilds the envelope from the current canonical hash, script bindings and workflow bindings and refuses with `409` `VERSION_CHANGED` if it no longer equals the one issued (the version, a referenced library version, the version a called workflow binds to or the workflow bindings of that version changed since `begin`, for example a newer version of it was published; a script reference that no longer resolves is `400` `SCRIPT_REFERENCE_UNRESOLVED`, a called workflow with no version that verifies any more is `409` `WORKFLOW_REFERENCE_UNRESOLVED`), verifies the assertion under the account's registered credential and stores it, with the script and workflow bindings, as the version's publication. `200` with `name`, `version`, `content_hash`, `signer_account_id`, `signed_at` and `workflow_bindings` (never null). A read of the version returns the stored bindings in its `publication` (`workflow_bindings` is absent when the version calls no workflow). A ceremony is single use: `400` `NO_ACTIVE_PUBLISH_SESSION`, `SESSION_EXPIRED` or `WEBAUTHN_VERIFY_ERROR`, `429` `THROTTLED`. Audit event `workflow.publish`.
+Body: the WebAuthn assertion produced for the `begin` challenge. The controller reloads the version and resolves its script references and its called workflows again, rebuilds the envelope from the current canonical hash, script bindings and workflow bindings and refuses with `409` `VERSION_CHANGED` if it no longer equals the one issued (the version, a referenced library version, the version a called workflow binds to or the workflow bindings of that version changed since `begin`, for example a newer version of it was published; a script reference that no longer resolves is `400` `SCRIPT_REFERENCE_UNRESOLVED`, a called workflow with no version that verifies any more is `409` `WORKFLOW_REFERENCE_UNRESOLVED`, and one whose publication cannot be checked `503` `WORKFLOW_REFERENCE_UNCHECKED`), verifies the assertion under the account's registered credential and stores it, with the script and workflow bindings, as the version's publication. `200` with `name`, `version`, `content_hash`, `signer_account_id`, `signed_at` and `workflow_bindings` (never null). A read of the version returns the stored bindings in its `publication` (`workflow_bindings` is absent when the version calls no workflow). A ceremony is single use: `400` `NO_ACTIVE_PUBLISH_SESSION`, `SESSION_EXPIRED` or `WEBAUTHN_VERIFY_ERROR`, `429` `THROTTLED`. Audit event `workflow.publish`.
 
 The controller holds no workflow-signing key. A publication is re-verified at every evaluation and start, applies no maximum age, and stops verifying when the version changes or moves tenant, when its stored script or workflow bindings differ from the signed ones, when its workflow bindings do not name exactly the workflows the version calls (a calling version published before workflow bindings were signed names none, and a person's run of it is refused until it is published again; nothing binds it automatically; a run calls each workflow at the version its publication binds, and triggers, automation grants and shares refuse a calling version until its publication binds the workflows it calls), when the signing passkey is no longer registered to the signer, when the controller holds no record of the signer account, or when an administrator revoked what the signer set up (a publication whose ceremony began before the revocation, or within about a minute after it). The signer being disabled, losing `workflow:publish` or being deleted does not stop it: a deleted signer is verified against the passkey public keys its deleted-account record keeps. An account deleted by an earlier release has no such record, and its publications stop verifying.
 
@@ -5261,10 +6152,11 @@ Workflow publication is a passkey ceremony over a web session. `cfg workflow pub
 
 Read-only view of the Hyper-V cluster topology derived on demand from steward DNA
 fragments. **This API is eventually consistent**: it reflects whatever `cluster:<name>`
-DNA fragments were last published by each steward's `DNARefreshLoop` ticker (default
-30 minutes, configurable via `DNARefreshInterval`). A cluster topology change — a new
-member node, a role ownership transfer — can take up to one refresh interval to appear
-in these endpoints. This is acceptable because no safety-critical behavior (no-duplicate-VM
+DNA fragments each steward last sent. A steward reads them with each convergence run
+(`steward.converge_interval`, default 30 minutes) and sends them at the end of the run when
+they changed; a change that the module's monitor reports is normally sent within about a minute. A cluster topology change — a new member node, a role ownership transfer —
+can take one convergence interval, plus the run and the reads after it, to appear in these
+endpoints. No safety decision may depend on them. This is acceptable because no safety-critical behavior (no-duplicate-VM
 enforcement, owner-gated lifecycle actions) depends on this registry; those operations gate
 off live PowerShell queries on every convergence tick, not off this read API.
 
@@ -5844,7 +6736,7 @@ with `Cache-Control: no-store`, including the step-up challenge.
 | Route | Permission | Floor |
 |-------|------------|-------|
 | `GET /api/v1/directory/credentials` | `directory:credential-list` | none |
-| `POST /api/v1/directory/credentials/{id}/reveal` | `directory:credential-reveal` | Strong assurance and a fresh passkey tap (`RequireUserPresence`); API keys are refused (`AllowMachine: false`) |
+| `POST /api/v1/directory/credentials/{id}/reveal` | `directory:credential-reveal` | Strong session and a presence tap; API keys are refused |
 
 Only the admin role is granted these permissions; the viewer and other roles are not.
 
@@ -5853,9 +6745,14 @@ Only the admin role is granted these permissions; the viewer and other roles are
 `resource_id` is the id the cfg declared for the account; `id` is a random 128-bit value (32
 lowercase hex characters). The value is never listed.
 
-**POST /api/v1/directory/credentials/{id}/reveal** returns the password once. Without a presence
-token it answers `401` with the `CFGMS-StepUp` challenge (`presence="required"`,
-`permission="directory:credential-reveal"`); the client retries with `X-Presence-Token`.
+**POST /api/v1/directory/credentials/{id}/reveal** returns the password once.
+
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="directory:credential-reveal"` in the challenge.
+
 **Response (200):** `{"id", "resource_id", "password"}`.
 
 | Status | Meaning |
@@ -6162,7 +7059,7 @@ administrator and admin bundles) gets its subject at the next controller start, 
 subject route first addresses it. A new account holds no role. The subject's
 tenant follows the account's tenant; a root-scope account's subject is in the
 deployment's root tenant. A reset that moves an account to another tenant removes all its
-role assignments, recorded as `account.roles_removed`. Deleting an account removes its
+role assignments and its own query set, recorded as `account.roles_removed`. Deleting an account removes its
 subject and assignments. A reset that keeps the account's tenant goes on when the subject
 cannot be stored: the account event then carries `rbac_subject_store_failed`. A new account
 and a tenant move fail with `500` instead. On a tenant move the roles are removed before the
@@ -6175,17 +7072,25 @@ On the subject routes the account record decides the tenant: the caller's scope 
 on the account's tenant, under the same rule as the account routes, and a subject stored
 in another tenant is repaired before it is served.
 
-`GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` list, assign and revoke the
-roles of an account. Every controller node reads the subject from the durable store on
-each of these requests, so a change made on another node is seen; when the store cannot
-be read the answer is `500 STORE_ERROR`. Assigning a role the account already holds
-answers success, adds nothing and writes no audit event. A role is assigned to accounts of
-its own tenant: a role of another tenant than the account's (a root-scope account belongs
-to the deployment's root tenant) is refused with `409 ROLE_TENANT_MISMATCH`. A caller cannot
-assign a system role or a role outside the tenants it can reach. Assigning, changing and
-deleting a role read it from the durable store, so a role deleted on another node answers
-`404`. Assigning a role to an account is audited as `account.role_assigned`, revoking one as
-`account.role_revoked`.
+`GET` and `POST /api/v1/rbac/subjects/{id}/roles` list and assign the roles of an account;
+`DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}` revokes one. Every controller node
+reads the subject from the durable store on each of these requests, so a change made on
+another node is seen; when the store cannot be read the answer is `500 STORE_ERROR`.
+Assigning a role the account already holds answers success, adds nothing and writes no
+audit event. A role is assigned to accounts of its own tenant: a role of another tenant
+than the account's (a root-scope account belongs to the deployment's root tenant) is
+refused with `409 ROLE_TENANT_MISMATCH`. A caller cannot assign a system role or a role
+outside the tenants it can reach. Assigning, changing and deleting a role read it from the
+durable store, so a role deleted on another node answers `404`. Assigning a role to an
+account is audited as `account.role_assigned`, revoking one as `account.role_revoked`.
+
+**Required permission:** `rbac:list-subject-roles` for `GET`, `rbac:assign-role` for `POST`
+and `rbac:revoke-role` for `DELETE`  
+**Assurance:** `POST` takes a Strong session and a presence tap: a fresh `X-Presence-Token`
+for each request. `DELETE` takes a Strong session and no tap. `GET` takes no tap.
+
+**Presence:** for `POST`, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:assign-role"` in the challenge.
 
 The controller's privilege escalation prevention limits assignments to one account. Each
 node counts its own, in memory, and answers `403 ESCALATION_BLOCKED`:
@@ -7178,8 +8083,9 @@ revocation record), `publications_revoked`, `revoked_count`, `revoke_failed_coun
 listed) and `revoke_incomplete`. An `account.set_up_revoked` event has the result
 `failure` unless the set-up revocation record was stored and nothing was left unrevoked.
 Each trigger revoked is audited as `trigger.revoke` under the
-trigger's own tenant, naming the administrator; a trigger that could not be revoked is
-audited as a `trigger.revoke` failure.
+trigger's own tenant, naming the administrator, with a copy under each other
+tenant its scope covers (**Audit** under [Workflow Triggers](#workflow-triggers)); a trigger
+that could not be revoked is audited as a `trigger.revoke` failure.
 
 #### POST /api/v1/accounts/{username}/revoke-set-up
 
@@ -7188,8 +8094,11 @@ published, without changing the account.
 
 **Authentication:** Required  
 **Required permission:** `account:update`  
-**Assurance:** as for [`PUT /api/v1/accounts/{username}`](#put-apiv1accountsusername)
-(strong session and a presence tap)
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="account:update"` in the challenge.
 
 **Tenant scope:** as for `PUT /api/v1/accounts/{username}`: an account owned by another
 tenant returns `404 ACCOUNT_NOT_FOUND`.
@@ -7321,8 +8230,11 @@ for a deleted account.
 
 **Authentication:** Required  
 **Required permission:** `account:update`  
-**Assurance:** as for `POST /api/v1/accounts/{username}/revoke-set-up` (strong session
-and a presence tap)
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="account:update"` in the challenge.
 
 **Tenant scope:** an unknown ID, an ID outside the caller's scope and a record that is not
 valid all return the same `404 ACCOUNT_NOT_FOUND`; a root caller subject to the

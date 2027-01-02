@@ -104,6 +104,10 @@ With a selector, resolves matching stewards via POST /api/v1/fleet/resolve
 and prints only those that match. A selector that matches no stewards is an
 error; use "all" to match every steward in the caller's authorized subtree.
 
+A steward that registered and never opened its control connection is listed as
+"registered (never connected)", with the time it registered and how long it has
+waited in place of LAST SEEN.
+
 Use this command as the dry-run before any mutating verb — it is read-only.
 It also shows deregistered and revoked stewards, which exec, run-command,
 run-script, upgrade, service and process never target.
@@ -994,7 +998,7 @@ func init() {
 
 	stewardUpgradeRollbackCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
 	stewardUpgradeRollbackCmd.Flags().StringVar(&stewardUpgradeID, "upgrade-id", "", "Upgrade record ID to roll back")
-	stewardUpgradeRollbackCmd.Flags().StringVar(&stewardUpgradeToVersion, "to-version", "", "Target version to roll back to (optional; used with --upgrade-id)")
+	stewardUpgradeRollbackCmd.Flags().StringVar(&stewardUpgradeToVersion, "to-version", "", "Target version (default: the version the steward ran before the upgrade)")
 
 	stewardCmd.AddCommand(stewardUpgradeCmd)
 	stewardUpgradeCmd.AddCommand(stewardUpgradeStatusCmd)
@@ -1028,6 +1032,11 @@ type stewardEntry struct {
 	Version       string                `json:"version"`
 	HealthReasons []stewardHealthReason `json:"health_reasons,omitempty"`
 	TamperCodes   []string              `json:"tamper_codes,omitempty"`
+	// NeverConnected is nil for a steward that has connected, and from a controller of a
+	// version that does not send it.
+	NeverConnected *stewardNeverConnected `json:"never_connected,omitempty"`
+	// DNAUnreadable reports that the controller cannot read the stored DNA of the steward.
+	DNAUnreadable bool `json:"dna_unreadable,omitempty"`
 	DNA           *struct {
 		Hostname string `json:"hostname"`
 	} `json:"dna,omitempty"`
@@ -1039,6 +1048,42 @@ type stewardHealthReason struct {
 	Component string `json:"component"`
 	Code      string `json:"code"`
 	Message   string `json:"message,omitempty"`
+}
+
+// stewardNeverConnected describes a steward that registered and has not opened its
+// control connection, as returned by the controller.
+type stewardNeverConnected struct {
+	RegisteredAt   time.Time  `json:"registered_at"`
+	WaitingSeconds int64      `json:"waiting_seconds"`
+	LastAttemptAt  *time.Time `json:"last_attempt_at,omitempty"`
+}
+
+// describe renders when the steward registered and how long it has waited.
+func (n *stewardNeverConnected) describe() string {
+	return fmt.Sprintf("registered %s, waiting %s",
+		n.RegisteredAt.Format("2006-01-02 15:04:05"), formatWaiting(n.WaitingSeconds))
+}
+
+// formatWaiting renders a number of seconds with its two largest units from days, hours
+// and minutes, leaving out a zero one (for example "2h5m", "3d", "45s").
+func formatWaiting(seconds int64) string {
+	switch {
+	case seconds < 60:
+		return fmt.Sprintf("%ds", max(seconds, 0))
+	case seconds < 3600:
+		return fmt.Sprintf("%dm", seconds/60)
+	case seconds < 86400:
+		return joinUnits(seconds/3600, "h", seconds%3600/60, "m")
+	default:
+		return joinUnits(seconds/86400, "d", seconds%86400/3600, "h")
+	}
+}
+
+func joinUnits(major int64, majorUnit string, minor int64, minorUnit string) string {
+	if minor == 0 {
+		return fmt.Sprintf("%d%s", major, majorUnit)
+	}
+	return fmt.Sprintf("%d%s%d%s", major, majorUnit, minor, minorUnit)
 }
 
 // formatReasonsColumn renders the REASONS list column: the first reason code,
@@ -1059,6 +1104,10 @@ var stewardStatusCmd = &cobra.Command{
 	Aliases: []string{"get"},
 	Short:   "Show detailed status for stewards matching a selector",
 	Long: `Display full details for every steward the selector matches.
+
+For a steward that registered and never opened its control connection, shows when
+it registered, how long it has waited and its last reported attempt ("unknown"
+when none was reported), with "never" as Last Seen.
 
 Prints labelled fields including id, status, last_seen, version, launcher
 (the supervising launcher version, or its hash when the launcher is too old to
@@ -1329,7 +1378,10 @@ type stewardStatusInfo struct {
 	KeyAlgorithm       string `json:"key_algorithm,omitempty"`
 	// HealthReasons is every reason the steward reports for a non-healthy status.
 	HealthReasons []stewardHealthReason `json:"health_reasons,omitempty"`
-	DNA           *struct {
+	// NeverConnected is nil for a steward that has connected, and from a controller of a
+	// version that does not send it.
+	NeverConnected *stewardNeverConnected `json:"never_connected,omitempty"`
+	DNA            *struct {
 		Hostname     string `json:"hostname"`
 		OS           string `json:"os"`
 		Architecture string `json:"architecture"`
@@ -1372,10 +1424,10 @@ func printStewardDNA(dna *struct {
 	if dna == nil {
 		return
 	}
-	fmt.Printf("Hostname:         %s\n", dna.Hostname)
-	fmt.Printf("OS:               %s\n", dna.OS)
+	fmt.Printf("Hostname:         %s\n", sanitizeTerminal(dna.Hostname))
+	fmt.Printf("OS:               %s\n", sanitizeTerminal(dna.OS))
 	if dna.Architecture != "" {
-		fmt.Printf("Architecture:     %s\n", dna.Architecture)
+		fmt.Printf("Architecture:     %s\n", sanitizeTerminal(dna.Architecture))
 	}
 }
 
@@ -1424,17 +1476,40 @@ func launcherPlacementErrorDisplay(state, declared, reason string) string {
 	return out
 }
 
+// printNeverConnected prints the lines of a steward that never connected, and nothing
+// for any other steward.
+func printNeverConnected(n *stewardNeverConnected) {
+	if n == nil {
+		return
+	}
+	attempt := "unknown"
+	if n.LastAttemptAt != nil {
+		attempt = n.LastAttemptAt.Format("2006-01-02 15:04:05")
+	}
+	fmt.Printf("Never connected:  %s\n", n.describe())
+	fmt.Printf("Last attempt:     %s\n", attempt)
+}
+
+// statusLastSeen is the Last Seen value of the status output.
+func statusLastSeen(s stewardStatusInfo) string {
+	switch {
+	case s.NeverConnected != nil:
+		return "never"
+	case s.LastSeen.IsZero():
+		return ""
+	default:
+		return s.LastSeen.Format("2006-01-02 15:04:05")
+	}
+}
+
 // printStewardStatus prints the labelled status fields of one steward.
 func printStewardStatus(s stewardStatusInfo) {
-	fmt.Printf("ID:               %s\n", s.ID)
-	fmt.Printf("Status:           %s\n", s.Status)
-	fmt.Printf("Connection:       %s\n", s.ConnectionState)
-	lastSeen := ""
-	if !s.LastSeen.IsZero() {
-		lastSeen = s.LastSeen.Format("2006-01-02 15:04:05")
-	}
-	fmt.Printf("Last Seen:        %s\n", lastSeen)
-	fmt.Printf("Version:          %s\n", s.Version)
+	fmt.Printf("ID:               %s\n", sanitizeTerminal(s.ID))
+	fmt.Printf("Status:           %s\n", sanitizeTerminal(s.Status))
+	printNeverConnected(s.NeverConnected)
+	fmt.Printf("Connection:       %s\n", sanitizeTerminal(s.ConnectionState))
+	fmt.Printf("Last Seen:        %s\n", statusLastSeen(s))
+	fmt.Printf("Version:          %s\n", sanitizeTerminal(s.Version))
 	fmt.Printf("Launcher:         %s\n", launcherDisplay(s.LauncherVersion, s.LauncherSHA256))
 	if change := launcherChangeDisplay(s.LauncherChangeState, s.LauncherChangeVersion); change != "" {
 		fmt.Printf("Launcher change:  %s\n", change)
@@ -1452,17 +1527,17 @@ func printStewardStatus(s stewardStatusInfo) {
 	if keyProtection == "" {
 		keyProtection = "unknown"
 	}
-	fmt.Printf("key_protection_level: %s\n", keyProtection)
+	fmt.Printf("key_protection_level: %s\n", sanitizeTerminal(keyProtection))
 	if s.KeyAlgorithm != "" {
-		fmt.Printf("key_algorithm:        %s\n", s.KeyAlgorithm)
+		fmt.Printf("key_algorithm:        %s\n", sanitizeTerminal(s.KeyAlgorithm))
 	}
 	printHealthReasons(s.HealthReasons)
 	printStewardDNA(s.DNA)
 	if s.TenantID != "" {
-		fmt.Printf("Tenant ID:        %s\n", s.TenantID)
+		fmt.Printf("Tenant ID:        %s\n", sanitizeTerminal(s.TenantID))
 	}
 	if s.Group != "" {
-		fmt.Printf("Group:            %s\n", s.Group)
+		fmt.Printf("Group:            %s\n", sanitizeTerminal(s.Group))
 	}
 }
 
@@ -1611,22 +1686,24 @@ func printStewardStatusResults(matches []StewardInfo, results map[string]fanOutR
 	for _, m := range matches {
 		key := stewardKey(m)
 		r := results[key]
+		// The key holds the hostname, which the steward reports.
+		name := sanitizeTerminal(key)
 		if r.Err != nil {
 			if len(matches) > 1 {
-				fmt.Fprintf(os.Stderr, "error: %s: %v\n", key, r.Err)
+				fmt.Fprintf(os.Stderr, "error: %s: %v\n", name, r.Err)
 			}
 			continue
 		}
 
 		if len(matches) > 1 {
-			fmt.Printf("=== %s ===\n", key)
+			fmt.Printf("=== %s ===\n", name)
 		}
 
 		var apiResp struct {
 			Data stewardStatusInfo `json:"data"`
 		}
 		if err := json.Unmarshal(r.Payload, &apiResp); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %s: failed to parse result: %v\n", key, err)
+			fmt.Fprintf(os.Stderr, "error: %s: failed to parse result: %v\n", name, err)
 			continue
 		}
 
@@ -1767,12 +1844,14 @@ type stewardRow struct {
 	LastSeen                      time.Time
 	HealthReasons                 []stewardHealthReason
 	TamperCodes                   []string
+	NeverConnected                *stewardNeverConnected
+	DNAUnreadable                 bool
 }
 
 func rowsFromStewardInfos(in []StewardInfo) []stewardRow {
 	rows := make([]stewardRow, len(in))
 	for i, s := range in {
-		rows[i] = stewardRow{ID: s.ID, Status: s.Status, Version: s.Version, LastSeen: s.LastSeen, HealthReasons: s.HealthReasons, TamperCodes: s.TamperCodes}
+		rows[i] = stewardRow{ID: s.ID, Status: s.Status, Version: s.Version, LastSeen: s.LastSeen, HealthReasons: s.HealthReasons, TamperCodes: s.TamperCodes, NeverConnected: s.NeverConnected, DNAUnreadable: s.DNAUnreadable}
 		if s.DNA != nil {
 			rows[i].Hostname = s.DNA.Hostname
 		}
@@ -1783,7 +1862,7 @@ func rowsFromStewardInfos(in []StewardInfo) []stewardRow {
 func rowsFromStewardEntries(in []stewardEntry) []stewardRow {
 	rows := make([]stewardRow, len(in))
 	for i, s := range in {
-		rows[i] = stewardRow{ID: s.ID, Status: s.Status, Version: s.Version, LastSeen: s.LastSeen, HealthReasons: s.HealthReasons, TamperCodes: s.TamperCodes}
+		rows[i] = stewardRow{ID: s.ID, Status: s.Status, Version: s.Version, LastSeen: s.LastSeen, HealthReasons: s.HealthReasons, TamperCodes: s.TamperCodes, NeverConnected: s.NeverConnected, DNAUnreadable: s.DNAUnreadable}
 		if s.DNA != nil {
 			rows[i].Hostname = s.DNA.Hostname
 		}
@@ -1816,6 +1895,18 @@ func reasonsForRow(s stewardRow) []stewardHealthReason {
 	return out
 }
 
+// listStatusCells returns the STATUS and LAST SEEN cells of one list row.
+func listStatusCells(s stewardRow) (status, lastSeen string) {
+	status = sanitizeTerminal(s.Status)
+	if s.NeverConnected != nil {
+		return status + " (never connected)", "never, " + s.NeverConnected.describe()
+	}
+	if !s.LastSeen.IsZero() {
+		lastSeen = s.LastSeen.Format("2006-01-02 15:04:05")
+	}
+	return status, lastSeen
+}
+
 // printStewardTable writes the `cfg steward list` table for the given stewards.
 func printStewardTable(stewards []stewardRow) error {
 	sortTamperedFirst(stewards)
@@ -1827,11 +1918,13 @@ func printStewardTable(stewards []stewardRow) error {
 		return err
 	}
 	for _, s := range stewards {
-		lastSeen := ""
-		if !s.LastSeen.IsZero() {
-			lastSeen = s.LastSeen.Format("2006-01-02 15:04:05")
+		status, lastSeen := listStatusCells(s)
+		hostname := sanitizeTerminal(s.Hostname)
+		if s.DNAUnreadable {
+			hostname = "(DNA unreadable)"
 		}
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", s.ID, s.Status, formatReasonsColumn(reasonsForRow(s)), s.Version, lastSeen, s.Hostname); err != nil {
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", sanitizeTerminal(s.ID), status, formatReasonsColumn(reasonsForRow(s)),
+			sanitizeTerminal(s.Version), lastSeen, hostname); err != nil {
 			return err
 		}
 	}

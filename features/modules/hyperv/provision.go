@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -70,7 +71,24 @@ type ProvisionRecord struct {
 	// longer consulted, so a stale count from an earlier failed attempt is
 	// harmless.
 	RetryCount int `json:"retry_count,omitempty"`
+	// Disk is the path of the VM's disk that a create from source made. It follows
+	// a storage move. Empty on a record of an earlier build. See vm_diskfile.go.
+	Disk string `json:"disk,omitempty"`
+	// Made claims the files that the creates of this VM made and that hold no data
+	// of a guest: the temporary file, the seed disk, and the disk until the VM is
+	// started. A later create may replace them.
+	Made []DiskFile `json:"made,omitempty"`
+	// Node is the host that made Disk, or where the VM of Disk was seen last.
+	Node string `json:"node,omitempty"`
+	// Rebuild is set while on_existing: recreate replaces the VM: to rebuildBegun
+	// just before it removes the VM, and then, once the VM is gone, to the creation
+	// time of the disk that the new one replaces, if there is one.
+	Rebuild string `json:"rebuild,omitempty"`
 }
+
+// rebuildBegun is the ProvisionRecord.Rebuild that allows no disk to be replaced:
+// when the steward stops there, nobody knows what became of the VM.
+const rebuildBegun = "begun"
 
 // ProvisionStore is the persistence interface for VM provisioning records.
 // Implementations are pluggable; the in-memory implementation is used in tests.
@@ -108,16 +126,21 @@ func (s *memProvisionStore) GetProvision(_ context.Context, vmName string) (*Pro
 	if !ok {
 		return nil, ErrProvisionNotFound
 	}
-	cp := *r
-	return &cp, nil
+	return cloneProvisionRecord(r), nil
 }
 
 func (s *memProvisionStore) SetProvision(_ context.Context, record *ProvisionRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cp := *record
-	s.records[record.VMName] = &cp
+	s.records[record.VMName] = cloneProvisionRecord(record)
 	return nil
+}
+
+// cloneProvisionRecord returns a copy that shares nothing with r.
+func cloneProvisionRecord(r *ProvisionRecord) *ProvisionRecord {
+	cp := *r
+	cp.Made = slices.Clone(r.Made)
+	return &cp
 }
 
 func (s *memProvisionStore) DeleteProvision(_ context.Context, vmName string) error {
@@ -250,7 +273,8 @@ func (m *hypervModule) failProvision(ctx context.Context, cfg *VMConfig, vmName 
 // waited-on (never auto-destroyed), while a real existing VM is left untouched.
 //
 // A missing record, or a record in a terminal state (absent/ready/failed/
-// degraded), returns (false, nil).
+// degraded), returns (false, nil). So does a record whose VM is gone from this
+// host (vmGone): planDiskFiles then decides whether its disk stops the create.
 //
 // Read-error handling is ASYMMETRIC by store, and this asymmetry is deliberate
 // (#2447): for the cluster-visible CSV store the record is LOAD-BEARING for
@@ -259,7 +283,8 @@ func (m *hypervModule) failProvision(ctx context.Context, cfg *VMConfig, vmName 
 // exact duplicate a mid-provision CNO failover would otherwise cause). For the
 // host-local store the record is not load-bearing, so the historical
 // swallow-on-error semantics are preserved byte-for-byte: a read error is treated
-// as "no in-progress attempt" (false, nil) and the create path proceeds.
+// as "no in-progress attempt" (false, nil). planDiskFiles then reads the record
+// again and stops the create when it still cannot be read.
 func (m *hypervModule) isOwnIncompleteAttempt(ctx context.Context, cfg *VMConfig) (bool, error) {
 	record, err := m.storeFor(cfg).GetProvision(ctx, cfg.Name)
 	if errors.Is(err, ErrProvisionNotFound) {
@@ -271,7 +296,7 @@ func (m *hypervModule) isOwnIncompleteAttempt(ctx context.Context, cfg *VMConfig
 		}
 		return false, nil // host-local → preserve swallow-on-error
 	}
-	if record == nil {
+	if record == nil || m.vmGone(record) {
 		return false, nil
 	}
 	switch record.State {
@@ -280,6 +305,12 @@ func (m *hypervModule) isOwnIncompleteAttempt(ctx context.Context, cfg *VMConfig
 	default:
 		return false, nil
 	}
+}
+
+// vmGone reports whether the record shows that an absent VM is not one that this
+// host still makes: a recreate has removed it, or it had been started.
+func (m *hypervModule) vmGone(record *ProvisionRecord) bool {
+	return record.Node == m.nodeHostname && (record.Rebuild != "" || m.diskInUse(record))
 }
 
 // failedDuringSeedPhase reports whether record is a Failed provisioning record
@@ -360,8 +391,7 @@ func (s *memProvisionStore) ListProvisions(_ context.Context) ([]*ProvisionRecor
 	defer s.mu.RUnlock()
 	out := make([]*ProvisionRecord, 0, len(s.records))
 	for _, r := range s.records {
-		cp := *r
-		out = append(out, &cp)
+		out = append(out, cloneProvisionRecord(r))
 	}
 	return out, nil
 }

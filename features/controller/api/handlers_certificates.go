@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -915,23 +916,31 @@ func (s *Server) certOwnerTenantForAudit(ctx context.Context, clientID string) s
 	return ""
 }
 
-// isClusterNodeIdentity reports whether id is a controller cluster node ID — an
-// identity the internal-delivery peer authorizer admits on CommonName — which no
-// provisioned certificate may carry (Issue #4665).
-func (s *Server) isClusterNodeIdentity(id string) bool {
-	if id == "" {
-		return false
-	}
+// refuseClusterNodeName refuses a request to the REST API for a certificate that would carry
+// the ID of a controller cluster node (Issue #4665).
+// The provisioning route and the routes that issue a certificate for an operator ask here
+// before they sign. When the cluster membership cannot be read, no certificate is issued.
+// On true the response has been written.
+func (s *Server) refuseClusterNodeName(ctx context.Context, w http.ResponseWriter, names ...string) bool {
 	s.mu.RLock()
-	nodeIDs := s.deliveryPeerNodeIDs
+	source := s.deliveryPeerNodeIDs
 	s.mu.RUnlock()
-	if nodeIDs == nil {
+	if source == nil {
 		return false
 	}
-	for _, nodeID := range nodeIDs() {
-		if nodeID != "" && nodeID == id {
+	nodeIDs, err := source(ctx)
+	for _, name := range names {
+		if name != "" && slices.Contains(nodeIDs, name) {
+			s.logger.Warn("Refused a certificate that names a cluster node", "name", logging.SanitizeLogValue(name))
+			s.writeErrorResponse(w, http.StatusForbidden, "a certificate may not name a cluster node", "FORBIDDEN")
 			return true
 		}
+	}
+	if err != nil {
+		s.logger.Error("Refused a certificate: the cluster membership could not be read",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "The cluster membership could not be read, try again", "SERVICE_UNAVAILABLE")
+		return true
 	}
 	return false
 }
@@ -1035,100 +1044,14 @@ func (s *Server) handleProvisionCertificate(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	} else {
-		if s.stewardStore == nil {
-			s.logger.Error("certificate provision failed: steward store not configured")
-			s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet store unavailable", "SERVICE_UNAVAILABLE")
+		tenant, ok := s.resolveTenantProvision(w, r, scope, &provisionReq)
+		if !ok {
 			return
 		}
-		record, err := s.stewardStore.GetSteward(r.Context(), provisionReq.StewardID)
-		if err != nil && !errors.Is(err, business.ErrStewardNotFound) {
-			s.logger.Error("Failed to resolve steward for provisioning tenant scope",
-				"steward_id", logging.SanitizeLogValue(provisionReq.StewardID),
-				"error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to provision certificate", "INTERNAL_ERROR")
-			return
-		}
-		// errors.Is(err, ErrStewardNotFound), or a store that reports success with no
-		// record: unattributable either way. Denied with the same message and status as
-		// an out-of-subtree steward so the endpoint is not a fleet-existence oracle.
-		if err != nil || record == nil || record.ID == "" {
-			s.logger.Warn("Denied tenant-scoped provision for steward with no durable record",
-				"steward_id", logging.SanitizeLogValue(provisionReq.StewardID))
-			s.writeErrorResponse(w, http.StatusForbidden, "Access to this steward is not permitted", "FORBIDDEN")
-			return
-		}
-		if access := s.tenantAccessForScope(r.Context(), scope, record.TenantID, "POST /api/v1/certificates/provision"); access != tenantAuthAllowed {
-			if !s.writeTenantCrossingIfNeeded(w, access, record.TenantID) {
-				s.writeErrorResponse(w, http.StatusForbidden, "Access to this steward is not permitted", "FORBIDDEN")
-			}
-			return
-		}
-
-		// The containment check above resolves the steward by steward_id, but the
-		// identity that consumers actually authenticate on is the certificate Subject,
-		// which the service copies from the request body
-		// (certificate_provisioning_service.go → cert.ClientCertConfig): PeerStewardID
-		// (pkg/transport/quic/tls.go) derives control-plane steward identity from
-		// CommonName alone, and the internal-delivery peer authorizer
-		// (pkg/controlplane/internaldelivery/peer_auth.go) refuses steward leaves on the
-		// Subject Organization marker while accepting a CommonName that matches a cluster
-		// node ID. A caller-supplied CommonName/Organization would therefore let a
-		// tenant-scoped caller pass containment with its own steward_id and still receive
-		// a certificate impersonating another tenant's steward — or a cluster node. So for
-		// a non-root caller the Subject is taken from the resolved record, and an explicit
-		// request value is honoured only when it already matches. Root/unscoped callers,
-		// who hold fleet-wide authority by definition, keep the free-form Subject.
-		if provisionReq.CommonName != "" && provisionReq.CommonName != record.ID {
-			s.logger.Warn("Denied tenant-scoped provision with a common_name that is not the steward's identity",
-				"steward_id", logging.SanitizeLogValue(provisionReq.StewardID),
-				"common_name", logging.SanitizeLogValue(provisionReq.CommonName))
-			s.writeErrorResponse(w, http.StatusForbidden,
-				"common_name must match the steward's identity", "FORBIDDEN")
-			return
-		}
-		if provisionReq.Organization != "" && provisionReq.Organization != internaldelivery.StewardCertOrganization {
-			s.logger.Warn("Denied tenant-scoped provision with a non-steward organization",
-				"steward_id", logging.SanitizeLogValue(provisionReq.StewardID),
-				"organization", logging.SanitizeLogValue(provisionReq.Organization))
-			s.writeErrorResponse(w, http.StatusForbidden,
-				"organization must be the steward certificate organization", "FORBIDDEN")
-			return
-		}
-		provisionReq.StewardID = record.ID
-		provisionReq.CommonName = record.ID
-		stewardTenant = record.TenantID
-		// Set explicitly rather than left empty: the service's default organization is
-		// deployment-configurable (SetCertificateDefaults), and the steward marker is what
-		// keeps this leaf out of the internal-delivery cluster-node path.
-		provisionReq.Organization = internaldelivery.StewardCertOrganization
+		stewardTenant = tenant
 	}
 
-	if provisionReq.CommonName == "" {
-		provisionReq.CommonName = provisionReq.StewardID // Default to steward ID
-	}
-
-	// Every certificate this endpoint mints is a steward leaf, for every caller
-	// (Issue #4665). The internal-delivery peer authorizer admits a controller-CA
-	// leaf whose CommonName is a cluster node ID unless it carries the steward
-	// Organization, so a caller-chosen Organization — or a CommonName naming a
-	// cluster node — would hand back the private key of a controller peer
-	// identity. The steward Organization is therefore always stamped, any other
-	// requested Organization is refused, and no identity may name a cluster node.
-	if provisionReq.Organization != "" && provisionReq.Organization != internaldelivery.StewardCertOrganization {
-		s.logger.Warn("Denied provision with a non-steward organization",
-			"steward_id", logging.SanitizeLogValue(provisionReq.StewardID),
-			"organization", logging.SanitizeLogValue(provisionReq.Organization))
-		s.writeErrorResponse(w, http.StatusForbidden,
-			"organization must be the steward certificate organization", "FORBIDDEN")
-		return
-	}
-	provisionReq.Organization = internaldelivery.StewardCertOrganization
-	if s.isClusterNodeIdentity(provisionReq.StewardID) || s.isClusterNodeIdentity(provisionReq.CommonName) {
-		s.logger.Warn("Denied provision naming a cluster node identity",
-			"steward_id", logging.SanitizeLogValue(provisionReq.StewardID),
-			"common_name", logging.SanitizeLogValue(provisionReq.CommonName))
-		s.writeErrorResponse(w, http.StatusForbidden,
-			"a steward certificate may not name a cluster node", "FORBIDDEN")
+	if !s.stampProvisionIdentity(r.Context(), w, &provisionReq) || s.refuseProvisionByStatus(w, r, provisionReq.StewardID, provisionReq.CommonName) {
 		return
 	}
 
@@ -1140,20 +1063,8 @@ func (s *Server) handleProvisionCertificate(w http.ResponseWriter, r *http.Reque
 		ValidityDays: int(provisionReq.ValidityDays),
 	}
 
-	// Call provisioning service. Today's service reports every failure as both a
-	// non-nil error and Success == false, but that pairing is a service convention,
-	// not something this handler may assume: a nil response or an unsuccessful
-	// response is a failure on its own, and the log detail is derived by
-	// provisionFailureDetail so no branch dereferences a possibly-nil error. The
-	// service's Message field carries internal error text (CA state, filesystem
-	// paths) and is deliberately logged rather than returned to the caller.
-	provisionResp, err := s.certProvisioningService.ProvisionCertificate(r.Context(), req)
-	if err != nil || provisionResp == nil || !provisionResp.Success {
-		s.logger.Error("Failed to provision certificate",
-			"steward_id", logging.SanitizeLogValue(provisionReq.StewardID),
-			"common_name", logging.SanitizeLogValue(provisionReq.CommonName),
-			"error", logging.SanitizeLogValue(provisionFailureDetail(provisionResp, err)))
-		s.writeProvisionFailure(w, err)
+	provisionResp, ok := s.provisionStewardCertificate(w, r, req)
+	if !ok {
 		return
 	}
 
@@ -1176,6 +1087,168 @@ func (s *Server) handleProvisionCertificate(w http.ResponseWriter, r *http.Reque
 		map[string]interface{}{"serial_number": provisionResp.SerialNumber})
 
 	s.writeResponse(w, http.StatusCreated, result)
+}
+
+// provisionStewardCertificate issues the certificate req asks for and records it. On false the
+// response has been written.
+//
+// Today's service reports every failure as both a non-nil error and Success == false, but that
+// pairing is a service convention, not something this handler may assume: a nil response or an
+// unsuccessful response is a failure on its own, and the log detail is derived by
+// provisionFailureDetail so no branch dereferences a possibly-nil error. The service's Message
+// field carries internal error text (CA state, filesystem paths) and is deliberately logged
+// rather than returned to the caller.
+func (s *Server) provisionStewardCertificate(w http.ResponseWriter, r *http.Request, req *service.CertificateProvisioningRequest) (*service.CertificateProvisioningResponse, bool) {
+	resp, err := s.certProvisioningService.ProvisionCertificate(r.Context(), req)
+	if err == nil && resp != nil && resp.Success {
+		err = s.recordProvisionedCertificate(r.Context(), req, resp)
+		if err == nil {
+			return resp, true
+		}
+	}
+	s.logger.Error("Failed to provision certificate",
+		"steward_id", logging.SanitizeLogValue(req.StewardID),
+		"common_name", logging.SanitizeLogValue(req.CommonName),
+		"error", logging.SanitizeLogValue(provisionFailureDetail(resp, err)))
+	s.writeProvisionFailure(w, err)
+	return nil, false
+}
+
+// recordProvisionedCertificate records the certificate of a successful provisioning.
+func (s *Server) recordProvisionedCertificate(ctx context.Context, req *service.CertificateProvisioningRequest, resp *service.CertificateProvisioningResponse) error {
+	leaf, err := cert.ParseCertificateFromPEM(resp.CertificatePEM)
+	if err != nil {
+		s.revokeUnusedCertificate(resp.SerialNumber, "it could not be read")
+		return fmt.Errorf("read provisioned certificate: %w", err)
+	}
+	return s.recordIssuedStewardCertificate(ctx, stewardCertificate{
+		StewardID: leaf.Subject.CommonName, ClientID: req.StewardID, Serial: resp.SerialNumber,
+		IssuedAt: leaf.NotBefore, ExpiresAt: leaf.NotAfter,
+	})
+}
+
+// resolveTenantProvision holds a tenant-scoped provisioning request to a steward with a
+// durable record inside the caller's subtree, and takes the certificate's subject from
+// that record. It returns the steward's tenant. On false the response has been written.
+func (s *Server) resolveTenantProvision(w http.ResponseWriter, r *http.Request, scope ctxkeys.TenantScope, provisionReq *CertificateProvisionRequest) (string, bool) {
+	record, ok := s.provisionTarget(w, r, provisionReq.StewardID)
+	if !ok {
+		return "", false
+	}
+	if access := s.tenantAccessForScope(r.Context(), scope, record.TenantID, "POST /api/v1/certificates/provision"); access != tenantAuthAllowed {
+		if !s.writeTenantCrossingIfNeeded(w, access, record.TenantID) {
+			s.writeErrorResponse(w, http.StatusForbidden, "Access to this steward is not permitted", "FORBIDDEN")
+		}
+		return "", false
+	}
+
+	// The containment check above resolves the steward by steward_id, but the
+	// identity that consumers actually authenticate on is the certificate Subject,
+	// which the service copies from the request body
+	// (certificate_provisioning_service.go → cert.ClientCertConfig): PeerStewardID
+	// (pkg/transport/quic/tls.go) derives control-plane steward identity from
+	// CommonName alone, and the internal-delivery peer authorizer
+	// (pkg/controlplane/internaldelivery/peer_auth.go) refuses steward leaves on the
+	// Subject Organization marker while accepting a CommonName that matches a cluster
+	// node ID. A caller-supplied CommonName/Organization would therefore let a
+	// tenant-scoped caller pass containment with its own steward_id and still receive
+	// a certificate that names another tenant's steward — or a cluster node. So for
+	// a non-root caller the Subject is taken from the resolved record, and an explicit
+	// request value is honoured only when it already matches. Root/unscoped callers,
+	// who hold fleet-wide authority by definition, keep the free-form Subject.
+	if provisionReq.CommonName != "" && provisionReq.CommonName != record.ID {
+		s.logger.Warn("Denied tenant-scoped provision with a common_name that is not the steward's identity",
+			"steward_id", logging.SanitizeLogValue(provisionReq.StewardID),
+			"common_name", logging.SanitizeLogValue(provisionReq.CommonName))
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"common_name must match the steward's identity", "FORBIDDEN")
+		return "", false
+	}
+	provisionReq.StewardID = record.ID
+	provisionReq.CommonName = record.ID
+	return record.TenantID, true
+}
+
+// provisionTarget loads the durable record of the steward that a tenant-scoped caller
+// provisions for. On false the response has been written.
+func (s *Server) provisionTarget(w http.ResponseWriter, r *http.Request, stewardID string) (*business.StewardRecord, bool) {
+	if s.stewardStore == nil {
+		s.logger.Error("certificate provision failed: steward store not configured")
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet store unavailable", "SERVICE_UNAVAILABLE")
+		return nil, false
+	}
+	record, err := s.stewardStore.GetSteward(r.Context(), stewardID)
+	if err != nil && !errors.Is(err, business.ErrStewardNotFound) {
+		s.logger.Error("Failed to resolve steward for provisioning tenant scope",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to provision certificate", "INTERNAL_ERROR")
+		return nil, false
+	}
+	// errors.Is(err, ErrStewardNotFound), or a store that reports success with no
+	// record: unattributable either way. Denied with the same message and status as
+	// an out-of-subtree steward so the endpoint is not a fleet-existence oracle.
+	if err != nil || record == nil || record.ID == "" {
+		s.logger.Warn("Denied tenant-scoped provision for steward with no durable record",
+			"steward_id", logging.SanitizeLogValue(stewardID))
+		s.writeErrorResponse(w, http.StatusForbidden, "Access to this steward is not permitted", "FORBIDDEN")
+		return nil, false
+	}
+	return record, true
+}
+
+// stampProvisionIdentity sets the certificate's organization, and its common name when the
+// request has none, and refuses a request that names another organization or a cluster node. On false the response has been written.
+//
+// Every certificate this endpoint mints is a steward leaf, for every caller
+// (Issue #4665): the steward Organization, by which the internal-delivery peer
+// authorizer knows a steward, is always stamped, any other requested Organization is
+// refused, and no identity may name a cluster node. The value is set rather than left
+// empty, because the service's default organization is deployment-configurable
+// (SetCertificateDefaults).
+func (s *Server) stampProvisionIdentity(ctx context.Context, w http.ResponseWriter, provisionReq *CertificateProvisionRequest) bool {
+	if provisionReq.CommonName == "" {
+		provisionReq.CommonName = provisionReq.StewardID // Default to steward ID
+	}
+	if provisionReq.Organization != "" && provisionReq.Organization != internaldelivery.StewardCertOrganization {
+		s.logger.Warn("Denied provision with a non-steward organization",
+			"steward_id", logging.SanitizeLogValue(provisionReq.StewardID),
+			"organization", logging.SanitizeLogValue(provisionReq.Organization))
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"organization must be the steward certificate organization", "FORBIDDEN")
+		return false
+	}
+	provisionReq.Organization = internaldelivery.StewardCertOrganization
+	return !s.refuseClusterNodeName(ctx, w, provisionReq.StewardID, provisionReq.CommonName)
+}
+
+// refuseProvisionByStatus applies the status check to the identities of a provisioning
+// request and reports whether it refused. The caller's access to the steward has been
+// checked. An identity with no record passes. A record that cannot be read refuses the
+// request.
+func (s *Server) refuseProvisionByStatus(w http.ResponseWriter, r *http.Request, identities ...string) bool {
+	if s.stewardStore == nil {
+		return false
+	}
+	for _, id := range identities {
+		err := s.checkStoredStatus(r.Context(), id)
+		var statusErr *stewardStatusError
+		switch {
+		case err == nil || errors.Is(err, business.ErrStewardNotFound):
+			continue
+		case errors.As(err, &statusErr):
+			s.logger.Warn("Denied provision by the steward status",
+				"steward_id", logging.SanitizeLogValue(id), "status", logging.SanitizeLogValue(string(statusErr.record.Status)))
+			s.writeErrorResponse(w, http.StatusConflict,
+				"Steward is "+string(statusErr.record.Status), "STEWARD_NOT_ACTIVE")
+		default:
+			s.logger.Error("Failed to read the steward for provisioning",
+				"steward_id", logging.SanitizeLogValue(id), "error", logging.SanitizeLogValue(err.Error()))
+			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to provision certificate", "INTERNAL_ERROR")
+		}
+		return true
+	}
+	return false
 }
 
 // writeProvisionFailure answers a failed provisioning attempt. Issue #4346: the two

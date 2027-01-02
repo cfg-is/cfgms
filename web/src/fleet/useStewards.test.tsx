@@ -12,7 +12,7 @@ import type { ReactNode } from 'react'
 import { TenantScopeProvider } from '../shell/TenantScopeContext.tsx'
 import { contractCall, contractResponse } from '../installer/launcherApiContract.ts'
 import { COLUMNS } from './columns.ts'
-import { parseStewardPage, useStewards } from './useStewards.ts'
+import { parseNeverConnected, parseStewardPage, useStewards } from './useStewards.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
 
@@ -82,5 +82,35 @@ describe('parseStewardPage launcher placement fields', () => {
         launcher_placement_error: { reason: 'x' },
       }),
     ).toEqual({ id: 'stw-1' })
+  })
+})
+
+describe('parseNeverConnected', () => {
+  const valid = { registered_at: '2026-12-31T10:00:00Z', waiting_seconds: 7500 }
+
+  it('keeps a well-formed value, with and without a last attempt', () => {
+    expect(parseNeverConnected(valid)).toEqual(valid)
+    const attempted = { ...valid, last_attempt_at: '2026-12-31T12:04:10Z' }
+    expect(parseNeverConnected(attempted)).toEqual(attempted)
+  })
+
+  it.each([
+    undefined,
+    null,
+    'soon',
+    [],
+    {},
+    { ...valid, registered_at: 5 },
+    { ...valid, registered_at: '<img src=x>' },
+    { ...valid, registered_at: '0001-01-01T00:00:00Z' },
+    { ...valid, waiting_seconds: '7500' },
+    { ...valid, waiting_seconds: -1 },
+    { ...valid, waiting_seconds: Number.POSITIVE_INFINITY },
+  ])('drops a malformed value: %j', (value) => {
+    expect(parseNeverConnected(value)).toBeUndefined()
+  })
+
+  it('leaves out an unusable last attempt time', () => {
+    expect(parseNeverConnected({ ...valid, last_attempt_at: '<b>x</b>' })).toEqual(valid)
   })
 })

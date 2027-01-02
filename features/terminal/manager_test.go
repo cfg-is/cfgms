@@ -282,8 +282,7 @@ func TestSessionLifecycle(t *testing.T) {
 // TestSessionManagerStopFinalizesRecordingsAndIsIdempotent covers the shutdown
 // contract the controller relies on (Issue #2761): Stop must finalize the
 // recording of a session that is still live — the .rec.meta sidecar carries the
-// HMAC chain head, and a recording without it is discarded as unverifiable on the
-// next start — and a second Stop must be a no-op rather than panicking on a
+// HMAC chain head, and a recording without it cannot be verified — and a second Stop must be a no-op rather than panicking on a
 // re-closed stop channel, because shutdown paths converge (explicit Stop plus a
 // deferred safety net).
 func TestSessionManagerStopFinalizesRecordingsAndIsIdempotent(t *testing.T) {
@@ -310,8 +309,7 @@ func TestSessionManagerStopFinalizesRecordingsAndIsIdempotent(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, manager.RecordData(session.ID, []byte("whoami\n"), DataDirectionInput))
 
-	// Stop with the session still live: the recording must be finalized, not left
-	// dangling for the next start to delete.
+	// Stop with the session still live: the recording must be finalized.
 	require.NoError(t, manager.Stop(ctx))
 
 	metaPath := filepath.Join(storagePath, session.ID+".rec.meta")
@@ -840,8 +838,7 @@ func TestSessionRecording(t *testing.T) {
 // test for the cross-session recording kill (Issue #2761): one SessionManager
 // serves every browser terminal on the controller and hands the SAME recorder to
 // every session, so a per-session teardown that closed the recorder finalized the
-// recordings of all other live privileged shells. Their later output then hit an
-// auto-start whose O_EXCL create failed, and they kept serving unrecorded.
+// recordings of all other live privileged shells.
 //
 // Terminating session A must leave session B recording, and B's post-A output must
 // appear in B's recording.
@@ -1053,6 +1050,7 @@ func TestNewSessionManagerReusesStoredHMACKey(t *testing.T) {
 
 	const sessionID = "restart-session"
 	rec1 := first.(*DefaultSessionManager).recorder.(*DefaultSessionRecorder)
+	require.NoError(t, rec1.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
 	for i := 0; i < 5; i++ {
 		require.NoError(t, rec1.RecordData(sessionID, []byte("data"), DataDirectionInput))
 	}

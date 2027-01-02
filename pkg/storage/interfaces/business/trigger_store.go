@@ -140,13 +140,21 @@ type TriggerStore interface {
 }
 
 // TriggerStateUpdater is an optional TriggerStore capability: it changes only the status
-// and config payload of an existing record, and only while the record's updated_at still
-// equals expectedUpdatedAt (a compare-and-swap). The record is never created, and its
+// and config payload of an existing record, and only while the record is still the version
+// it was read as (a compare-and-swap). The record is never created, and its
 // credential references, identity columns and created_at are never touched. updated_at
 // becomes newUpdatedAt, or stays as it was when newUpdatedAt is zero. It returns false
 // with a nil error when the record no longer exists or was changed since it was read.
 type TriggerStateUpdater interface {
-	UpdateTriggerState(ctx context.Context, id string, expectedUpdatedAt time.Time, status string, payload []byte, newUpdatedAt time.Time) (bool, error)
+	UpdateTriggerState(ctx context.Context, id string, expected TriggerVersion, status string, payload []byte, newUpdatedAt time.Time) (bool, error)
+}
+
+// TriggerVersion is what a conditional write compares the stored record with.
+type TriggerVersion struct {
+	UpdatedAt time.Time
+	// ConfigPayload is compared too unless it is nil: a write that keeps updated_at is seen
+	// only by the payload it left.
+	ConfigPayload []byte
 }
 
 // TriggerConditionalStorer is an optional TriggerStore capability: it writes a whole

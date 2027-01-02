@@ -51,21 +51,30 @@ CVE-2026-84445 until=2026-11-13
 #                    status=ahead, ahead_by=76, behind_by=0 for eff50a067c55 and
 #                    status=ahead, ahead_by=37, behind_by=0 for 6932c59ee5c2: the
 #                    3.54.1 tag contains both. This comparison is the proof.
-#                    Three databases report v1.64.0 clean, also 2026-12-23: OSV (a
-#                    query for Go, modernc.org/sqlite, 1.64.0 returns no
-#                    vulnerability); Trivy v0.77.0 (`--severity
-#                    UNKNOWN,CRITICAL,HIGH,MEDIUM`, job `trivy-scan (scan)` of run
-#                    51352848872: 0 vulnerabilities for go.mod); and the Go
-#                    vulnerability database, which govulncheck reads (index modified
-#                    2026-12-16: no entry for the module). They do not map SQLite
-#                    advisories onto the Go module, so their silence alone proves
-#                    nothing: they are also silent on the three CVEs below, which do
-#                    affect v1.64.0.
-#                    Sonatype still reports the CVE: nancy-scan in run 51352848872
-#                    counts 4 known vulnerabilities for the module, 1 of them ignored.
-# Expiry           : 2027-01-07 — 15 days after 2026-12-23, the most the policy
-#                    allows. If Sonatype still flags it then, re-check.
-CVE-2026-119591 until=2027-01-07
+#                    Three databases reported v1.64.0 clean on 2026-12-23: OSV (a query
+#                    for Go, modernc.org/sqlite, 1.64.0 returned no vulnerability);
+#                    Trivy v0.77.0 (`--severity UNKNOWN,CRITICAL,HIGH,MEDIUM`, job
+#                    `trivy-scan (scan)` of run 51352848872: 0 vulnerabilities for
+#                    go.mod); and the Go vulnerability database, which govulncheck reads
+#                    (index modified 2026-12-16: no entry for the module).
+#                    Checked again 2027-01-01 on main 3f14ef921 for this renewal: `go
+#                    list -m -versions modernc.org/sqlite` still ends at v1.64.0, the Go
+#                    module proxy still gives it as @latest, and it vendors SQLite
+#                    3.54.1 (lib/sqlite.go:4564). The databases are still clean: OSV's
+#                    export of all Go records (file of 2026-12-30), which also holds the
+#                    records of the Go vulnerability database, lists the module as an
+#                    affected package in no record; Trivy v0.76.1 with its database of
+#                    2026-12-30 reports 0 vulnerabilities for go.mod, all severities.
+#                    These databases do not map SQLite advisories onto the Go module, so
+#                    their silence alone proves nothing: they are also silent on the
+#                    twelve CVEs below, whose fixes v1.64.0 does not contain.
+#                    Sonatype reported the CVE on 2026-12-23: nancy-scan in run
+#                    51352848872 counted 4 known vulnerabilities for the module, 1 of
+#                    them ignored. The check of 2027-01-01 did not include a Sonatype
+#                    query, which needs a credential.
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows. If Sonatype still flags it then, re-check.
+CVE-2026-119591 until=2027-01-16
 
 # CVE-2026-156335 — modernc.org/sqlite (no fixed release, policy case 1)
 # Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
@@ -77,14 +86,20 @@ CVE-2026-119591 until=2027-01-07
 #                    modernc.org/sqlite` ends at v1.64.0, and the Go module proxy gives
 #                    v1.64.0 (2026-12-01) as @latest. The module is the SQLite driver
 #                    of CFGMS and cannot be removed without significant rework.
-#                    Measured 2026-12-23.
+#                    Fix comparison measured 2026-12-23. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The search in the exposure below finds
+#                    nothing.
 #                    Exposure: only builds with SQLITE_ENABLE_HIDDEN_COLUMNS are
 #                    affected. That name occurs in no file under the module's lib/
 #                    directory, so no generated source is built with it.
 #                    Re-check: bump and remove this entry as soon as a
 #                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
-# Expiry           : 2027-01-07 — 15 days after 2026-12-23, the most the policy allows.
-CVE-2026-156335 until=2027-01-07
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-156335 until=2027-01-16
 
 # CVE-2026-156328 — modernc.org/sqlite (no fixed release, policy case 1)
 # Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
@@ -96,14 +111,27 @@ CVE-2026-156335 until=2027-01-07
 #                    modernc.org/sqlite` ends at v1.64.0, and the Go module proxy gives
 #                    v1.64.0 (2026-12-01) as @latest. The module is the SQLite driver
 #                    of CFGMS and cannot be removed without significant rework.
-#                    Measured 2026-12-23.
+#                    Fix comparison measured 2026-12-23. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The searches in the exposure below give what
+#                    it says.
 #                    Exposure: R-Tree is compiled in (SQLITE_ENABLE_RTREE). The CVE
 #                    needs a crafted database file and a delete of R-Tree rows. No
-#                    tracked Go or SQL file creates a virtual table.
+#                    tracked .go or .sql file names an rtree table (`git grep -niE
+#                    '\brtree' -- '*.go' '*.sql'` finds nothing), and none outside the
+#                    tests creates a virtual table (`git grep -niE 'create +virtual' --
+#                    '*.go' '*.sql'` finds only
+#                    features/modules/extended/osquery/check_numbers_test.go, with a
+#                    module of its own). The database files that CFGMS opens with this
+#                    driver are at default paths or at paths that the operator sets; the
+#                    entry CVE-2026-162305 says where they are set.
 #                    Re-check: bump and remove this entry as soon as a
 #                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
-# Expiry           : 2027-01-07 — 15 days after 2026-12-23, the most the policy allows.
-CVE-2026-156328 until=2027-01-07
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-156328 until=2027-01-16
 
 # CVE-2026-156330 — modernc.org/sqlite (no fixed release, policy case 1)
 # Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
@@ -115,12 +143,334 @@ CVE-2026-156328 until=2027-01-07
 #                    modernc.org/sqlite` ends at v1.64.0, and the Go module proxy gives
 #                    v1.64.0 (2026-12-01) as @latest. The module is the SQLite driver
 #                    of CFGMS and cannot be removed without significant rework.
-#                    Measured 2026-12-23.
+#                    Fix comparison measured 2026-12-23. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The searches in the exposure below give what
+#                    it says.
 #                    Exposure: FTS5 is compiled in (SQLITE_ENABLE_FTS5). The CVE is a
-#                    memory leak that needs an attacker who can execute SQL with a
-#                    MATCH expression. No tracked Go or SQL file creates a virtual
-#                    table or has a MATCH query.
+#                    memory leak that needs an attacker who can execute SQL with a MATCH
+#                    expression. No tracked .go or .sql file names fts5 (`git grep -niE
+#                    'fts5' -- '*.go' '*.sql'` finds nothing) or has a MATCH query, and
+#                    none outside the tests creates a virtual table (`git grep -niE
+#                    'create +virtual' -- '*.go' '*.sql'` finds only
+#                    features/modules/extended/osquery/check_numbers_test.go, with a
+#                    module of its own). The osquery query check, the path for
+#                    operator-written SQL, refuses the word MATCH (neverKeywords in
+#                    features/modules/extended/osquery/check_words.go).
 #                    Re-check: bump and remove this entry as soon as a
 #                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
-# Expiry           : 2027-01-07 — 15 days after 2026-12-23, the most the policy allows.
-CVE-2026-156330 until=2027-01-07
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-156330 until=2027-01-16
+
+# CVE-2026-159445 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 (lib/sqlite.go:4564 in the module cache is
+#                    `const SQLITE_VERSION_NUMBER = 3054001`) and does NOT contain
+#                    the fix, sqlite commit fb6eb1336974: GitHub's compare
+#                    fb6eb1336974...version-3.54.1 reports status=behind, ahead_by=0.
+#                    No modernc.org/sqlite release with SQLite 3.55.0 exists to bump
+#                    to: `go list -m -versions modernc.org/sqlite` ends at v1.64.0,
+#                    and the Go module proxy gives v1.64.0 (2026-12-01) as @latest.
+#                    On upstream issue 265 (read 2026-12-30) the maintainer wrote on
+#                    2026-12-20 that modernc.org/libsqlite3 master is on SQLite 3.55.0
+#                    and that modernc.org/sqlite follows. The module is the SQLite
+#                    driver of CFGMS and cannot be removed without significant rework.
+#                    Fix comparison measured 2027-01-01. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The search for decimal_new finds nothing.
+#                    Exposure: The CVE is a NULL pointer dereference in decimal_new()
+#                    of the decimal extension. The name decimal_new occurs in no .go
+#                    file of the module, so this code is not built.
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-159445 until=2027-01-16
+
+# CVE-2026-159447 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 (lib/sqlite.go:4564 in the module cache is
+#                    `const SQLITE_VERSION_NUMBER = 3054001`) and does NOT contain
+#                    the fix, sqlite commit 54728c38c594: GitHub's compare
+#                    54728c38c594...version-3.54.1 reports status=behind, ahead_by=0.
+#                    No modernc.org/sqlite release with SQLite 3.55.0 exists to bump
+#                    to: `go list -m -versions modernc.org/sqlite` ends at v1.64.0,
+#                    and the Go module proxy gives v1.64.0 (2026-12-01) as @latest.
+#                    On upstream issue 265 (read 2026-12-30) the maintainer wrote on
+#                    2026-12-20 that modernc.org/libsqlite3 master is on SQLite 3.55.0
+#                    and that modernc.org/sqlite follows. The module is the SQLite
+#                    driver of CFGMS and cannot be removed without significant rework.
+#                    Fix comparison measured 2027-01-01. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The searches for the two names below find
+#                    nothing.
+#                    Exposure: The CVE is an uncontrolled recursion in
+#                    re_subcompile_string() and re_subcompile_re() of the REGEXP
+#                    extension. Neither name occurs in a .go file of the module, so
+#                    this code is not built.
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-159447 until=2027-01-16
+
+# CVE-2026-159448 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 (lib/sqlite.go:4564 in the module cache is
+#                    `const SQLITE_VERSION_NUMBER = 3054001`) and does NOT contain
+#                    the fix, sqlite commit 6f2a8691e5fd: GitHub's compare
+#                    6f2a8691e5fd...version-3.54.1 reports status=behind, ahead_by=0.
+#                    No modernc.org/sqlite release with SQLite 3.55.0 exists to bump
+#                    to: `go list -m -versions modernc.org/sqlite` ends at v1.64.0,
+#                    and the Go module proxy gives v1.64.0 (2026-12-01) as @latest.
+#                    On upstream issue 265 (read 2026-12-30) the maintainer wrote on
+#                    2026-12-20 that modernc.org/libsqlite3 master is on SQLite 3.55.0
+#                    and that modernc.org/sqlite follows. The module is the SQLite
+#                    driver of CFGMS and cannot be removed without significant rework.
+#                    Fix comparison measured 2027-01-01. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The search for ieee754func finds nothing.
+#                    Exposure: The CVE is a NULL pointer dereference in ieee754func()
+#                    and ieee754func_from_blob() of the ieee754 extension. The name
+#                    ieee754func occurs in no .go file of the module, so this code is
+#                    not built.
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-159448 until=2027-01-16
+
+# CVE-2026-159458 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 (lib/sqlite.go:4564 in the module cache is
+#                    `const SQLITE_VERSION_NUMBER = 3054001`) and does NOT contain
+#                    the fix, sqlite commit 18fddd4ce309: GitHub's compare
+#                    18fddd4ce309...version-3.54.1 reports status=behind, ahead_by=0.
+#                    No modernc.org/sqlite release with SQLite 3.55.0 exists to bump
+#                    to: `go list -m -versions modernc.org/sqlite` ends at v1.64.0,
+#                    and the Go module proxy gives v1.64.0 (2026-12-01) as @latest.
+#                    On upstream issue 265 (read 2026-12-30) the maintainer wrote on
+#                    2026-12-20 that modernc.org/libsqlite3 master is on SQLite 3.55.0
+#                    and that modernc.org/sqlite follows. The module is the SQLite
+#                    driver of CFGMS and cannot be removed without significant rework.
+#                    Fix comparison measured 2027-01-01. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The searches in the exposure below give what
+#                    it says.
+#                    Exposure: FTS5 is compiled in (SQLITE_ENABLE_FTS5). The CVE is a
+#                    one-byte heap overflow. It needs SQL that creates an FTS5 table
+#                    through writable_schema and inserts rows. No tracked .go or .sql
+#                    file sets writable_schema, and none outside the tests creates a
+#                    virtual table. One test file creates virtual tables, with a module
+#                    of its own and not with FTS5
+#                    (features/modules/extended/osquery/check_numbers_test.go). One
+#                    path gives operator-written SQL to this driver: the osquery query
+#                    check (features/modules/extended/osquery/check_compile.go). It
+#                    accepts one SELECT over reviewed tables, refuses the words PRAGMA,
+#                    CREATE and INSERT, and runs only EXPLAIN on it, against empty
+#                    ordinary tables in a private in-memory database.
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-159458 until=2027-01-16
+
+# CVE-2026-159459 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 (lib/sqlite.go:4564 in the module cache is
+#                    `const SQLITE_VERSION_NUMBER = 3054001`) and does NOT contain
+#                    the fix, sqlite commit 46827862e98d: GitHub's compare
+#                    46827862e98d...version-3.54.1 reports status=behind, ahead_by=0.
+#                    No modernc.org/sqlite release with SQLite 3.55.0 exists to bump
+#                    to: `go list -m -versions modernc.org/sqlite` ends at v1.64.0,
+#                    and the Go module proxy gives v1.64.0 (2026-12-01) as @latest.
+#                    On upstream issue 265 (read 2026-12-30) the maintainer wrote on
+#                    2026-12-20 that modernc.org/libsqlite3 master is on SQLite 3.55.0
+#                    and that modernc.org/sqlite follows. The module is the SQLite
+#                    driver of CFGMS and cannot be removed without significant rework.
+#                    Fix comparison measured 2027-01-01. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The search for expertBestIndex finds nothing.
+#                    Exposure: The CVE is a heap over-read in expertBestIndex(), the
+#                    code behind the .expert command of the SQLite shell. The name
+#                    expertBestIndex occurs in no .go file of the module, so this code
+#                    is not built.
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-159459 until=2027-01-16
+
+# CVE-2026-159502 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 (lib/sqlite.go:4564 in the module cache is
+#                    `const SQLITE_VERSION_NUMBER = 3054001`) and does NOT contain
+#                    the fix, sqlite commit bb144c77ba6a: GitHub's compare
+#                    bb144c77ba6a...version-3.54.1 reports status=behind, ahead_by=0.
+#                    No modernc.org/sqlite release with SQLite 3.55.0 exists to bump
+#                    to: `go list -m -versions modernc.org/sqlite` ends at v1.64.0,
+#                    and the Go module proxy gives v1.64.0 (2026-12-01) as @latest.
+#                    On upstream issue 265 (read 2026-12-30) the maintainer wrote on
+#                    2026-12-20 that modernc.org/libsqlite3 master is on SQLite 3.55.0
+#                    and that modernc.org/sqlite follows. The module is the SQLite
+#                    driver of CFGMS and cannot be removed without significant rework.
+#                    Fix comparison measured 2027-01-01. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The two views and the refused word below are
+#                    unchanged.
+#                    Exposure: The affected code, selectExpander(), is compiled in. The
+#                    CVE is a stack exhaustion. It needs chained views that hold deeply
+#                    nested FROM subqueries, from a crafted database file or from SQL
+#                    that creates views, and a query on the outermost view. The two
+#                    views that CFGMS creates in SQLite
+#                    (features/controller/fleet/storage/sqlite_schema.sql) each read
+#                    one table and hold no subquery. The osquery query check, the path
+#                    for operator-written SQL, refuses the word CREATE (neverKeywords
+#                    in features/modules/extended/osquery/check_words.go).
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-159502 until=2027-01-16
+
+# CVE-2026-159504 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 (lib/sqlite.go:4564 in the module cache is
+#                    `const SQLITE_VERSION_NUMBER = 3054001`) and does NOT contain
+#                    the fix, sqlite commit 8f1b2bcb9a13: GitHub's compare
+#                    8f1b2bcb9a13...version-3.54.1 reports status=behind, ahead_by=0.
+#                    No modernc.org/sqlite release with SQLite 3.55.0 exists to bump
+#                    to: `go list -m -versions modernc.org/sqlite` ends at v1.64.0,
+#                    and the Go module proxy gives v1.64.0 (2026-12-01) as @latest.
+#                    On upstream issue 265 (read 2026-12-30) the maintainer wrote on
+#                    2026-12-20 that modernc.org/libsqlite3 master is on SQLite 3.55.0
+#                    and that modernc.org/sqlite follows. The module is the SQLite
+#                    driver of CFGMS and cannot be removed without significant rework.
+#                    Fix comparison measured 2027-01-01. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The searches in the exposure below give what
+#                    it says.
+#                    Exposure: FTS5 is compiled in (SQLITE_ENABLE_FTS5). The CVE is an
+#                    out-of-bounds read. It needs SQL that sets hard_heap_limit,
+#                    configures an FTS5 rank function and runs a MATCH query. No
+#                    tracked .go or .sql file sets hard_heap_limit or runs a MATCH
+#                    query, and none outside the tests creates a virtual table. One
+#                    test file creates virtual tables, with a module of its own and not
+#                    with FTS5
+#                    (features/modules/extended/osquery/check_numbers_test.go). One
+#                    path gives operator-written SQL to this driver: the osquery query
+#                    check (features/modules/extended/osquery/check_compile.go). It
+#                    accepts one SELECT over reviewed tables, refuses the words PRAGMA
+#                    and MATCH, and runs only EXPLAIN on it, against empty ordinary
+#                    tables in a private in-memory database.
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-159504 until=2027-01-16
+
+# CVE-2026-162305 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite through 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 (lib/sqlite.go:4564 in the module cache is
+#                    `const SQLITE_VERSION_NUMBER = 3054001`) and does NOT contain
+#                    the fix, sqlite commit ed87e3c0f2c4: GitHub's compare
+#                    ed87e3c0f2c4...version-3.54.1 reports status=behind, ahead_by=0.
+#                    The compare with version-3.55.0 reports the same, and that is
+#                    the newest release tag of the sqlite/sqlite mirror. So no
+#                    modernc.org/sqlite release with the fix exists to bump to:
+#                    `go list -m -versions modernc.org/sqlite` ends at v1.64.0, and
+#                    the Go module proxy gives v1.64.0 (2026-12-01) as @latest. The
+#                    module is the SQLite driver of CFGMS and cannot be removed
+#                    without significant rework.
+#                    Fix comparisons measured 2027-01-01. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The searches in the exposure below give what
+#                    it says.
+#                    Exposure: R-Tree is compiled in (SQLITE_ENABLE_RTREE). The CVE is
+#                    an out-of-bounds read in rtreeUpdate(). It needs a write to an
+#                    R-Tree table whose CREATE VIRTUAL TABLE statement hides auxiliary
+#                    columns. Such a table comes from SQL of the attacker or from a
+#                    crafted database file. No product path reaches it. No tracked .go
+#                    or .sql file names an rtree, geopoly or fts5vocab table (`git grep
+#                    -niE '\b(rtree|geopoly|fts5vocab)' -- '*.go' '*.sql'` finds
+#                    nothing), and none outside the tests creates a virtual table. The
+#                    osquery query check, the path for operator-written SQL, refuses the
+#                    words CREATE, INSERT and UPDATE (neverKeywords in
+#                    features/modules/extended/osquery/check_words.go) and runs only
+#                    EXPLAIN, against empty ordinary tables in a private in-memory
+#                    database. The database files that CFGMS opens with this driver are
+#                    at default paths or at paths that the operator sets, in the
+#                    controller configuration or, for the storage migration of cfg, in
+#                    CFGMS_STORAGE_SQLITE_PATH. No path comes from a request.
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release that contains the fix commit exists.
+#                    SQLite 3.55.0 does not contain it.
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-162305 until=2027-01-16
+
+# CVE-2026-162306 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite through 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 (lib/sqlite.go:4564 in the module cache is
+#                    `const SQLITE_VERSION_NUMBER = 3054001`) and does NOT contain
+#                    the fix, sqlite commit 932afe8238c0: GitHub's compare
+#                    932afe8238c0...version-3.54.1 reports status=behind, ahead_by=0.
+#                    The compare with version-3.55.0 reports the same, and that is
+#                    the newest release tag of the sqlite/sqlite mirror. So no
+#                    modernc.org/sqlite release with the fix exists to bump to:
+#                    `go list -m -versions modernc.org/sqlite` ends at v1.64.0, and
+#                    the Go module proxy gives v1.64.0 (2026-12-01) as @latest. The
+#                    module is the SQLite driver of CFGMS and cannot be removed
+#                    without significant rework.
+#                    Fix comparisons measured 2027-01-01. Checked again 2027-01-01 on
+#                    main 3f14ef921 for this renewal: `go list -m -versions
+#                    modernc.org/sqlite` still ends at v1.64.0, the Go module proxy
+#                    still gives it as @latest, and it vendors SQLite 3.54.1
+#                    (lib/sqlite.go:4564). The searches in the exposure below give what
+#                    it says.
+#                    Exposure: FTS5 is compiled in (SQLITE_ENABLE_FTS5). The CVE is a
+#                    use after free in fts5VocabOpenMethod(). The advisory names an
+#                    attacker who executes SQL with DDL: an fts5vocab table that a view
+#                    binds to an unrelated FTS5 table, and a schema rollback. No
+#                    product path reaches it. No tracked .go or .sql file names
+#                    fts5vocab or fts5 (`git grep -niE 'fts5' -- '*.go' '*.sql'` finds
+#                    nothing), and none outside the tests creates a virtual table. The
+#                    osquery query check, the path for operator-written SQL, refuses
+#                    the words CREATE and MATCH (neverKeywords in
+#                    features/modules/extended/osquery/check_words.go) and runs only
+#                    EXPLAIN, against empty ordinary tables in a private in-memory
+#                    database.
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release that contains the fix commit exists.
+#                    SQLite 3.55.0 does not contain it.
+# Expiry           : 2027-01-16 — 15 days after the check of 2027-01-01, the most the
+#                    policy allows.
+CVE-2026-162306 until=2027-01-16

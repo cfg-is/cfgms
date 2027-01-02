@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Triggers page of the web console (Epic #6490), `/workflows/triggers`, lists every trigger of
+  your tenant, also those of library scripts, with the actions of a workflow's Schedule tab: claim,
+  edit, enable, disable, run and delete.
+- An active trigger whose pinned workflow or script version was deleted is marked `cannot_run`
+  before it fires (Epic #6490), in `cfg workflow trigger list`, the web console and the API;
+  `cfg workflow trigger show`, the web console and the API say why. `?attention=cannot_run` and `any`
+  list it. A pinned version that cannot be read is not marked, and a fire then says
+  `authorization_unavailable`, not `version_not_found`.
+- An active trigger whose schedule is off (`schedule.enabled` false) is marked `schedule_off` in the
+  API, `cfg workflow trigger list` and `show`, and the web console (Epic #6490). The web console's
+  trigger form ("Schedule is on") and `cfg workflow trigger set --schedule-enabled` turn it on.
+- `GET /api/v1/triggers?attention=any`, `cfg workflow trigger list --attention any` and the web
+  console's "Needs attention" also list an active trigger whose `pinned_publication` does not verify
+  (Epic #6490), for example one whose pinned version is stored and not published.
+- A scheduled start that is refused with `authorization_unavailable`, because a check could not be
+  made, no longer counts as a failed start for a trigger's `error_handling` (Epic #6490), so a store
+  that cannot be read when the trigger's owner or pinned version is read does not stop a schedule.
+- A steward that registered but never opened its control connection says so (Epic #7531):
+  `cfg steward list`, `cfg steward status`, the web console and the API show it as never connected,
+  with the time it registered and how long it has waited. While HTTPS reaches the controller, the
+  steward reports why its control connection fails, for example a port that does not answer, and
+  that reason shows with the time of the last attempt. State and reason go away when it connects.
+  `cfg migrate --provider storage` keeps the registration, last-seen and last-heartbeat times of a
+  steward.
+- `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
+  module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
+  account on Linux, and the installer registration on Windows and macOS. The device's identity goes
+  last, and only when the steps before it succeeded. What modules configured on the device stays.
+  Next to a controller only the steward's own files go. On a Linux or macOS host with a controller,
+  `uninstall --purge` now removes only the launcher's own files below `/opt/cfgms`.
 - `cfg steward run-result` shows each device's exit code, output and error text under the job
   table (Epic #6900), and with `-o json` prints the run and its jobs. Control characters in a
   device's text (other than line ends and tabs) are shown as `?`, and a text longer than 64 KB
@@ -25,27 +55,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   web UI has a Runs of select, opens on the tenant of the last run and has pages; `GET /api/v1/runs`
   takes `?tenant=`. Without a tenant the list is the same as before. `cfg steward run-result
   --device` with a device the run has no job for is now an error.
+- The web Scripts view publishes a script version into your own tenant's library with one
+  passkey tap: **Publish a script version**, or **Publish a new version of** a selected script.
+  `cfg` is not needed.
+- Live questions no longer end with an error on every Windows device (Epic #6542): the steward passes
+  only flags that the osquery of the platform knows. `osquery-release bundle` refuses a binary that does not hold the name of each
+  flag the module passes.
+- In these cases a device has the outcome `not_available` with a reason, and no rows, because it
+  cannot tell the live fact (Epic #6542): `firewall_state` where macOS gives
+  no state, `security_products` where Windows Security Center names no product (it does not exist on
+  Windows Server), `disk_encryption` where Windows names no BitLocker volume, and on Linux `software`
+  without a dpkg or rpm package and `services` without a systemd service. A volume whose encryption
+  macOS cannot tell has an empty `encrypted`. The state of `security_products` on macOS is `unknown`
+  when osquery gives none. On Windows `network_interfaces` gives the name
+  of an adapter, not its index, `dns` gives the servers without the DNS suffixes, and `routes` gives
+  the gateway of an IPv4 route only for a default route.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
-  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
-  (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
-  files, output and rows, and starts only the pinned osquery binary. `go run
+  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a closed
+  or risky table (97 tables, and more on one platform) or an unreviewed table is refused with the
+  reason. A run has limits on time, memory, scratch files, output and rows, and starts only the
+  pinned osquery binary. `go run
   ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
 - A Windows device reports its installed software as DNA, in a new fragment `host:software`
   (name, version and publisher of the programs installed for the whole machine; store apps and
   programs installed for one user are not included). The steward no longer reports the
   attributes `installed_program_count` and `installed_programs_sample`.
-- Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
-  open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
-  /api/v1/osquery/query`, `cfg osquery query` and the web page show the rows. Before, no steward
-  opened the stream and every steward was `not_connected`. A steward runs one query at a time and at
+- A Windows device reports the state in force of its domain, private and public firewall
+  profiles as DNA, in a new fragment `host:firewall` (Epic #6542). Each is `on`, `off` or
+  `unknown`, also when group policy sets the state.
+- Live queries reach the stewards (Epic #6542). A steward keeps a query stream
+  open, checks each query itself, runs it with the installed osquery bundle and answers. Before, no
+  steward opened the stream and no steward answered a live query. A steward runs one query at a time and at
   most 30 in a minute, and ends its stream after 120 requests in a minute. An answer over 5000 rows or
   4 MiB is cut and has the new outcome `partial` with a `reason`, and the summary has a `partial`
   count. The rows of all devices of one question share 32 MiB, 8 MiB for one device; what does not
   fit is left out and those devices are `partial`. A controller node answers at most 8 live questions
-  at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. A device whose certificate is revoked
-  loses its query stream, and a device in report-only mode has none. The catalog names the platforms of
-  each query; `installed_packages` exists only for Linux. The path was run with the real osquery on
-  Linux; Windows and macOS are built and unit-tested only.
+  at a time and refuses one more with 503 `QUERY_BUSY`. A device whose certificate is revoked
+  loses its query stream, and a device in report-only mode has none. The path was run with the real
+  osquery on Linux, and live fact kinds also on a Windows Server host; macOS is built and unit-tested only.
 - Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
   whether it allows raw queries: with such a set a person and an agent account alike may write
   one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
@@ -53,8 +100,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cfg query-set`. Every role names a set (`query_set_id`, `minimal-technician` unless an
   operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
   and changing a role's set need a presence tap and are audited, changing a role's set needs
-  a justification, and automation can do none of them. The set is stored and managed now; the
-  query workspace that follows enforces it.
+  a justification, and automation can do none of them. The question route below enforces the fact
+  kinds of a set. `cfg query-set kinds` and
+  `GET /api/v1/rbac/query-sets/kinds` also list the risky tables with their reasons.
+  The web console manages the sets on the page `/query-sets`, and the Roles tab of Accounts shows
+  and changes the set and question limit of a role.
+- Query limits. A role has a limit on the questions one holder may ask in a minute
+  (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
+  `PUT /api/v1/rbac/roles/{id}/query-limit` or `cfg role set-query-limit`: a presence tap, a
+  justification and an audit record, people only. Each new tenant gets the read-only role
+  Tenant Agent (`agent-default` set, 600 per minute). `GET /api/v1/rbac/subjects/{id}/roles`
+  and `cfg role assigned` show each role's set and limit. A query set is no longer created for
+  a tenant that does not exist. The question route below counts the questions and enforces the limit.
+- Questions about the fleet. `POST /api/v1/query` takes a fact kind, filters and a selector or
+  device ids, and answers with one entry and outcome for each device: stored facts without
+  contacting a steward, live facts from the connected ones. It enforces the fact kinds of the
+  query sets and the query limit of the caller's roles, and stores a `fleet.question` audit
+  record before anything is read or asked. `POST /api/v1/query/raw` takes one read-only SQL query
+  in place of the kind and the filters, over the tables of the query sets that allow raw queries,
+  and checks it for each device with the tables of its tenant; the audit record holds its text.
+  `GET /api/v1/query/kinds` lists what the caller may ask, with the tables for raw queries.
+  People and agent accounts only. `cfg query raw` and the **Raw query** choice on `/query` send
+  raw queries. `cfg query` and
+  `cfg query kinds` take the place of `cfg osquery query` and `cfg osquery catalog`: one table of
+  all rows, the devices without a whole answer listed by outcome, and `--within <answer>` to ask
+  only the devices that had rows. The web page `/query` takes the place of `/osquery` and narrows
+  an answer in the same way.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such
@@ -62,7 +133,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed. `GET
   /api/v1/stewards/{id}` has a new part `compliance` with the verdict and these resources, or an
   `error` for a caller without `steward:read-compliance`, so `cfg steward status` sends one
-  request for each steward.
+  request for each steward. The compliance summary and the tenant device list do not count
+  decommissioned stewards.
+- An alarm for unusual use of the fleet questions (Epic #6542). When one account asks more than
+  5 times its query limit of questions within one hour, or its questions have more than 1000
+  times that limit of target devices, the controller stores a critical `fleet.question_alarm`
+  audit record, writes a warning to its log and mails the administrator contacts of the
+  account's tenant with the email settings of the controller. The questions are not stopped.
+- A live question reaches a device that is connected to another controller node of a cluster
+  (Epic #6542). This holds for `POST /api/v1/query` with a live kind and for
+  `POST /api/v1/query/raw`. It needs `internal_delivery_listen_addr` on every node.
+  When the other node cannot be asked, the device has the outcome `failed` with that reason.
+  The reason text of `not_reached` is now "no connection of the device for live questions was
+  found".
+- The fact kind `software` is answered for Windows devices (Issue #6542). `POST /api/v1/query`,
+  `cfg query software` and the web page `/query` read their installed programs from the DNA that
+  the controller holds, without contacting them. Linux and macOS devices are asked live. The
+  Windows list holds the programs installed for the whole machine; store apps and programs
+  installed for one user only are not included, and the answer says so in `notes`.
+- The fact kind `firewall_state` is answered for Windows devices, servers and clients alike, from
+  the DNA that the controller holds (Epic #6542): one row for each of the profiles domain, private
+  and public with the state `on`, `off` or `unknown`. No Windows device is contacted. A device
+  whose steward does not report `host:firewall` has the outcome `no_data`. macOS devices are asked
+  live. The steward no longer collects the attributes `windows_firewall_domain_profile`,
+  `windows_firewall_private_profile` and `windows_firewall_public_profile`: they never reached the
+  controller, so no selector could use them.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
@@ -103,6 +198,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   update whose body has no `status`, or has `error`, now keeps the stored one. **Action for
   administrators:** a trigger that such an update stopped showed an empty status, or `error`.
   It now shows `inactive`; enable it to make it fire again.
+- A query set can be applied to one account (Epic #6542).
+  `PUT /api/v1/rbac/subjects/{id}/query-set` sets or removes it, and `GET` on the same path reads
+  it. The own set decides alone what the account may ask, in place of the sets of its roles, in
+  the tenants that a role of the account reaches. The query limit still comes from the roles. A
+  change takes `rbac:update-role` with a passkey tap and a justification, is made by a person, and
+  is recorded as `subject.query_set_change`. A query set that an account uses is not deleted; the
+  refusal names the number of roles and of accounts that use it. While nodes of the previous
+  version still run, such a node answers from the sets of the roles, so an own set limits an
+  account only when every node is upgraded. The own set stays when the roles are revoked, and
+  counts again when the account gets a role.
+  `cfg account set-query-set` sets or removes the own set, `cfg account show-query-set` shows it,
+  and `cfg role assigned` names it. The web console shows and changes it in the expanded row of
+  an account.
 - Every controller node answers when a trigger's schedule is due next
   (`schedule.next_execution`), also before its first run, and when it last started a run
   (`schedule.last_execution`); `cfg workflow trigger list` and `show` and the web trigger
@@ -299,6 +407,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Hyper-V module (Issue #7756): the create of a VM stops with an error when a file that can hold
+  data is at a path that it needs (`vhd_path`, the temporary file of a raw cloud image, the seed
+  disk of a linux source), and leaves that file as it is. Before, a VM from a cloud image replaced
+  a file at `vhd_path` with no message. The error names the file and says what to do. A new try
+  still replaces the unfinished files of an earlier try of the same VM, except a disk from which the
+  VM was started. With `on_existing: recreate` the check comes before the VM is removed, and the
+  VM's disk at `vhd_path` is replaced when the provisioning record names it, now also for an ISO
+  source. A VM that an earlier build made has no disk in its record: a rebuild at the same
+  `vhd_path` is refused, so use another path, and remove a seed disk file that the earlier build
+  left. When a VM that this build made on this host is gone during its install, the create is
+  refused while the disk is there; before, the module waited with no error. The clean-up of the seed
+  disk still goes by its file name.
+- The configuration and reboot-window routes of a steward, the launcher rollout writes that name a
+  steward and the rollback routes answer `500` when the recorded tenant of the steward cannot be
+  read (Issue #7477). A write then stores, deletes and sends nothing.
+- The `cfg steward` commands that rotate credentials, move an identity and ban a steward say which
+  certificates they revoked, which were revoked before, and whether the steward's current certificate is revoked.
+- The controller refuses an installer upload for any tenant but the root tenant with
+  `403 INSTALLER_UPLOAD_ROOT_ONLY` (Issue #7458). The public download serves only the root
+  tenant's installers, so such an upload was stored and never served. Listing, reading and
+  deleting what a tenant stored before still work.
+- The controller removes a historical DNA record of a device when it is older than 90 days, or when
+  the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
+  same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a
+  device is never removed; before, SQLite removed it when the device was silent for 90 days. Two new
+  counters, `cfgms_dna_history_removed_records_total` and `cfgms_dna_history_sweep_failures_total`,
+  show the work. Upgrading: on PostgreSQL the first sweep, minutes after the start of the new
+  version, removes the older history for good. To keep that history, make a database backup before
+  the upgrade. PostgreSQL uses the freed space again but does not give it back to the operating system.
+- The controller's file log keeps the entries that stewards send in files with the prefix
+  `steward-events`, beside its own log files with `file_prefix` (Epic #7443). `max_files` holds for
+  each of the two sets, so the log directory can hold twice as many files. `GET
+  /api/v1/stewards/{id}/logs` still finds steward entries in the files written before. After a
+  return to an older version it does not find those written since; the files stay.
+- A steward reports Windows 11 by its own name, and the version of Windows with its update revision
+  (Epic #6542). With a steward of this version the DNA value `windows_caption` of a device with Windows 11 is for
+  example `Windows 11 Pro`; before, it was `Windows 10 Pro`. The edition and the names of Windows 10 and
+  Windows Server stay. `windows_version` is for example `10.0.26200.6584`; before, it was `10.0.26200`. When the
+  revision cannot be read, the version ends in the build and the steward logs which value it could not read.
+  **Action before you upgrade the stewards:** a selector compares the whole value, so
+  `dna.windows_caption:"Windows 10 Pro"` stops matching the devices with Windows 11, and
+  `dna.windows_version:10.0.26200` stops matching the devices with a revision. A device that a role no longer
+  matches does not get what the role holds. For a role with the old name, add a role with the new name of
+  Windows and the same content, and keep the old one as long as a device needs it. Roles apply in the order
+  of their own names, so give the new one a name that sorts beside the old one. Replace a term on
+  `windows_version` by one on the build, `dna.windows_build_number:26200`: the upgrade does not change that
+  value. Look for the two values in the other places that hold a selector too, such as the steps of workflows
+  and scripts that call `cfg`, and in scripts that ask `cfg query os` with a filter on `name` or `version`.
+- `logging.config.max_file_size` of the controller counts (Epic #7443). As a number in YAML it was
+  ignored and a log file grew to 100 MB. **Action:** check that the value is the number of bytes you
+  want: `max_files` files of that size are kept. The example configurations have 10 MB.
+- A trigger with an invalid definition is refused with `400`, code `trigger_invalid` and a message
+  that names the field and the reason (Epic #6490, #7266): on a create and on an update, also for a
+  trigger that is not active. Before, the answer was `500` with no reason, and an inactive `siem`
+  trigger with an invalid condition or threshold was stored. The `id` of a trigger with a webhook
+  credential that no secret can be named after is refused in the same way.
+- A trigger that asks for a notification on an error (`error_handling.on_error` `notify`, or
+  `error_handling.notification_channels`) is refused with `400` `notify_unsupported` on a create and
+  an update (Epic #6490). Before, it was stored and no notification was sent. A stored one still
+  loads and runs, and is answered with no channels and with `on_error` `continue` in place of
+  `notify`.
 - `cfg steward run-script --wait` ends with the results `cfg steward run-result` shows, and
   `run-script --wait --json` now waits for the run and prints its results (Epic #6900).
   **Action for scripts:** with both flags cfg returned at once with the run ID; leave out `--wait`
@@ -393,6 +562,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoint is not killed. A relay grant stored before this release has no origin and is
   refused; a run with no origin to check (the registration workflow, a credential with no account
   or key record) gets no relay access (Epic #6900).
+- What the controller stores about a connected steward follows one clock, the convergence run
+  (Epic #7423). At the end of each run the steward reads what can change on the device and sends
+  its facts in one message when one changed; before, with the default intervals, a change could wait up
+  to 90 minutes for a separate DNA refresh.
+  A change that a module monitor reports is normally sent within seconds. These sends and the
+  sends of scheduled runs are together at most one a minute and 20 an hour; a run whose last send is 30
+  minutes old is not held back.
+  After an event of a Hyper-V virtual machine the steward reads the machine again 5, 20 and 45 seconds
+  later, so a state on the way, such as `starting`, normally does not stay stored until the next run.
+  Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
+  steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
+  `cpu_count` is the number of processors of the system, no longer of the steward's process.
+- `steward.dna_refresh_interval` is retired (Epic #7423). A steward ignores it in its local file and,
+  when it is connected to a controller, reports the path of the file once per start. Nobody has to
+  act; an admin can delete the setting at any time.
 - **Breaking:** a workflow version whose permission list no person set (git sync, MSP share-down,
   import, never edited, or content changed after its list was set) runs only script steps and
   control flow. Its `task`, `http`, `api`, `webhook`, `notify`, `approval`, child-workflow,
@@ -401,6 +585,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registration approval hook and approval resumes. Set the list once per version with
   `cfg workflow permissions set` or the drawer's Permissions tab. A run suspended at an approval gate
   before this change resumes under the received rule.
+- A question about the fleet needs no presence tap (Epic #6542). `POST /api/v1/query` and
+  `POST /api/v1/query/raw`, and with them `cfg query` and the web page `/query`, need a strong
+  sign-in and `osquery:execute`. API keys and scripts are refused.
 - **Breaking:** `PUT /api/v1/scripts/{id}/privilege` takes only `param_platform_bindings` and refuses
   `required_api_scope` with `400` `INVALID_REQUEST`; `cfg script set-privilege` has no `--scope`.
 - A library script's declared parameters now reach the script as environment variables
@@ -433,6 +620,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   held for up to 30 seconds and then judged; any other connection is closed unread. The first
   refusal of a run is logged at warning level with the execution ID, later ones at debug level.
   The rule does not protect a `logged_in_user` run from the session user's own processes.
+- A controller node in a cluster marks the client certificate it makes for its calls to the other
+  nodes. A command of an operator that one node forwards to another keeps its operator only when
+  the calling node has such a certificate (Issue #6542). Upgrading: until every node of the cluster
+  runs the new version, an operator's command to a locked-down device can be refused when it goes
+  through a node of the version before. Commands to other devices are not affected.
+- The REST API issues no certificate for a steward (`POST /api/v1/certificates/provision`) or for an
+  operator with the ID of a controller cluster node as its name: the answer is 403 `FORBIDDEN`,
+  or 503 `SERVICE_UNAVAILABLE` when the cluster membership cannot be read (Issue #6542). The
+  command `controller bootstrap-admin` on the controller host does not check the name. A
+  collected operator certificate without a marker carries the ID of its account.
+- A device in the answer of `POST /api/v1/query` is `failed`, with a reason that ends with "the
+  query could not be checked, try again", when the controller could not check the query of its
+  platform, for example within the time limit of the check (Issue #6542).
 - `logged_in_user` scripts on Linux and macOS run the interpreter directly with the user's UID,
   primary GID and supplementary groups instead of through `sudo -u`, and a console account with
   UID 0 is refused. The script's environment is an allowlisted base (`PATH`, `LANG`, `LC_*`, `TZ`,
@@ -531,9 +731,157 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workflows without the hash of that version's bindings (`called_bindings_hash_missing`), stays
   refused until it is published again; publish the called workflows first, from the bottom up, then
   each caller.
+- An enrolled steward stays with the controller root CA it is pinned to; to move it, enroll it again on the
+  device (`docs/deployment/steward-refresh-management.md`).
 
 ### Fixed
 
+- A steward run that a monitor event starts gives the module the same configuration, with the same
+  values and types, as a normal run (Issue #7755). Such a run for a Hyper-V VM found no `memory_mb`,
+  `cpu_count` and `generation` and failed, so a VM that somebody switched off stayed off until the
+  next normal run. A whole number of one million or more now reaches a module as an integer in
+  every run.
+- The steward no longer changes a delivered text when it writes the configuration as YAML (Issue
+  #7755). A text that starts with a line break before an indented line could lose that line break. A
+  text of several lines that starts with a tab, and in a list also one with such a line break, made
+  the whole configuration fail. A block with the key `<<` was merged into the block around it, or
+  made the configuration fail. The controller still writes a stored configuration in the old way, so
+  it can change such a text, or fail to read it, before it delivers it.
+- `cfgms-steward uninstall` on Windows accepts a steward service that is stopped and already
+  marked for deletion, and `status` shows it as not installed (Epic #7516). `install` over such a
+  service waits up to 30 seconds for Windows to remove it. A service that exists but cannot be
+  opened is now an error of `uninstall`; it read as not registered. On Linux an enabled unit whose
+  file cannot be deleted is enabled again, so that it starts at the next boot.
+- The controller never advertises a wildcard transport address to stewards (Issue #7513).
+  `transport.listen_addr` written as `[::]:4433` or `:4433` is treated like `0.0.0.0:4433`: the
+  external address (`transport.external_address`, else `CFGMS_EXTERNAL_HOSTNAME`) replaces it, and
+  the controller refuses to start when there is none, when it is a wildcard itself or holds a port
+  or a URL, or when the wildcard bind has no port. An external IPv6 literal, with or without
+  brackets, is advertised as `[2001:db8::10]:4433` and is an IP address in the transport
+  certificate. **Action:** if `listen_addr` is `[::]:<port>` or `:<port>`, set one of the two
+  before the upgrade; with any wildcard bind, write it without a port. For `cfg controller upgrade
+  restart`, give `cfg` the variables of the service: the candidate runs in its environment.
+  `cfgms-controller --listen-transport-addr :4434` changes only the port and keeps the configured
+  host, so the candidate of a controller on a specific address needs no external address.
+- `cfgms-steward status` shows the controller address of the installed service, and says whether it
+  comes from the service or is built into the binary (Issue #7421). It showed only the built-in one,
+  so a steward installed with `--controller-url` was reported with none. A new `Controller CA:` line
+  shows the path and SHA-256 fingerprint of the installed controller CA certificate. A value that
+  the user may not read is reported as such, and on Windows a shell without elevation no longer
+  shows an installed steward as not installed.
+- The controller no longer loses entries that a steward sent when its two file logs share a directory
+  (Epic #7443). With one prefix for both, the controller's own log compressed or removed the open
+  file of the steward log after an hour without an entry, or when `max_files` was reached, and
+  later entries were not on disk. A start now uses one file of each log, where it could
+  use two of the same `max_files`, so a series of failed starts keeps the log of its first one longer.
+- A controller on PostgreSQL stores an audit entry that holds a client address (Epic #6542), so it
+  answers questions to the fleet; it refused them with `503` and `AUDIT_UNAVAILABLE`. An entry without
+  changes that is read from PostgreSQL passes the integrity check. The address of an entry is stored
+  in one spelling: that of RFC 5952, IPv4 for an IPv4-mapped address, and without a zone. A text that
+  is no address, or has a zone, is in the details as `ip_address_text`.
+  A text that is no address or has another spelling is in the new PostgreSQL column
+  `audit_entries.ip_address_text`, so an entry that `cfg migrate --provider storage` copies there keeps
+  the address that its checksum covers.
+- A Windows device without `wmic` collects its logical drives under the names of a device with
+  `wmic` (`logical_drive_<letter>_*`), with the drive type and `logical_drive_count` (Issue #7424).
+  The names `ps_drive_<letter>_*`, which held the size as the file system, are gone. On a device with
+  `wmic`, a comma in a motherboard or disk text no longer moves parts of it into the next facts.
+- A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
+  failed at the step with "checkpoint could not be stored", because the controller's secret store
+  does not take the name the checkpoint had.
+- The nodes of a controller cluster share the tags of stewards (Issue #7477). Each node kept the tags
+  that were set through it in its own SQLite file, so a role config that selects by tag was only in
+  the configuration that this node resolved. The tags are now in the shared PostgreSQL database. When
+  a cluster node starts, it adds the tags of its file that it has not added yet to the shared ones,
+  and logs a warning for each steward whose shared list was another one; it does not start when it
+  cannot read them. See the
+  [rolling upgrade runbook](docs/operations/rolling-cluster-upgrade.md#steward-tags-during-the-rollout).
+  A single-node controller keeps its tags in its SQLite file.
+- In a cluster a selector picks stewards by the DNA stored last (Issue #7477). A node loads all
+  stewards when it starts and used the DNA of that time for a steward attached to another node, so a
+  config push, a job, an upgrade or a rollout could miss a steward or pick one that no longer
+  matched. When that stored DNA cannot be read, the steward is not picked by its DNA: the response reports it
+  in the header `X-Stewards-Undecided`, `cfg` prints a warning, the web UI shows a notice, the
+  steward list has `dna_unreadable`, and a workflow script step lists it as `undecided_devices`.
+  A library script with a DNA-bound parameter is then refused for such a device, unless the run
+  gives the value. It does not run with the default of the parameter.
+- A selector on tags (`tag:` or `dna.tags:`) reports the stewards it could not decide because the
+  controller cannot read their tags (Issue #7477). Such a steward counted as one without tags of the
+  controller, so a `tag:` selector could leave it out and no answer said so. Unread tags pick no
+  steward, and a `dna.tags:` term no longer matches such a steward by the tags of its DNA alone. When
+  the steward does not match, but matches every term that is not on tags, the response names it in the
+  header `X-Stewards-Undecided-Tags`, `cfg` prints a warning, the web UI shows a notice, a workflow
+  script step lists it in `undecided_devices`, and the answer to a question of a run has a note.
+  A script step with a parameter that takes its value from the DNA path `tags` is refused when one of
+  its devices has unread tags, and nothing is queued, unless the run gives the value. It does not run
+  with the default of the parameter or with the tags of the DNA alone.
+- A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
+  A steward that the node of the edit knew only from its durable record, for example because it is
+  attached to another node, got the change only when it next fetched its configuration. A deregistered
+  or revoked steward no longer gets a config sync from a role edit. The request no longer waits for
+  the sends. A node now selects the role configs and cluster policies of a steward that is not
+  connected to it by the DNA stored last, not by the DNA it loaded at its start.
+- A controller node that could not store a steward's full DNA sync requests the DNA again at a later
+  heartbeat that the steward sends to it (Issue #7477). Such a sync counted as stored, so the stored
+  DNA could stay older than the device until a later sync was stored. A controller node that knows
+  the steward only from its durable record reads the stored DNA.
+- A controller node answers the configuration reads of a steward that is attached to another node
+  (Issue #7477). A node that knew
+  a steward only from its durable record, for example because it is attached to another node,
+  answered `GET /api/v1/stewards/{id}/config` with 400 and the `reboot-window` routes of the steward
+  with 404, and left the role configs out of `/config/effective`. `GET
+  /api/v1/tenants/{tenant_id}/reboot-window` answers a caller of a tenant above it (below root),
+  who got 500. A steward that pulls its configuration from a node that has its record and no
+  registry entry is served too. For a steward without a registry entry on the node, these reads
+  fail with 500, and the pull with an error that leaves the steward's configuration in force, when
+  the node cannot know which cluster policies and role configs apply: no DNA attributes of the
+  steward are stored, or a role config that can apply to it selects by tag (`tag:` or `dna.tags:`)
+  and the node has no tag store.
+- A cancelled workflow run stays cancelled (Epic #6490). A run that was cancelled while it waited at
+  an approval step continued when the approval was approved later. The cancel now closes the
+  approval, which then takes no decision (`409`), and an approval that is still pending for a run
+  cancelled before the upgrade starts nothing: a decision on it is answered `409`. A cancel of a
+  waiting run is refused with `409` `EXECUTION_NOT_WAITING` when its approval was decided or has
+  expired. A run cancelled right
+  after its start no longer shows `running` for a moment.
+- A workflow run that ended, or that waits at a later approval step, is not continued from an
+  earlier approval after a controller restart (Epic #6490). It could run its steps a second time
+  when the approval store had failed at the end of those steps.
+- An approval decision that was stored although the store answered an error is now audited and
+  answered as made (Epic #6490).
+- A run whose second approval expires keeps the results of the steps before it (Epic #6490).
+- The state of a run that waited at an approval step is the same on every controller node after the
+  approval (Epic #6490). The node that started it kept showing `awaiting_approval`.
+- Running a trigger now with no input no longer logs a warning about the request body (Epic #6490).
+- The `error_handling`, `tags`, `monitoring` and `workflow_path` of a trigger are kept after a
+  controller restart and on every node (Epic #6490). They were lost when a trigger was loaded from
+  the store, and the first fire after that removed them from the store too. **Action:** read the
+  triggers that should have them and set them again where they are missing. A trigger that still has
+  them stored acts on them after the upgrade: with `on_error` `pause` or `disable`, or a
+  `max_consecutive_failures`, its schedule can stop at a failed start.
+- `max_consecutive_failures` of a trigger counts the failed starts of its schedule in a row: a
+  scheduled run that starts begins the count again (Epic #6490). Before, every failure since the trigger was last changed counted. The
+  count is no longer taken from a request body.
+- A trigger edited in the web console keeps the settings that the form does not show, such as
+  `tags`, `error_handling`, `timeout`, `concurrency` and the `siem` block (Epic #6490).
+- A schedule that `error_handling` stopped is stopped on every controller node, and stays so after
+  a restart and a scheduler takeover (Epic #6490). Before, only the node that ran it knew. A read
+  answers it with `attention` `stopped` and a `status_reason`, in the API, `cfg` and the web console;
+  an update, a claim or an enable starts it again. A schedule stopped before the upgrade runs again
+  after it. While nodes of the previous release run, one of them can start a stopped schedule.
+- A create or an update of a trigger with a value the controller does not know is refused with
+  `400` `trigger_invalid` and the field (Epic #6490): `status`, `error_handling.on_error`,
+  `webhook.authentication.type`, a SIEM `operator`, a `regex` that is not a regular expression, a
+  `threshold` or a `max_consecutive_failures` below 0, an empty `event_types` entry and a `name` of
+  only spaces. Before, such a value was stored and did nothing. A stored trigger keeps the value it
+  has.
+- A refused create or update of a trigger is one warning in the controller log, not two errors
+  (Epic #6490).
+- Deleting a trigger answers `204` with no body, and the controller logs no error for it (#7312).
+- The help of `cfg workflow execute` and `cfg workflow fanout`, the trigger form of the web
+  console, and the API and architecture documents say what a run may do: your permissions, or the
+  grant, authorize the start, and the run acts with the permission list of its version (Epic #6490).
+  `docs/api/openapi.yaml` describes the `/triggers` routes and fields.
 - A connected steward installs the modules that `required_modules` names (Epic #6542). The
   controller checked and approved them, but the list was missing in the message that carries the
   configuration, so the steward never saw it and installed nothing. Both sides need this version;
@@ -542,6 +890,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Take names that the steward installer provides, such as `firewall`, off the list first: resources
   of such a module fail while it is listed. A module that cannot be installed is reported as `ERROR`
   also when no resource uses it, and one install ends after 15 minutes at the latest.
+- A new module version takes effect without a steward restart (Epic #6542). The steward ends the
+  old module process after its current call and the next use starts the new version. A module whose
+  call does not end within 2 minutes, or that is in use and whose new version does not start, is
+  reported as `ERROR`, and the next apply tries again. A module process that ended by itself is started again at the next
+  use. The module processes of a steward stop when it disconnects.
 - A workflow step that runs another workflow and waits for it (`workflow`, `error_workflow` and every
   `composite` strategy) ends only after that run has ended, also when a timeout or a failed component
   cancels it (Epic #6900). It returned at the cancel, so the cancelled run could still be going while
@@ -563,6 +916,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the connection of every connected steward. Before, a steward noticed the stop only when its idle
   timeout ended, 30 to 40 seconds later in measured runs, and a `sync_config` or `sync_dna` that
   arrived in that time failed.
+
+- The controller serves a steward's calls only while the steward's record is in a state in which it may
+  connect, on every controller node.
 
 - A selector that gives a single-value term more than once is refused (Issue #7334). `name:` (a bare
   hostname included), `os:`, `platform:`, `arch:` and each `dna.<key>:` take one value. Before, the
@@ -635,6 +991,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a controller shutdown in between no longer drops them. Deregistered, revoked, quarantined and tampered stewards are still
   left out.
 
+- A DNA store that is closed answers every call with one error, `ErrStoreClosed` (Issue #7493), and
+  closing it waits for the calls that are already running. Before, a DNA record written while a
+  controller stopped could panic, or fail with an error of the database driver.
+
 - A steward that connects or heartbeats again is no longer shown as `lost` (Epic #6896). A
   controller that restarted while a steward was lost kept that status after the steward was back,
   and in a cluster a node the steward had left could record it lost after it connected to another
@@ -675,6 +1035,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   role selector needs cannot be read. The steward keeps its configuration in force and pulls again
   (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
   pull until that DNA can be read again or the steward syncs its DNA.
+
+- A Windows device without `wmic` reports the processor name, manufacturer, clock speed and core
+  counts and the total memory in its DNA (Epic #6542). On a Windows host with more than one
+  processor socket the core counts are the sum over all sockets, and with `wmic` the processor
+  manufacturer and the clock speed are no longer exchanged. With `wmic`, a comma in the
+  processor, BIOS or baseboard texts or in the manufacturer or model of the computer no longer moves values into
+  other attributes. Windows and macOS devices report the
+  serial number of the machine (`system_serial_number`), and macOS devices the manufacturer
+  (`system_manufacturer`). `system_serial_number` is left out when it holds only
+  zeros or one of eight known placeholder texts of firmware, such as "To Be Filled By O.E.M.".
+
+- The time of a stored fact (`observed_at` of `POST /api/v1/query`) and `collected_at` of a device's
+  DNA are right after a full DNA sync (Epic #6542): the time the sync arrived, which a reconnect or a
+  status change does not move. `collected_at` was missing then. A record stored before the upgrade
+  gets its time with the next DNA update of the device.
+- `greater` and `less` in a question about the fleet compare versions part by part (Epic #6542): 1.10
+  is greater than 1.9, and 159.0.4402.78 is less than 160. They take only columns of numbers or
+  versions. The answer, `cfg query` and the web page say for each device how many rows could not be
+  compared, for example a package version with letters. In the kind `os` they also compare a version
+  with more text after its numbers, when the numbers decide: `13 (trixie)` is greater than `12`, and the
+  kernel `6.1.0-18-amd64` is less than `6.6`. A Windows version without the update revision, such as
+  `10.0.26200`, is not compared with a revision of the same build.
+- The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
+  the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
+- While the DNA of one steward is written to the durable store, a controller node goes on recording
+  heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry
+  read of the node waited for that write. The DNA syncs of one steward still run one after the
+  other, and a status change of a steward (`tampered`, for example) made through the node while its
+  DNA is synced takes effect in the node's registry, and is stored with the DNA, after that write.
+  When a steward connects, sends a heartbeat or registers on a node that has no registry entry for
+  it, a DNA sync made at that moment is stored after the DNA that the node stores with the new
+  entry. Before, the older DNA could be stored last and count as the steward's current DNA until its
+  next sync.
 
 - A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
   `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no
@@ -745,6 +1138,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is `500`, never an older answer.
 
 ### Removed
+
+- **Breaking:** `POST /api/v1/osquery/query`, `GET /api/v1/osquery/catalog` and the query catalog
+  are removed (Issue #6542). They did not use the query sets and the query limits of roles. Both
+  routes answer `404`. Ask with `POST /api/v1/query` or `POST /api/v1/query/raw`, and list what may
+  be asked with `GET /api/v1/query/kinds`. These need an account with a role. A script on a device
+  that listed `osquery:execute` or `osquery:list-catalog` could use the old routes; the new ones
+  refuse it with `403 SCRIPT_CANNOT_ASK`. An API key with `osquery:list-catalog` could read the
+  catalog; `GET /api/v1/query/kinds` refuses it with `403 CALLER_CANNOT_ASK`. An API key could not
+  run a catalog query, and on both `POST` routes it gets `403 INSUFFICIENT_PERMISSIONS`.
+  The audit action `osquery.query.dispatch` is not written any more; a question is recorded as
+  `fleet.question`.
 
 - The catalog query `file_info` is removed from the osquery catalog, the web page and the
   documents (Epic #6542). It read a path that the caller chose, which the review of the osquery

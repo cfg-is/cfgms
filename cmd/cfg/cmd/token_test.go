@@ -211,8 +211,40 @@ func TestRunTokenCreate_TextOutput(t *testing.T) {
 	assert.Contains(t, output, "REGTOKEN_FILE=")
 	assert.NotContains(t, output, "--regtoken=")
 
+	// Each example passes the controller CA certificate, because a steward verifies the
+	// controller against it at the first contact. The install examples also pass its
+	// fingerprint; the foreground run has no flag for one.
+	msi := outputLine(t, output, "msiexec ")
+	assert.Contains(t, msi, "CA_CERT_PATH=")
+	assert.Contains(t, msi, "CA_FINGERPRINT=")
+	install := outputLine(t, output, "cfgms-steward install ")
+	assert.Contains(t, install, "--controller-url https://")
+	assert.Contains(t, install, "--controller-ca ")
+	assert.Contains(t, install, "--fingerprint ")
+	direct := outputLine(t, output, "./cfgms-steward --regtoken-file")
+	assert.Contains(t, direct, "CFGMS_HTTP_CA_CERT_PATH=")
+	assert.Contains(t, direct, "--controller-url https://")
+	assert.Contains(t, install, "sudo ")
+	needs := outputLine(t, output, "Linux/macOS (")
+	assert.Contains(t, needs, "cfgms-steward-launcher in the same directory as cfgms-steward")
+	assert.Contains(t, needs, "OS user cfgms")
+	assert.Contains(t, outputLine(t, output, "Windows MSI ("), "-ControllerURL")
+
 	// Must not be bare JSON
 	assert.False(t, json.Valid([]byte(strings.TrimSpace(output))), "text output must not be valid JSON")
+}
+
+// outputLine returns the one line of output that contains substr.
+func outputLine(t *testing.T, output, substr string) string {
+	t.Helper()
+	var found []string
+	for _, line := range strings.Split(output, "\n") {
+		if strings.Contains(line, substr) {
+			found = append(found, line)
+		}
+	}
+	require.Len(t, found, 1, "output must have one line with %q", substr)
+	return found[0]
 }
 
 func TestRunTokenCreate_APIError(t *testing.T) {

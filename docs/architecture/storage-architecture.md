@@ -250,9 +250,11 @@ Per ADR-003, the providers and interfaces above are **not all implemented today*
 
 ### StewardStore (Issue #663)
 
-`StewardStore` is the durable fleet registry. The controller persists per-steward data (ID, hostname, platform, arch, version, IP address, status, `registered_at`, `last_seen`, `last_heartbeat_at`) so the fleet view survives controller restarts without waiting for all stewards to re-register.
+`StewardStore` is the durable fleet registry. The controller persists per-steward data (ID, hostname, platform, arch, version, IP address, status, `registered_at`, `last_seen`, `last_heartbeat_at`) so the fleet view survives controller restarts without waiting for all stewards to re-register. `RegisterSteward` sets `registered_at` and `last_seen` itself; `ImportSteward`, which the storage migration uses, stores the three times of the source record.
 
 **Status values**: `registered` → `active` → `lost` / `deregistered`. Records are never deleted; `lost` and `deregistered` stewards are retained for audit history. `UpdateHeartbeat` moves a `lost` record to `active` in the same write and keeps every other status.
+
+**Requested removal of the agent**: the record's `removal` field holds the state of a removal request (`pending`, `waiting_signature`, `sent`, `started`, `finished`, `failed`, `cancelled`; a JSON `removal` column in the SQL providers, empty = none). Its writes after registration are `CompareAndSetRemoval`, a tenant move and an identity rebind. `CompareAndSetRemoval` applies on the expected revision (0 = none stored), and not when the removal names another tenant than the steward's; it stores the next revision. A tenant move clears who asked, the reason and the notes of every removal and ends an open one: `cancelled` when no command was ever sent, `failed` otherwise. `RebindStewardIdentity` and `RebindStewardIdentityIf` cancel an open or failed removal, keep a cancelled one and drop a finished one in the same write. A stored value with an unknown state, and in the SQL providers also one that cannot be decoded, reads as `failed`, so a new request can replace it. Deregistration keeps the field; a new enrollment is a new record without it.
 
 **Capability record**: `StewardRecord.Capabilities` (`StewardCapabilityRecord`: `State` of `pending`, `declared` or `floor`, `ConnectionID`, `ConnectedAt`, `CommandTypes`, `SigningPayloadVersions`, `UpdatedAt`) is shared durable state, so any controller node reads the same record. `ResetCapabilities(stewardID, connectionID)` starts a connection's record as `pending`. `DeclareCapabilities(stewardID, connectionID, record)` is a compare-and-set on the stored connection ID: it applies only while that ID equals the argument and otherwise returns `applied=false` and leaves the record unchanged, so a late write from an old stream cannot overwrite a newer connection. Records written before the field existed read back with `Capabilities == nil`. The store holds the record only; it defines no capability semantics.
 
@@ -456,8 +458,10 @@ A workflow execution payload can hold a person's run signature (the key `run_sig
 in `run_origin`, and in its nested `by`). The controller removes it in the background from
 the records of every tenant and status. It also shortens older error texts there: in the
 error fields of a run and of its steps and retries, at any depth, a text with one of
-`business.StoredErrorValueMarkers` gets the form of those written now. Error texts written now name a condition or a template as the workflow's author wrote it,
-and count the passes of a for loop from 1. Nothing else in a record changes. A pass runs
+`business.StoredErrorValueMarkers` gets the form of those written now. Error texts written
+now name a condition or a template as the workflow's author wrote it, count the passes of a
+for loop from 1, and name the run variable or the field of a step that was refused, not its
+value. Nothing else in a record changes. A pass runs
 when the controller starts, then every hour, and 5 minutes after a pass that failed. A
 payload that contains the key or a marker and is not readable JSON, or whose `run_origin`
 or nested `by` is no JSON object while the key is looked for, is left as it is; each pass
@@ -475,19 +479,20 @@ On SQLite, SQL triggers on `workflow_executions` record in `script_run_text_eras
 database file has to be compacted when a payload that contains those bytes in its run
 origin, or a marker in its errors, is changed or deleted, by whatever write: the
 cleanup, a later state of the execution, or pruning. The first open of an older database
-(schema version 6 of the SQLite provider) records it too. The script run store compacts
+(schema version 7 of the SQLite provider) records it too. The script run store compacts
 the file afterwards.
 
 ## Cleanup of Stored Log Entries
 
-The controller brings older entries of the workflow engine and the webhook trigger in its
-own log files to the form of those written now (`workflow.PresentLogForm`): an entry names
+The controller brings older entries of the workflow engine, its API providers and the
+webhook trigger in its own log files to the form of those written now (`workflow.PresentLogForm`): an entry names
 variables and expressions, and a full error keeps its time, step, error and stack trace.
 What entries written now do not have is cut or is `[removed]`. Every other entry stays byte for byte.
 
 - **Which files.** Those of the configured directory and prefix, and those of the default
   directory (`/var/log/cfgms`, prefix `cfgms`) when the controller now logs elsewhere;
-  rotated and compressed files too. Only names in the provider's own form count.
+  rotated and compressed files too. Only names in the provider's own form count. The files
+  of the entries that stewards send (prefix `steward-events`) are not among them.
 - **When.** A pass runs when the controller starts, then every hour, and 5 minutes after a
   pass that failed in a way that the one before did not. A file that changed in the last hour waits for a later pass, because
   another process may still write to it; so does the last file of the process before a

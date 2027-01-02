@@ -26,19 +26,20 @@ var _ business.TriggerStateUpdater = (*DatabaseTriggerStore)(nil)
 // Compile-time assertion that DatabaseTriggerStore offers the conditional full-record write.
 var _ business.TriggerConditionalStorer = (*DatabaseTriggerStore)(nil)
 
-// UpdateTriggerState changes the status and payload of an existing trigger while its
-// updated_at still equals expectedUpdatedAt (business.TriggerStateUpdater).
-func (s *DatabaseTriggerStore) UpdateTriggerState(ctx context.Context, id string, expectedUpdatedAt time.Time, status string, payload []byte, newUpdatedAt time.Time) (bool, error) {
+// UpdateTriggerState changes the status and payload of an existing trigger while it is still
+// the expected version (business.TriggerStateUpdater).
+func (s *DatabaseTriggerStore) UpdateTriggerState(ctx context.Context, id string, expected business.TriggerVersion, status string, payload []byte, newUpdatedAt time.Time) (bool, error) {
 	if id == "" {
 		return false, fmt.Errorf("database: trigger ID is required")
 	}
-	next := expectedUpdatedAt
+	next := expected.UpdatedAt
 	if !newUpdatedAt.IsZero() {
 		next = newUpdatedAt.UTC()
 	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE cfgms_triggers SET status = $1, config_payload = $2, updated_at = $3 WHERE id = $4 AND updated_at = $5`,
-		status, nullableBytes(payload), next, id, expectedUpdatedAt)
+		`UPDATE cfgms_triggers SET status = $1, config_payload = $2, updated_at = $3
+		WHERE id = $4 AND updated_at = $5 AND ($6::bytea IS NULL OR config_payload = $6::bytea)`,
+		status, nullableBytes(payload), next, id, expected.UpdatedAt, nullableBytes(expected.ConfigPayload))
 	if err != nil {
 		return false, fmt.Errorf("database: failed to update trigger %s: %w", id, err)
 	}

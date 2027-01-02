@@ -362,6 +362,13 @@ func TestCronField_Parsing(t *testing.T) {
 			expected: []int{1, 3, 5},
 		},
 		{
+			name:     "Overlapping list",
+			field:    "3,1-4,3,4",
+			min:      0,
+			max:      59,
+			expected: []int{3, 1, 2, 4},
+		},
+		{
 			name:     "Step values",
 			field:    "*/10",
 			min:      0,

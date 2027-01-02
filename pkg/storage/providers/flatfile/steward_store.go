@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -78,6 +79,7 @@ func (s *FlatFileStewardStore) readSteward(stewardID string) (*business.StewardR
 		return nil, fmt.Errorf("flatfile: failed to unmarshal steward record: %w", err)
 	}
 	record.LastRun = record.LastRun.ForTenant(record.TenantID)
+	record.Removal = record.Removal.ForTenant(record.TenantID)
 	return &record, nil
 }
 
@@ -100,6 +102,41 @@ func (s *FlatFileStewardStore) RegisterSteward(_ context.Context, record *busine
 	if record == nil {
 		return fmt.Errorf("flatfile: record cannot be nil")
 	}
+	now := time.Now().UTC()
+	r := *record
+	r.RegisteredAt = now
+	r.LastSeen = now
+	return s.createSteward(&r)
+}
+
+// ImportSteward writes a steward record with the status and times of the given record. Of a
+// record that exists, only these are replaced, and a stored heartbeat time is never cleared.
+func (s *FlatFileStewardStore) ImportSteward(_ context.Context, record *business.StewardRecord) error {
+	if record == nil {
+		return fmt.Errorf("flatfile: record cannot be nil")
+	}
+	err := s.createSteward(record)
+	if !errors.Is(err, business.ErrStewardAlreadyExists) {
+		return err
+	}
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	stored, err := s.readSteward(record.ID)
+	if err != nil {
+		return err
+	}
+	stored.Status = record.StatusOrRegistered()
+	stored.RegisteredAt = record.RegisteredAt
+	stored.LastSeen = record.LastSeen
+	if !record.LastHeartbeatAt.IsZero() {
+		stored.LastHeartbeatAt = record.LastHeartbeatAt
+	}
+	return s.writeSteward(stored)
+}
+
+// createSteward writes a new record with the times it holds.
+func (s *FlatFileStewardStore) createSteward(record *business.StewardRecord) error {
 	if record.ID == "" {
 		return fmt.Errorf("flatfile: steward ID cannot be empty")
 	}
@@ -115,24 +152,21 @@ func (s *FlatFileStewardStore) RegisterSteward(_ context.Context, record *busine
 		return err
 	}
 
-	now := time.Now().UTC()
 	r := *record
 	r.Capabilities = record.Capabilities.Clone()
 	r.LastRun = record.LastRun.Clone()
-	r.RegisteredAt = now
-	r.LastSeen = now
-	if r.Status == "" {
-		r.Status = business.StewardStatusRegistered
-	}
+	r.Removal = business.RegisteredStewardRemoval(record)
+	r.Status = record.StatusOrRegistered()
 	return s.writeSteward(&r)
 }
 
 // checkDeviceIDConflict applies tenant-scoped device_id uniqueness: a non-empty
 // device_id must not already be held by a different steward in the same tenant.
 // Empty device_id is exempt (optional field on stewards registered before
-// ADR-010 was implemented). The caller holds s.mutex.
+// ADR-010 was implemented). A deregistered record reserves no device_id, so it
+// conflicts with none (Issue #4534). The caller holds s.mutex.
 func (s *FlatFileStewardStore) checkDeviceIDConflict(record *business.StewardRecord) error {
-	if record.DeviceID == "" {
+	if record.DeviceID == "" || record.Status == business.StewardStatusDeregistered {
 		return nil
 	}
 	all, err := s.readAllStewards()
@@ -140,7 +174,6 @@ func (s *FlatFileStewardStore) checkDeviceIDConflict(record *business.StewardRec
 		return fmt.Errorf("flatfile: failed to scan for device_id conflict: %w", err)
 	}
 	for _, r := range all {
-		// A deregistered record no longer reserves its device_id (Issue #4534).
 		if r.TenantID == record.TenantID && r.DeviceID == record.DeviceID && r.ID != record.ID &&
 			r.Status != business.StewardStatusDeregistered {
 			return business.ErrStewardDeviceIDConflict
@@ -283,6 +316,7 @@ func (s *FlatFileStewardStore) readAllStewards() ([]*business.StewardRecord, err
 			continue // skip malformed files
 		}
 		record.LastRun = record.LastRun.ForTenant(record.TenantID)
+		record.Removal = record.Removal.ForTenant(record.TenantID)
 		records = append(records, &record)
 	}
 	return records, nil
@@ -369,6 +403,26 @@ func (s *FlatFileStewardStore) SetHealthReasons(_ context.Context, stewardID str
 		record.HealthReasons = append([]business.HealthReasonRecord(nil), reasons...)
 	}
 	return s.writeSteward(record)
+}
+
+// RecordConnectionFailure replaces the reason set of a steward that never connected.
+// The check and the write happen under one write lock.
+func (s *FlatFileStewardStore) RecordConnectionFailure(_ context.Context, stewardID string, reason business.HealthReasonRecord) (bool, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	record, err := s.readSteward(stewardID)
+	if err != nil {
+		return false, err
+	}
+	if !record.NeverConnected() {
+		return false, nil
+	}
+	record.HealthReasons = []business.HealthReasonRecord{reason}
+	if err := s.writeSteward(record); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // SetLauncherIdentity replaces the launcher report (version, hash, change
@@ -459,6 +513,30 @@ func (s *FlatFileStewardStore) RecordRun(_ context.Context, stewardID string, ru
 	return true, nil
 }
 
+// CompareAndSetRemoval replaces the steward's removal when the stored revision is
+// expectRevision; the compare and the write happen under one lock.
+func (s *FlatFileStewardStore) CompareAndSetRemoval(_ context.Context, stewardID string, expectRevision int64, next business.StewardRemoval) (*business.StewardRemoval, bool, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	record, err := s.readSteward(stewardID)
+	if err != nil {
+		return nil, false, err
+	}
+	stored, applied, err := business.NextStewardRemoval(record.Removal, record.TenantID, expectRevision, next)
+	if err != nil {
+		return nil, false, fmt.Errorf("flatfile: %w", err)
+	}
+	if !applied {
+		return stored, false, nil
+	}
+	record.Removal = stored
+	if err := s.writeSteward(record); err != nil {
+		return nil, false, err
+	}
+	return stored, true, nil
+}
+
 // SetStewardProvenance replaces the steward's provenance baseline.
 func (s *FlatFileStewardStore) SetStewardProvenance(_ context.Context, stewardID, provenanceJSON string) error {
 	s.mutex.Lock()
@@ -502,24 +580,35 @@ func (s *FlatFileStewardStore) rebindLocked(stewardID string, expectedOldKey *[]
 	if expectedOldKey != nil && !bytes.Equal(record.IdentityKeyPub, *expectedOldKey) {
 		return business.ErrIdentityKeyChanged
 	}
-	if deviceID != "" {
-		all, err := s.readAllStewards()
-		if err != nil {
-			return fmt.Errorf("flatfile: failed to scan for device_id conflict: %w", err)
-		}
-		for _, r := range all {
-			if r.TenantID == record.TenantID && r.DeviceID == deviceID && r.ID != record.ID &&
-				r.Status != business.StewardStatusDeregistered {
-				return business.ErrStewardDeviceIDConflict
-			}
-		}
+	if err := s.checkRebindDeviceID(record, deviceID); err != nil {
+		return err
 	}
 	record.DeviceID = deviceID
 	record.IdentityKeyPub = identityKeyPub
 	record.KeyProtectionLevel = keyProtectionLevel
 	record.KeyAlgorithm = keyAlgorithm
 	record.LastProvenanceJSON = ""
+	record.Removal = record.Removal.Rebound(time.Now().UTC())
 	return s.writeSteward(record)
+}
+
+// checkRebindDeviceID refuses a device_id that another live steward of record's
+// tenant holds. s.mutex is held.
+func (s *FlatFileStewardStore) checkRebindDeviceID(record *business.StewardRecord, deviceID string) error {
+	if deviceID == "" {
+		return nil
+	}
+	all, err := s.readAllStewards()
+	if err != nil {
+		return fmt.Errorf("flatfile: failed to scan for device_id conflict: %w", err)
+	}
+	for _, r := range all {
+		if r.TenantID == record.TenantID && r.DeviceID == deviceID && r.ID != record.ID &&
+			r.Status != business.StewardStatusDeregistered {
+			return business.ErrStewardDeviceIDConflict
+		}
+	}
+	return nil
 }
 
 // UpdateStewardTenant moves a steward to a different tenant by updating its
@@ -541,6 +630,7 @@ func (s *FlatFileStewardStore) UpdateStewardTenant(_ context.Context, stewardID,
 	}
 	record.TenantID = newTenantID
 	record.LastRun = record.LastRun.WithoutDetails()
+	record.Removal = record.Removal.Moved(newTenantID, time.Now().UTC())
 	return s.writeSteward(record)
 }
 

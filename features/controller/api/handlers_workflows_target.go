@@ -406,8 +406,8 @@ func (m manualRun) foreignOwner() string {
 	return m.owner
 }
 
-// record is the run record of a manual run by principal: it acts with the caller's own
-// permissions.
+// record is the run record of a manual run by principal, whose own permissions authorized
+// the start.
 func (m manualRun) record(principal *Principal, checkedAt time.Time) workflow.RunRecord {
 	return workflow.RunRecord{
 		StartedBy:   runInitiatorFor(principal),

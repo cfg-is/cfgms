@@ -17,6 +17,7 @@ import (
 	"time"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // FleetFilter defines the filter criteria for querying steward DNA records.
@@ -37,6 +38,8 @@ type FleetFilter struct {
 	Limit int
 	// Offset skips the first N results for pagination.
 	Offset int
+	// WithoutDNA leaves the DNA out of the records: it is neither read nor decoded.
+	WithoutDNA bool
 }
 
 // FleetRecord is a lightweight steward record returned by fleet queries.
@@ -50,6 +53,7 @@ type FleetRecord struct {
 	Status       string        `json:"status"`
 	Version      int64         `json:"version"`
 	StoredAt     time.Time     `json:"stored_at"`
+	ContentHash  string        `json:"content_hash"`
 	DNA          *commonpb.DNA `json:"dna,omitempty"`
 }
 
@@ -66,6 +70,10 @@ type FleetQueryResult struct {
 //
 // Only the latest DNA record per device is returned.
 func (m *Manager) QueryFleet(ctx context.Context, filter *FleetFilter) (*FleetQueryResult, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
 	if filter == nil {
 		filter = &FleetFilter{}
 	}
@@ -80,66 +88,94 @@ func (m *Manager) QueryFleet(ctx context.Context, filter *FleetFilter) (*FleetQu
 	}
 }
 
+// fleetQuerySQL builds the query of the latest record of each device that matches
+// filter, ordered by device ID, and its arguments. placeholder gives the numbered
+// parameter n of the backend. When the filter names devices, the search for the latest
+// versions reads only their rows. Their IDs are the first parameters and both
+// conditions use the same ones, so the query takes one parameter for each ID.
+//
+// Every value is bound through a placeholder; the query text holds no caller input.
+func fleetQuerySQL(filter *FleetFilter, placeholder func(n int) string) (string, []interface{}) {
+	var args []interface{}
+	bind := func(value string) string {
+		args = append(args, value)
+		return placeholder(len(args))
+	}
+
+	var named string
+	if len(filter.DeviceIDs) > 0 {
+		params := make([]string, len(filter.DeviceIDs))
+		for i, id := range filter.DeviceIDs {
+			params[i] = bind(id)
+		}
+		named = "device_id IN (" + strings.Join(params, ",") + ")"
+	}
+
+	var conditions []string
+	latestWhere := ""
+	if named != "" {
+		latestWhere = " WHERE " + named
+		conditions = append(conditions, "h."+named)
+	}
+	for _, field := range []struct{ column, value string }{
+		{"h.tenant_id", filter.TenantID},
+		{"h.os", filter.OS},
+		{"h.architecture", filter.Architecture},
+		{"h.status", filter.Status},
+	} {
+		if field.value != "" {
+			conditions = append(conditions, field.column+" = "+bind(field.value))
+		}
+	}
+
+	dnaColumn := "h.dna_json"
+	if filter.WithoutDNA {
+		dnaColumn = "''"
+	}
+
+	// Subquery: keep only the latest version per device
+	query := `
+		WITH latest AS (
+			SELECT device_id, MAX(version) AS max_version
+			FROM dna_history` + latestWhere + `
+			GROUP BY device_id
+		)
+		SELECT h.device_id, h.tenant_id, h.os, h.architecture, h.hostname,
+		       h.status, h.version, h.timestamp, h.content_hash, ` + dnaColumn + `
+		FROM dna_history h
+		INNER JOIN latest l ON h.device_id = l.device_id AND h.version = l.max_version
+	` // #nosec G202 -- latestWhere and dnaColumn hold static text and placeholders only
+	if len(conditions) > 0 {
+		query += " WHERE " + strings.Join(conditions, " AND ")
+	}
+	return query + " ORDER BY h.device_id", args
+}
+
+// paginated reports whether the filter limits the records returned, so that the number
+// of matching records must be counted by a query of its own.
+func (f *FleetFilter) paginated() bool { return f.Limit > 0 || f.Offset > 0 }
+
 // QueryFleet executes the fleet query against the SQLite backend.
 func (b *SQLiteBackend) QueryFleet(ctx context.Context, filter *FleetFilter) (*FleetQueryResult, error) {
 	b.mutex.RLock()
 	defer b.mutex.RUnlock()
 
-	// Build WHERE clause from filter fields (parameterized to prevent SQL injection)
-	var conditions []string
-	var args []interface{}
+	return runFleetQuery(ctx, b.db, b.logger, "?%d", filter)
+}
 
-	// Subquery: keep only the latest version per device
-	baseQuery := `
-		WITH latest AS (
-			SELECT device_id, MAX(version) AS max_version
-			FROM dna_history
-			GROUP BY device_id
-		)
-		SELECT h.device_id, h.tenant_id, h.os, h.architecture, h.hostname,
-		       h.status, h.version, h.timestamp, h.dna_json
-		FROM dna_history h
-		INNER JOIN latest l ON h.device_id = l.device_id AND h.version = l.max_version
-	`
+// runFleetQuery is QueryFleet of both backends. numbered is the format of a numbered
+// parameter of the backend. The caller holds the lock its backend needs.
+func runFleetQuery(ctx context.Context, db *sql.DB, logger logging.Logger, numbered string, filter *FleetFilter) (*FleetQueryResult, error) {
+	query, args := fleetQuerySQL(filter, func(n int) string { return fmt.Sprintf(numbered, n) })
 
-	if filter.TenantID != "" {
-		conditions = append(conditions, "h.tenant_id = ?")
-		args = append(args, filter.TenantID)
-	}
-	if filter.OS != "" {
-		conditions = append(conditions, "h.os = ?")
-		args = append(args, filter.OS)
-	}
-	if filter.Architecture != "" {
-		conditions = append(conditions, "h.architecture = ?")
-		args = append(args, filter.Architecture)
-	}
-	if filter.Status != "" {
-		conditions = append(conditions, "h.status = ?")
-		args = append(args, filter.Status)
-	}
-	if len(filter.DeviceIDs) > 0 {
-		sqlParams := make([]string, len(filter.DeviceIDs))
-		for i, id := range filter.DeviceIDs {
-			sqlParams[i] = "?"
-			args = append(args, id)
-		}
-		conditions = append(conditions, "h.device_id IN ("+strings.Join(sqlParams, ",")+")")
-	}
-
-	query := baseQuery
-	if len(conditions) > 0 {
-		query += " WHERE " + strings.Join(conditions, " AND ")
-	}
-	query += " ORDER BY h.device_id"
-
-	// Count query for pagination metadata
-	countQuery := `SELECT COUNT(*) FROM (` + query + `) sub`
+	// Count query for pagination metadata. Without pagination the records returned
+	// are all that match, and are counted below.
 	var totalCount int64
-	countArgs := make([]interface{}, len(args))
-	copy(countArgs, args)
-	if err := b.db.QueryRowContext(ctx, countQuery, countArgs...).Scan(&totalCount); err != nil {
-		return nil, fmt.Errorf("failed to count fleet query results: %w", err)
+	if filter.paginated() {
+		countQuery := `SELECT COUNT(*) FROM (` + query + `) sub`
+		if err := db.QueryRowContext(ctx, countQuery, args...).Scan(&totalCount); err != nil {
+			return nil, fmt.Errorf("failed to count fleet query results: %w", err)
+		}
 	}
 
 	// Apply pagination. LIMIT/OFFSET are formatted as integers (%d) which is
@@ -151,12 +187,30 @@ func (b *SQLiteBackend) QueryFleet(ctx context.Context, filter *FleetFilter) (*F
 		query += fmt.Sprintf(" OFFSET %d", filter.Offset)
 	}
 
-	rows, err := b.db.QueryContext(ctx, query, args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute fleet query: %w", err)
 	}
 	defer rows.Close() //nolint:errcheck // rows.Close() error is non-actionable after row iteration completes
 
+	records, err := scanFleetRecords(rows, filter.WithoutDNA, logger)
+	if err != nil {
+		return nil, err
+	}
+	if !filter.paginated() {
+		totalCount = int64(len(records))
+	}
+
+	return &FleetQueryResult{
+		Records:    records,
+		TotalCount: totalCount,
+		Filter:     filter,
+	}, nil
+}
+
+// scanFleetRecords reads the rows of a fleet query. A record whose DNA cannot be
+// decoded is returned without DNA, and so is every record with withoutDNA.
+func scanFleetRecords(rows *sql.Rows, withoutDNA bool, logger logging.Logger) ([]*FleetRecord, error) {
 	var records []*FleetRecord
 	for rows.Next() {
 		var rec FleetRecord
@@ -172,19 +226,14 @@ func (b *SQLiteBackend) QueryFleet(ctx context.Context, filter *FleetFilter) (*F
 			&rec.Status,
 			&rec.Version,
 			&storedAt,
+			&rec.ContentHash,
 			&dnaJSON,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan fleet record: %w", err)
 		}
 		rec.StoredAt = storedAt
-
-		// Deserialize DNA from JSON
-		var dna commonpb.DNA
-		if err := json.Unmarshal([]byte(dnaJSON), &dna); err != nil {
-			b.logger.Warn("Failed to unmarshal DNA JSON for fleet record",
-				"device_id", rec.DeviceID, "error", err)
-		} else {
-			rec.DNA = &dna
+		if !withoutDNA {
+			rec.DNA = decodeFleetDNA(rec.DeviceID, dnaJSON, logger)
 		}
 
 		records = append(records, &rec)
@@ -193,17 +242,28 @@ func (b *SQLiteBackend) QueryFleet(ctx context.Context, filter *FleetFilter) (*F
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("fleet query row iteration error: %w", err)
 	}
+	return records, nil
+}
 
-	return &FleetQueryResult{
-		Records:    records,
-		TotalCount: totalCount,
-		Filter:     filter,
-	}, nil
+// decodeFleetDNA decodes the stored DNA of a device. A failure is logged and gives nil.
+func decodeFleetDNA(deviceID, dnaJSON string, logger logging.Logger) *commonpb.DNA {
+	var dna commonpb.DNA
+	if err := json.Unmarshal([]byte(dnaJSON), &dna); err != nil {
+		logger.Warn("Failed to unmarshal DNA JSON for fleet record",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil
+	}
+	return &dna
 }
 
 // ListAllDeviceIDs returns the device IDs of all stewards in storage.
 // Used during controller startup to warm the in-memory registry.
 func (m *Manager) ListAllDeviceIDs(ctx context.Context) ([]string, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.listAllDeviceIDs(ctx)
@@ -220,6 +280,10 @@ func (m *Manager) ListAllDeviceIDs(ctx context.Context) ([]string, error) {
 // real-state signal a readiness probe needs (Issue #2012). Used by
 // ControllerService.StorageReady and the blue/green cutover smoketest.
 func (m *Manager) Ping(ctx context.Context) error {
+	if err := m.calls.enter(); err != nil {
+		return err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.ping(ctx)
@@ -249,6 +313,10 @@ func (b *SQLiteBackend) ping(ctx context.Context) error {
 // in-memory index, which starts empty after a controller restart — so this is
 // the path LoadFromStorage must use to warm the steward registry on startup.
 func (m *Manager) GetLatestByDeviceID(ctx context.Context, deviceID string) (*DNARecord, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.GetLatestByDeviceID(ctx, deviceID)
@@ -267,6 +335,10 @@ func (m *Manager) GetLatestByDeviceID(ctx context.Context, deviceID string) (*DN
 // options may be nil; Limit, Offset, and TimeRange are applied when set.
 // The second return value is the total count of matching records before pagination.
 func (m *Manager) GetHistoryByDeviceID(ctx context.Context, deviceID string, options *QueryOptions) ([]*DNARecord, int64, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, 0, err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.GetHistoryByDeviceID(ctx, deviceID, options)
@@ -451,6 +523,10 @@ func scanLatestDNARecord(row *sql.Row, deviceID, errPrefix string) (*DNARecord, 
 // at registration time so tenant resolution is independent of dna_history
 // (Issue #3324).
 func (m *Manager) SetDeviceTenant(ctx context.Context, deviceID, tenantID string) error {
+	if err := m.calls.enter(); err != nil {
+		return err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.setDeviceTenant(ctx, deviceID, tenantID)
@@ -464,6 +540,10 @@ func (m *Manager) SetDeviceTenant(ctx context.Context, deviceID, tenantID string
 // GetDeviceTenant retrieves the authoritative tenant for a device from the
 // durable mapping. Returns found=false when no mapping exists for the device.
 func (m *Manager) GetDeviceTenant(ctx context.Context, deviceID string) (tenantID string, found bool, err error) {
+	if err := m.calls.enter(); err != nil {
+		return "", false, err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.getDeviceTenant(ctx, deviceID)
@@ -477,6 +557,10 @@ func (m *Manager) GetDeviceTenant(ctx context.Context, deviceID string) (tenantI
 // ListDeviceTenants returns all (deviceID → tenantID) pairs from the durable
 // mapping. Used by LoadFromStorage to warm the steward registry at startup.
 func (m *Manager) ListDeviceTenants(ctx context.Context) (map[string]string, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.listDeviceTenants(ctx)

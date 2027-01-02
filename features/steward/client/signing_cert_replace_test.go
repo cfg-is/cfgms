@@ -522,11 +522,16 @@ func newRedialClient(t *testing.T) (*TransportClient, *startCountingDataPlane, *
 // readmissionFetchRunning reports whether a goroutine started by
 // ReconnectReadmitted is alive.
 func readmissionFetchRunning() bool {
+	return goroutineIn("(*TransportClient).ReconnectReadmitted")
+}
+
+// goroutineIn reports whether a goroutine of this process has function on its stack.
+func goroutineIn(function string) bool {
 	buf := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(buf, true)
 		if n < len(buf) {
-			return strings.Contains(string(buf[:n]), "(*TransportClient).ReconnectReadmitted")
+			return strings.Contains(string(buf[:n]), function)
 		}
 		buf = make([]byte, 2*len(buf))
 	}

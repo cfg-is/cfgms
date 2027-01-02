@@ -43,14 +43,16 @@ func reviewProblems(reviews map[string]TableReview, schema map[string]schemaTabl
 	return problems
 }
 
+var verdictNames = map[Verdict]string{VerdictClosed: "closed", VerdictRisky: "risky", VerdictSafe: "safe"}
+
 func entryProblems(name string, review TableReview, table schemaTable) []string {
-	if review.Verdict != VerdictSafe {
-		if review.Reason == "" {
-			return []string{name + ": blocked without a reason"}
-		}
-		return nil
-	}
 	var problems []string
+	if review.Verdict != VerdictSafe && review.Reason == "" {
+		problems = append(problems, name+": "+verdictNames[review.Verdict]+" without a reason")
+	}
+	if review.Verdict == VerdictClosed {
+		return problems
+	}
 	covered := slices.Concat(review.NoName, review.NoRead, review.Accepted)
 	columns := map[string]bool{}
 	for _, c := range table.Columns {
@@ -90,7 +92,9 @@ func TestReviewProblems_FindsEachGap(t *testing.T) {
 		"unknown column": {func(m map[string]TableReview) {
 			m["uptime"] = TableReview{Verdict: VerdictSafe, NoName: []string{"ghost"}}
 		}, "uptime.ghost: no such column"},
-		"empty entry": {func(m map[string]TableReview) { m["uptime"] = TableReview{} }, "uptime: blocked without a reason"},
+		"empty entry":            {func(m map[string]TableReview) { m["uptime"] = TableReview{} }, "uptime: closed without a reason"},
+		"risky without a reason": {func(m map[string]TableReview) { m["uptime"] = TableReview{Verdict: VerdictRisky} }, "uptime: risky without a reason"},
+		"risky steering column":  {func(m map[string]TableReview) { m["registry"] = TableReview{Verdict: VerdictRisky, Reason: "x"} }, "registry.key: steering column without a decision"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -99,6 +103,75 @@ func TestReviewProblems_FindsEachGap(t *testing.T) {
 			assert.Equal(t, []string{tt.want}, reviewProblems(reviews, schema))
 		})
 	}
+}
+
+// platformProblems says where a platform entry is not as strict as the general one.
+func platformProblems(general, entry TableReview) []string {
+	var problems []string
+	if entry.Verdict > general.Verdict {
+		problems = append(problems, "more open verdict")
+	}
+	if entry.Verdict == VerdictClosed {
+		return problems
+	}
+	for _, c := range general.NoName {
+		if !slices.Contains(entry.NoName, c) {
+			problems = append(problems, c+" may be named")
+		}
+	}
+	for _, c := range general.NoRead {
+		if !slices.Contains(entry.NoRead, c) && !slices.Contains(entry.NoName, c) {
+			problems = append(problems, c+" may be read")
+		}
+	}
+	for _, c := range general.Number {
+		if !slices.Contains(entry.Number, c) && !slices.Contains(entry.NoName, c) {
+			problems = append(problems, c+" may be compared with a text")
+		}
+	}
+	for _, c := range entry.Accepted {
+		if !slices.Contains(general.Accepted, c) {
+			problems = append(problems, c+" is accepted")
+		}
+	}
+	return problems
+}
+
+func TestPlatformEntriesAreOnlyStricter(t *testing.T) {
+	assert.Less(t, VerdictClosed, VerdictRisky)
+	assert.Less(t, VerdictRisky, VerdictSafe)
+	for platform, reviews := range platformReviews {
+		for name, review := range reviews {
+			assert.Empty(t, platformProblems(tableReviews[name], review), "%s on %s", name, platform)
+		}
+	}
+	assert.Equal(t, []string{"more open verdict"}, platformProblems(TableReview{Verdict: VerdictRisky}, TableReview{Verdict: VerdictSafe}))
+	assert.Equal(t, []string{"pid may be compared with a text"},
+		platformProblems(TableReview{Verdict: VerdictSafe, Number: []string{"pid"}}, TableReview{Verdict: VerdictSafe}))
+	assert.Equal(t, []string{"path may be named"},
+		platformProblems(TableReview{Verdict: VerdictSafe, NoName: []string{"path"}}, TableReview{Verdict: VerdictRisky}))
+}
+
+func TestRiskyTables(t *testing.T) {
+	risky := RiskyTables()
+	assert.True(t, slices.IsSorted(risky))
+	assert.Contains(t, risky, "file")
+	assert.Contains(t, risky, "startup_items")
+	assert.Contains(t, SafeTables(), "startup_items")
+	assert.NotContains(t, risky, "curl")
+	assert.NotContains(t, risky, "programs")
+	assert.NotContains(t, risky, "uptime")
+
+	assert.Equal(t, []string{"darwin", "linux"}, RiskyOn("File"))
+	assert.Equal(t, []string{"windows"}, RiskyOn("startup_items"))
+	assert.Equal(t, []string{"linux"}, RiskyOn("groups"))
+	assert.Equal(t, []string{"darwin", "linux", "windows"}, RiskyOn("ycloud_instance_metadata"))
+	assert.Empty(t, RiskyOn("curl"))
+	assert.Empty(t, RiskyOn("no_such_table"))
+
+	assert.Equal(t, []string{"darwin", "linux", "windows"}, ExistsOn("File"))
+	assert.Equal(t, []string{"windows"}, ExistsOn("programs"))
+	assert.Empty(t, ExistsOn("no_such_table"))
 }
 
 func TestSchemaIsForThePinnedVersion(t *testing.T) {
@@ -131,9 +204,15 @@ func TestSets(t *testing.T) {
 	review.NoName[0] = "changed"
 	assert.Equal(t, []string{"include_remote"}, tableReviews["users"].NoName, "ReviewOf must return a copy")
 
+	review, ok = ReviewOf("linux", "processes")
+	require.True(t, ok)
+	require.Equal(t, []string{"pid"}, review.Number)
+	review.Number[0] = "changed"
+	assert.Equal(t, []string{"pid"}, tableReviews["processes"].Number, "ReviewOf must return a copy")
+
 	review, ok = ReviewOf("windows", "Startup_items")
 	require.True(t, ok)
-	assert.Equal(t, TableReview{Verdict: VerdictBlocked, Reason: reasonUserPath}, review)
+	assert.Equal(t, TableReview{Verdict: VerdictRisky, Reason: reasonUserPath}, review)
 
 	review, ok = ReviewOf("linux", "no_such_table")
 	assert.False(t, ok)
@@ -158,4 +237,25 @@ func TestCommandLineTables_CoverTheSchema(t *testing.T) {
 		assert.Equal(t, VerdictSafe, tableReviews[name].Verdict, name)
 		assert.False(t, tableReviews[name].Private, name)
 	}
+}
+
+// Every column that QueryColumns lists passes the check, and a safe table has one.
+func TestQueryColumns_PassTheCheck(t *testing.T) {
+	for _, platform := range []string{"darwin", "linux", "windows"} {
+		for _, table := range TablesForPlatform(platform) {
+			columns := QueryColumns(platform, table)
+			require.NotEmpty(t, columns, "%s on %s", table, platform)
+			for _, column := range columns {
+				_, err := CheckQuery(platform, []string{table}, "SELECT t."+column+" FROM "+table+" AS t")
+				assert.NoError(t, err, "%s.%s on %s", table, column, platform)
+			}
+		}
+	}
+	assert.NotContains(t, QueryColumns("windows", "processes"), "path")
+	assert.Contains(t, QueryColumns("linux", "processes"), "path")
+	assert.NotContains(t, QueryColumns("linux", "processes"), "pid_with_namespace")
+	assert.Empty(t, QueryColumns("linux", "file"), "risky")
+	assert.Empty(t, QueryColumns("linux", "curl"), "closed")
+	assert.Empty(t, QueryColumns("windows", "deb_packages"), "another platform")
+	assert.Empty(t, QueryColumns("linux", "no_such_table"))
 }

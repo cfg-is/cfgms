@@ -153,6 +153,32 @@ Change the plan when the code teaches you something; write the change down.
   `acceptance-checker`) on the slice. Tell them to find what is wrong, not to
   confirm that it is right. Fix what they find. Their verdict is advice to
   you; it is not evidence for anyone else.
+- **Check each new document sentence against the code.** Before you submit,
+  take each sentence that you added or changed in a document or a code comment
+  and that says what the program does. Open the code that proves it. If the
+  code says something else, or says it only in some cases, correct the
+  sentence. If you cannot prove it, take it out.
+- **Add no banned phrase.** The list is in
+  `.claude/agents/acceptance-reviewer.md` ("Banned-phrase scan on diff
+  additions"). `slice-submit` refuses an added line that holds one, also
+  inside a longer word or a test name. The refusal names the line and uses no
+  round. Two kinds of line pass: one that also holds `Deferred: tracked in
+  #<issue>`, and one that the same diff only moves. The reviewer also checks
+  that this issue is open and is a `story` or an `epic`.
+- **Claim check (a trial).** Skip this in [a private run](#a-private-run).
+  Add the number of your epic or fix issue and the slice number. When the sum
+  is odd, start one fresh Sonnet helper before you submit. Give it only the
+  claim file and the diff of the slice, not your view of them. Its task is to
+  prove wrong each sentence of the claim, each document or comment sentence
+  that the diff adds, and each criterion that the claim calls complete. It
+  returns one line for each: the sentence, true or false, and the `file:line`
+  that shows it. Repair what is false. When the sum is even, start no such
+  helper. A new round follows the same rule as the first. In both cases write
+  one line in `state.md` when you submit: `claim-check: slice <n> round <r>
+  odd|even, <checked> checked, <false> false`. The trial ends after 10 merged
+  slices of each kind. The tooling session then compares review rounds for each
+  slice and findings that can hurt. It takes this rule out when odd is not
+  better.
 - Run the suites that cover the files you changed, in the foreground.
 
 ## Findings to repair
@@ -163,7 +189,8 @@ A slice PR can merge with a PASS review that lists findings under `### Findings 
 - Orc gives you the list as `/fsm/context/orc-notes/<sha256>.md` when it wakes you. Read this copy first. Orc also writes `orc-repair-<PR>.md` in this epic's notes folder in `/memory/`; read every `orc-repair-*.md` of your epic at the start of each slice. The gate at the close reads GitHub, not these files.
 - Repair each item in your next slice, before you start new scope. Name the ids (`<PR>-<8 hex>`) in the slice PR body, one line each: what you changed and where.
 - Never drop an item, move it to a follow-up issue, or call it fixed without a change. If you find that an item is false, say why with the evidence in the slice PR body. The audit decides.
-- Before you write `done.md`, every id is repaired on a merged slice. List the ids in `done.md`. The epic audit checks each one on origin/main, and the epic does not close while one is open.
+- **A wording point is the one exception.** It is a finding only about the words of a doc or a code comment, where the words are less exact or less clear and cannot hurt. Make no slice for it: add one line to `/memory/areas/shared/memory/wording-points.md`, in the format at the top of that file, with the id `<PR>-<8 hex>` in the first field and the file as the finding names it. When a slice with real work changes that file anyway, repair it there and add no line. A finding about code, a test, or text that a program prints is never a wording point.
+- Before you write `done.md`, every other id is repaired on a merged slice. List the ids in `done.md`, and name each wording point "on the wording list". The epic audit checks each id, and the epic does not close while one is neither repaired nor on the list.
 
 ## Submit a slice
 
@@ -172,7 +199,16 @@ A slice PR can merge with a PASS review that lists findings under `### Findings 
    it is now". The supervisor reads your files; from git history it reads one
    fact, the base (below).
 2. Write the slice claim to a file (format below).
-3. Run the submit command and wait for it:
+3. Run `slice-check` in `/workspace`, with `timeout: 3300000`. It runs the
+   short checks of the validator. Fix what it names and run it again.
+   Exit 3 means that its time budget is over: run it again, it goes on from
+   there. It does not run the tests, the build or `security-gosec`. A
+   `timing-tests` finding is a test that fails on a slow Windows or macOS
+   runner: wait for an event, or poll with a limit of 30 seconds or more.
+   `slice-submit` sends nothing until it has passed for the files as they are
+   now. Use `slice-submit --unchecked "<why>"` only when a check is broken on
+   `origin/main` too, or its process was killed again on a second run.
+4. Run the submit command and wait for it:
 
    ```
    slice-submit --slice <n> --claim <file> --subject "<scope>: <what changed>" \
@@ -184,11 +220,12 @@ A slice PR can merge with a PASS review that lists findings under `### Findings 
    - Exit 1: refused, with the reason. A filter or the secret scan refused
      the files (`rejected.md` has the list), the request was wrong, or the
      workspace has no change. Fix it and submit again.
-   - Exit 2: nothing was sent. The arguments were wrong, a merge,
+   - Exit 2: nothing was sent, and no round is used. `slice-check` has not
+     passed for these files, the arguments were wrong, a merge,
      cherry-pick, revert or rebase is not finished, or a fetched
      `origin/main` is not merged into `HEAD`. Finish or merge, then submit.
    - Exit 3: no answer in time. Read `status.json` before you submit again.
-4. Update `state.md`.
+5. Update `state.md`.
 
 The command reads the base from git: `git merge-base HEAD origin/main` in
 `/workspace`. To catch up with `main`, run `git fetch origin main`, then
@@ -199,6 +236,21 @@ slice has merged, the event says the same: commit your work, fetch
 `origin/main`, merge it and commit the merge. `--builds-on <m>` names an earlier slice of yours that has not
 merged and that this one needs; the diff of this slice is then measured
 against slice `m`.
+
+When slice `m` gets one new round, the supervisor puts the slice that builds
+on it onto that round by itself: no round is used, and a note in your next turn
+says so. Your workspace does not hold that merge. When the two do not fit, or
+slice `m` gets a second new round, the slice goes to `STALE` and an event wakes
+you: do what it names, then submit.
+
+A slice can merge in a newer round than the one in your workspace. Then the
+`MERGED` event names the files that differ. Look at them before the next
+submit: a merge of `origin/main` does not take out what the newer round had
+taken out. `slice-submit` refuses a submit that would bring such lines back,
+uses no round and says what to run. Follow it, and keep your own changes in
+these files. When you moved that work to this slice on purpose, submit with
+`--brings-back "<why>"`. The answer names every file that comes back: read it,
+and take out what you did not mean.
 
 The supervisor then brings the snapshot onto current `main` (SYNC),
 validates the result once in a clean container, and publishes it as one pull request
@@ -224,7 +276,8 @@ no issue number, no `@name`, no link. The supervisor adds the reference.
 
 ## Advances
 <the epic success criteria this slice moves forward, quoted; say "completes"
-or "part of" for each>
+or "part of" for each. In a private run, never quote: name each criterion by
+its number and say in your own words what the slice does>
 
 ## What changed
 <behaviour first, then the main files>
@@ -250,9 +303,10 @@ you fixed on the way, tests and docs you added. Make this list from the diff.
 <your own runs and results; these are advisory>
 ```
 
-The claim is public once published. No secrets, no customer or business
-specifics, no exploit detail. Do not copy text from `/canon/` or `/memory/` into
-it; those repos are private.
+The claim is public once published (in [a private run](#a-private-run) it goes
+to the reviewer only). No secrets, no customer or business specifics, no
+exploit detail. Do not copy text from `/canon/` or `/memory/` into it; those
+repos are private.
 
 Claim only what the slice does. A claim the diff does not support is a failed
 review and a lost round.
@@ -290,6 +344,24 @@ Then work from the check names and conclusions of the pull request.
   Name the dependency under "Builds on".
 - **End your turn only when nothing useful is left to do** until a result
   arrives. Before you do, update `state.md`.
+
+### Wait once, not many times
+
+Each time you look again, you pay for your whole context. So do not wait with
+`sleep` and a second look. In this order:
+
+1. Do other work of your plan that does not need the result.
+2. Only a slice, a check, a review or a merge is left to wait for: end your
+   turn. The supervisor wakes you.
+3. You need a helper's result: start the helper in the foreground
+   (`run_in_background: false`). The call returns when the helper is done.
+   Start helpers that can run at the same time in one message.
+4. You need a test or another command: run it in the foreground, with a
+   `timeout` that fits it (up to 3300000 ms, 55 minutes).
+5. Something already runs in the background: wait for it with one
+   `owner-wait` command and `timeout: 3300000`. It returns when a log line
+   matches, a process ends, a local branch moves or a slice wants you, after
+   50 minutes at most. `owner-wait --help` has the arguments.
 
 ### How your turns end
 
@@ -368,7 +440,9 @@ a test that lies, why an obvious approach fails, how two parts really connect.
 - One note, one file, in `/memory/areas/<area>/memory/`. Just write the file.
   A host script saves it; there is no git step.
 - Never edit or delete another agent's note. If it is wrong, write a new note
-  that names it in `replaces`.
+  that names it in `replaces`. The one shared list is
+  `/memory/areas/shared/memory/wording-points.md`: you may add your own lines to
+  it, and you never change a line of another agent.
 - Start each note with: `area`, `author` (`owner/<epic>`), `date`, `commit`
   (the code commit it is true for), `replaces`, `expires`.
 - **No secrets. Ever.** Not tokens, not keys, not passwords, not the content
@@ -405,13 +479,23 @@ You are in a private run when line 1 of the body in `/fsm/context/spec.md`
 is private. Your pull requests are not: they are plain public pull requests,
 and the supervisor publishes them as for any epic.
 
-**What is public.** The slice title and claim, the pull request body, every
-round comment, every commit message, the branch name, and every added line of
-your diff: code comments, test names, string literals, file names, docs. The
-supervisor checks each one against the item and refuses a match.
+**What is public.** Every added line of your diff: code comments, test names,
+string literals, docs, and the name of every file and folder. The supervisor
+writes the pull request title and body, the round comments and the commit
+messages itself, in a fixed form: the changed folders, the count of files and
+the validation result. Your subject and claim go to the reviewer only.
 
-**How you write.** Say what the code does, in plain words: "keep the value
-after a restart", "reject an empty name". Never name the weakness, the attack,
+The supervisor checks your subject, your claim and every added line for words
+of the item. The check knows words, not meaning. A name or a comment that
+passes it can still tell what the item is about, and the reviewer then fails
+the slice. So judge the meaning yourself before each submit.
+
+**How you write.** Say what the code does now, in plain words: "keep the value
+after a restart", "reject an empty name". Never say what the code did before
+or what is still open: no "until now", no "previously", no "not in this
+slice". Name a new file or test after the component and its normal behaviour,
+for example `cache_lifecycle_test.go`, also when `spec.md` gives another name.
+Never name the weakness, the attack,
 the item, its title or its ID. Do not copy words of `spec.md`, `/canon/` or
 `/memory/` into a public text. Avoid words that name an attack or a weakness
 (for example attack, bypass, leak, forge, injection, unauthorized, escalate,
@@ -425,7 +509,7 @@ is private and may hold the matching term: copy none of it into a public text.
 
 | Reason | What it means | What you do |
 |---|---|---|
-| `public_text_refused` | A text or an added line matched the item. | Write it again in plainer words and submit again. Up to 5 such submits for each slice cost no round; after that a refusal costs one. |
+| `public_text_refused` | A text or an added line matched the item, or a line tells of earlier behaviour or of what is still open. | Write it again in plainer words and submit again. Up to 5 such submits for each slice cost no round; after that a refusal costs one. |
 | `diff_unreadable` | The check could not read a file of the slice. `rejected.md` names it. | Change or remove that file. A text file must be UTF-8, UTF-16 or Latin-1. |
 | `guard_unavailable` | The check could not run on the host. Your words are not at fault. | Do not reword. Write it in `state.md`, work on what does not depend on it, and wait for a person. After a person repairs the run, submit the same tree again: it is a new round. |
 
@@ -444,7 +528,7 @@ your next round, or in your next slice when the slice has merged. Say in the
 slice text only what the code does now; name no finding and no such file. If
 you find that a finding is false, write why in your epic's notes folder, never
 in a public text. Before you write `done.md`, every finding is repaired on a
-merged slice.
+merged slice, also a wording point: never put one on the shared wording list.
 
 **Follow-ups stay private.** Write them in `/fsm/out/followups.json` as usual.
 The supervisor files each one as a private draft. Never copy a follow-up's

@@ -277,7 +277,8 @@ func (m *Manager) loadDefaultRoles(ctx context.Context) error {
 //
 // The tenant is new, so what the stores hold under its ID was left by a deleted tenant
 // and does not come back: its query sets are removed, and each default role is stored
-// whole, with the query set of its template (StoreBulkRoles would keep the stored one).
+// whole, with the query set and the query limit of its template (StoreBulkRoles would keep
+// the stored ones).
 func (m *Manager) CreateTenantDefaultRoles(ctx context.Context, tenantID string) error {
 	// Controller-wide work: the caller was authorized for the new tenant, which is not
 	// the caller's own.
@@ -729,9 +730,14 @@ func (m *Manager) GetRolePermissions(ctx context.Context, roleID string) ([]*com
 }
 
 // Subject Store Methods
+
+// CreateSubject creates a subject. It gets no own query set, whatever the caller
+// names: SetSubjectQuerySet is the one way to give one.
 func (m *Manager) CreateSubject(ctx context.Context, subject *common.Subject) error {
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
+
+	subject.QuerySetId = ""
 
 	// Write-through: persist to both ephemeral and persistent storage
 	if err := m.store.CreateSubject(ctx, subject); err != nil {
@@ -758,7 +764,8 @@ func (m *Manager) ListSubjects(ctx context.Context, tenantID string, subjectType
 	return m.store.ListSubjects(ctx, tenantID, subjectType)
 }
 
-// UpdateSubject replaces a subject in memory and in the durable store.
+// UpdateSubject replaces a subject in memory and in the durable store. The own query
+// set stays as it is, whatever the caller names.
 func (m *Manager) UpdateSubject(ctx context.Context, subject *common.Subject) error {
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
@@ -767,6 +774,7 @@ func (m *Manager) UpdateSubject(ctx context.Context, subject *common.Subject) er
 	if err != nil {
 		return err
 	}
+	subject.QuerySetId = previous.QuerySetId
 	if err := m.store.UpdateSubject(ctx, subject); err != nil {
 		return err
 	}

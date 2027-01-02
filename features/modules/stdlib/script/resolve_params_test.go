@@ -356,3 +356,67 @@ func TestResolveParams_AllowedValuesHigherPriorityRejectedDoesNotFallThrough(t *
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "rm-rf-secret")
 }
+
+// Issue #7477: a parameter without a runtime value is refused when the DNA or the tags that
+// decide its value cannot be read for the device. It is never given its default, and never
+// the incomplete list of tags.
+func TestResolveDeviceParams(t *testing.T) {
+	fromPath := ScriptParameter{Name: "p", Type: "string", DNAPath: "device.os", Default: "fallback"}
+	fromTags := ScriptParameter{Name: "p", Type: "string", DNAPath: "tags", Default: "fallback"}
+	noDefault := ScriptParameter{Name: "p", Type: "string", DNAPath: "tags"}
+	plain := ScriptParameter{Name: "p", Type: "string", Default: "fallback"}
+	bound := map[string]string{"p": "device.admin_os"}
+	boundToTags := map[string]string{"p": "tags"}
+	given := map[string]string{"p": "given"}
+
+	unread := DeviceDNA{Unread: true}
+	tagsUnread := DeviceDNA{TagsUnread: true}
+	tagsUnreadWithDNA := DeviceDNA{TagsUnread: true, Attributes: map[string]string{
+		"tags": "from-dna", "device.os": "linux", "device.admin_os": "admin-linux"}}
+	for _, tc := range []struct {
+		name     string
+		param    ScriptParameter
+		bindings map[string]string
+		runtime  map[string]string
+		device   DeviceDNA
+		want     string
+		refused  string // the source the error names; empty: want is the value
+	}{
+		{"unread with a dna_path", fromPath, nil, nil, unread, "", "DNA"},
+		{"unread with an admin binding", plain, bound, nil, unread, "", "DNA"},
+		{"unread and the controller tags known", fromTags, nil, nil,
+			DeviceDNA{Unread: true, Attributes: map[string]string{"tags": "from-controller"}}, "", "DNA"},
+		{"unread with a runtime value", fromPath, bound, given, unread, "given", ""},
+		{"unread without a DNA source", plain, nil, nil, unread, "fallback", ""},
+		{"read and the key absent", fromPath, bound, nil, DeviceDNA{}, "fallback", ""},
+
+		{"tags unread with a dna_path on tags", fromTags, nil, nil, tagsUnread, "", "tags"},
+		{"tags unread and no default", noDefault, nil, nil, tagsUnread, "", "tags"},
+		{"tags unread with an admin binding on tags", plain, boundToTags, nil, tagsUnread, "", "tags"},
+		{"tags unread and tags in the DNA", fromTags, nil, nil, tagsUnreadWithDNA, "", "tags"},
+		{"tags unread and the admin binding on tags wins over a known path", fromPath, boundToTags, nil, tagsUnreadWithDNA, "", "tags"},
+		{"tags unread and the admin path absent before tags", fromTags, bound, nil, tagsUnread, "", "tags"},
+		{"tags unread and the admin path known before tags", fromTags, bound, nil, tagsUnreadWithDNA, "admin-linux", ""},
+		{"tags unread with a runtime value", fromTags, boundToTags, given, tagsUnread, "given", ""},
+		{"tags unread and another known path", fromPath, nil, nil, tagsUnreadWithDNA, "linux", ""},
+		{"tags unread and another absent path", fromPath, nil, nil, tagsUnread, "fallback", ""},
+		{"tags unread without a DNA source", plain, nil, nil, tagsUnread, "fallback", ""},
+		{"DNA and tags unread", fromTags, nil, nil, DeviceDNA{Unread: true, TagsUnread: true}, "", "DNA"},
+		{"tags read", fromTags, nil, nil, DeviceDNA{Attributes: map[string]string{"tags": "a,b"}}, "a,b", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := &ScriptMetadata{Parameters: []ScriptParameter{tc.param}}
+
+			resolved, err := ResolveDeviceParams(meta, tc.bindings, tc.runtime, tc.device)
+
+			if tc.refused != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), `parameter "p" takes its value from the `+tc.refused+` of the device`)
+				assert.Nil(t, resolved)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{"p": tc.want}, resolved)
+		})
+	}
+}

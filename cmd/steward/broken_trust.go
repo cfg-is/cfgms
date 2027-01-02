@@ -144,17 +144,31 @@ func clearBrokenTrustReason() {
 // old identity (marker first, as registerAsClone). A failed key step leaves the
 // marker in place so the next attempt resumes the same fallback.
 func beginBrokenTrust(ctx context.Context, dir, cloneOf string, ks identity.KeyStore) error {
-	if err := saveCloneMarkerDetail(dir, cloneMarker{CloneOf: cloneOf, Reason: cloneReasonBrokenTrust, Rekey: true}); err != nil {
+	m := brokenTrustMarker(dir, cloneOf)
+	if err := saveCloneMarkerDetail(dir, m); err != nil {
 		return err
 	}
-	return completeBrokenTrustRekey(ctx, dir, cloneOf, ks)
+	return completeBrokenTrustRekey(ctx, dir, m, ks)
+}
+
+// brokenTrustMarker is the marker of a fallback whose re-key is still to do. It
+// carries the controller root that is still readable in dir.
+func brokenTrustMarker(dir, cloneOf string) cloneMarker {
+	return withPinnedRoot(dir, cloneMarker{CloneOf: cloneOf, Reason: cloneReasonBrokenTrust, Rekey: true})
 }
 
 // completeBrokenTrustRekey regenerates the device key, discards the identity and
 // registration state of the old device and records that the re-key is done.
-func completeBrokenTrustRekey(ctx context.Context, dir, cloneOf string, ks identity.KeyStore) error {
+func completeBrokenTrustRekey(ctx context.Context, dir string, m cloneMarker, ks identity.KeyStore) error {
 	if ks == nil {
 		return errors.New("broken trust: no device key store to re-key")
+	}
+	if rooted := withPinnedRoot(dir, m); rooted != m {
+		// Saved before the key changes: the identity it was read from is removed next.
+		m = rooted
+		if err := saveCloneMarkerDetail(dir, m); err != nil {
+			return err
+		}
 	}
 	if _, _, err := ks.Regenerate(ctx); err != nil {
 		return fmt.Errorf("regenerate device key: %w", err)
@@ -164,7 +178,8 @@ func completeBrokenTrustRekey(ctx context.Context, dir, cloneOf string, ks ident
 	}
 	clearReadmissionState(dir)
 	_ = clearPendingState(dir)
-	return saveCloneMarkerDetail(dir, cloneMarker{CloneOf: cloneOf, Reason: cloneReasonBrokenTrust})
+	m.Rekey = false
+	return saveCloneMarkerDetail(dir, m)
 }
 
 // connectParams are the registerAndConnect inputs the fallback passes along.
@@ -215,7 +230,7 @@ func resumeBrokenTrust(ctx context.Context, c connectParams, m *cloneMarker) (*c
 		if c.token == "" {
 			return nil, errNoRegistrationToken
 		}
-		if err := completeBrokenTrustRekey(ctx, c.certStoreDir, m.CloneOf, c.ks); err != nil {
+		if err := completeBrokenTrustRekey(ctx, c.certStoreDir, *m, c.ks); err != nil {
 			return nil, err
 		}
 	}
@@ -263,7 +278,7 @@ func (b *brokenTrustRestart) onDeviceKeyUnusable() {
 		return
 	}
 	cloneOf := recoverOldStewardID(b.dir)
-	if err := saveCloneMarkerDetail(b.dir, cloneMarker{CloneOf: cloneOf, Reason: cloneReasonBrokenTrust, Rekey: true}); err != nil {
+	if err := saveCloneMarkerDetail(b.dir, brokenTrustMarker(b.dir, cloneOf)); err != nil {
 		b.logger.Error("Broken-trust marker could not be saved",
 			"operation", "broken_trust", "error", logging.SanitizeLogValue(err.Error()))
 		return

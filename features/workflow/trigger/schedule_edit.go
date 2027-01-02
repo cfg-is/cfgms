@@ -79,12 +79,14 @@ func (cs *CronScheduler) lastDue(scheduled *scheduledTrigger, from, end time.Tim
 // replacesArmed reports whether the scheduler puts next in place of old itself, so that old
 // is not unregistered first and its due time is kept: both are active schedules of one
 // trigger, which was not inactive in between, nor deleted and created again under its ID (a
-// store can round the time it was created).
+// store can round the time it was created). A schedule that error_handling stopped leaves no
+// due time: none runs that came while it was stopped. A node that takes over the stop and the
+// change that lifts it at once sees only the change, as with two changes of the schedule (above).
 func replacesArmed(old, next *Trigger) bool {
 	return old.CreatedAt.Sub(next.CreatedAt).Abs() < time.Millisecond &&
 		old.Type == TriggerTypeSchedule && next.Type == TriggerTypeSchedule &&
 		old.Status == TriggerStatusActive && next.Status == TriggerStatusActive &&
-		old.LastDisabledAt.Equal(next.LastDisabledAt)
+		old.LastDisabledAt.Equal(next.LastDisabledAt) && !old.scheduleStopped()
 }
 
 // unregisterForLocked unregisters old, which next takes the place of, unless the scheduler
@@ -136,12 +138,13 @@ func sameTime(a, b *time.Time) bool {
 }
 
 // carryScheduledAt keeps next's server-set ScheduledAt from existing, and records it now
-// (next.UpdatedAt) when the update changes when the trigger is due; zero without a schedule.
+// (next.UpdatedAt) when the change is to when the trigger is due, or starts a schedule again
+// that error_handling stopped; zero without a schedule.
 func carryScheduledAt(next, existing *Trigger) {
 	switch {
 	case next.Schedule == nil:
 		next.ScheduledAt = time.Time{}
-	case sameTimes(next.Schedule, existing.Schedule):
+	case sameTimes(next.Schedule, existing.Schedule) && !existing.scheduleStopped():
 		next.ScheduledAt = existing.ScheduledAt
 	default:
 		next.ScheduledAt = next.UpdatedAt.UTC()

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ type signingCertNode struct {
 
 type signingCertCluster struct {
 	storage     *storageinterfaces.StorageManager
+	dataDir     string
 	revocations *revocationFaultStore
 	first       signingCertNode
 	second      signingCertNode
@@ -42,12 +44,11 @@ type signingCertCluster struct {
 
 func newSigningCertCluster(t *testing.T) *signingCertCluster {
 	t.Helper()
-	setTestSecretsEnv(t)
 	fileStore, err := cert.NewFileRevocationStore(t.TempDir())
 	require.NoError(t, err)
 	revocations := &revocationFaultStore{RevocationStore: fileStore}
 
-	c := &signingCertCluster{storage: pkgtesting.SetupTestStorage(t), revocations: revocations}
+	c := &signingCertCluster{storage: pkgtesting.SetupTestStorage(t), dataDir: t.TempDir(), revocations: revocations}
 	c.first = c.startNode(t, clusterNodeCertManager(t, revocations))
 	c.second = c.startNode(t, clusterNodeCertManager(t, revocations))
 	seedTenantTree(t, c.first.server)
@@ -67,7 +68,7 @@ func clusterNodeCertManager(t *testing.T, revocations certinterfaces.RevocationS
 // certMgr, it is that node started again.
 func (c *signingCertCluster) startNode(t *testing.T, certMgr *cert.Manager) signingCertNode {
 	t.Helper()
-	return signingCertNode{server: newCertTestServer(t, c.storage, certMgr), certMgr: certMgr}
+	return signingCertNode{server: newCertTestServer(t, c.storage, certMgr, c.dataDir), certMgr: certMgr}
 }
 
 // roster returns the serials of authorized_x509_signers in the manifest n serves.
@@ -210,14 +211,13 @@ func TestSigningCertificateRecords_UnrecordedCertificatesAreRecordedAtStart(t *t
 
 func issueExpiredRosterCert(t *testing.T, certMgr *cert.Manager, accountID string) string {
 	t.Helper()
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "roster-signer", ValidityDays: -1, KeySize: 2048, ClientID: accountID,
+	issued := issueTestOperatorCert(t, certMgr, &cert.ClientCertConfig{
+		CommonName: "roster-signer", ValidityDays: -1, ClientID: accountID,
 		TemplateModifier: func(template *x509.Certificate) {
 			template.NotBefore = template.NotAfter.Add(-time.Hour)
 			boundSigningMarker(accountID)(template)
 		},
 	})
-	require.NoError(t, err)
 	return issued.SerialNumber
 }
 
@@ -299,37 +299,129 @@ func (s *revocationFaultStore) Revoke(ctx context.Context, entry certinterfaces.
 	return s.RevocationStore.Revoke(ctx, entry)
 }
 
-// recordFaultStore is a real secret store that fails for payload-signing certificate records only.
+// recordFaultStore is a real secret store that fails for certificate records only: the
+// payload-signing records, the steward records and the entries on stewards' current certificates.
+// A call whose context has ended fails, as it does on a database.
 type recordFaultStore struct {
 	secretsif.SecretStore
-	// onStore, when set, runs before a record write fails.
+	// onStore, when set, runs before a payload-signing or steward record write fails.
 	onStore func()
+	// prefixes, when set, are the only key prefixes that fail.
+	prefixes []string
+	// writesOnly lets reads and lists through.
+	writesOnly bool
+	// failures, when positive, is how many calls fail before the store works again.
+	failures int
+	// beforeSwap, when set, runs once, before the next compare-and-swap.
+	beforeSwap func()
+	// beforeStore and afterStore, when set, run once, before and after the next record write.
+	beforeStore, afterStore func()
+	// beforeList and afterList, when set, run once, before and after the next listing.
+	beforeList, afterList func()
+	// beforeEntryRead, when set, runs before each read of an entry on a current certificate.
+	beforeEntryRead func()
+}
+
+// runOnce clears a hook and runs it.
+func runOnce(hook *func()) {
+	if run := *hook; run != nil {
+		*hook = nil
+		run()
+	}
 }
 
 var errRecordFault = errors.New("record storage unavailable")
 
+func (s *recordFaultStore) fails(key string) bool {
+	prefixes := s.prefixes
+	if prefixes == nil {
+		prefixes = []string{signingCertificateKeyPrefix, stewardCertificateKeyPrefix, currentStewardCertificateKeyPrefix}
+	}
+	if !slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(key, prefix) }) {
+		return false
+	}
+	if s.failures == 0 {
+		return true
+	}
+	s.failures--
+	if s.failures == 0 {
+		s.prefixes = []string{}
+	}
+	return true
+}
+
+func (s *recordFaultStore) failsRead(key string) bool { return !s.writesOnly && s.fails(key) }
+
 func (s *recordFaultStore) StoreSecret(ctx context.Context, req *secretsif.SecretRequest) error {
-	if strings.HasPrefix(req.Key, signingCertificateKeyPrefix) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.fails(req.Key) {
 		if s.onStore != nil {
 			s.onStore()
 		}
 		return errRecordFault
 	}
-	return s.SecretStore.StoreSecret(ctx, req)
+	runOnce(&s.beforeStore)
+	err := s.SecretStore.StoreSecret(ctx, req)
+	runOnce(&s.afterStore)
+	return err
+}
+
+func (s *recordFaultStore) CompareAndSwapSecret(ctx context.Context, key string, version int, req *secretsif.SecretRequest) (int, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	if s.fails(req.Key) {
+		return 0, false, errRecordFault
+	}
+	runOnce(&s.beforeSwap)
+	return s.SecretStore.CompareAndSwapSecret(ctx, key, version, req)
 }
 
 func (s *recordFaultStore) GetSecret(ctx context.Context, key string) (*secretsif.Secret, error) {
-	if strings.Contains(key, signingCertificateKeyPrefix) {
+	if s.failsRead(key[strings.LastIndex(key, "/")+1:]) {
 		return nil, errRecordFault
 	}
 	return s.SecretStore.GetSecret(ctx, key)
 }
 
-func (s *recordFaultStore) ListSecrets(ctx context.Context, filter *secretsif.SecretFilter) ([]*secretsif.SecretMetadata, error) {
-	if filter.KeyPrefix == signingCertificateKeyPrefix {
+func (s *recordFaultStore) GetTenantSecret(ctx context.Context, tenantID, key string) (*secretsif.Secret, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.beforeEntryRead != nil && strings.HasPrefix(key, currentStewardCertificateKeyPrefix) {
+		s.beforeEntryRead()
+	}
+	if s.failsRead(key) {
 		return nil, errRecordFault
 	}
-	return s.SecretStore.ListSecrets(ctx, filter)
+	direct, ok := s.SecretStore.(secretsif.TenantSecretAccessor)
+	if !ok {
+		return nil, errors.New("the wrapped store has no tenant access")
+	}
+	return direct.GetTenantSecret(ctx, tenantID, key)
+}
+
+func (s *recordFaultStore) DeleteTenantSecret(ctx context.Context, tenantID, key string) error {
+	direct, ok := s.SecretStore.(secretsif.TenantSecretAccessor)
+	if !ok {
+		return errors.New("the wrapped store has no tenant access")
+	}
+	return direct.DeleteTenantSecret(ctx, tenantID, key)
+}
+
+func (s *recordFaultStore) ListSecrets(ctx context.Context, filter *secretsif.SecretFilter) ([]*secretsif.SecretMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	runOnce(&s.beforeList)
+	if s.failsRead(filter.KeyPrefix) {
+		return nil, errRecordFault
+	}
+	metas, err := s.SecretStore.ListSecrets(ctx, filter)
+	runOnce(&s.afterList)
+	return metas, err
 }
 
 // failRecords makes every read and write of a record fail on n.

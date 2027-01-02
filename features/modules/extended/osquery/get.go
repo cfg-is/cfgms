@@ -121,7 +121,14 @@ const (
 	// system_info.hostname is included unconditionally: every stdlib module.yaml
 	// declares it as a required full-os-device field that must be present even
 	// before a hostname module resource is configured (Issue #3319/#3358).
-	queryOS = `SELECT
+	queryOS = osColumns + osTables
+
+	// queryOSWindows is queryOS with the update revision, which the version of osquery
+	// does not have. Only the Windows table has the column.
+	queryOSWindows = osColumns + `
+		os_version.revision,` + osTables
+
+	osColumns = `SELECT
 		os_version.name AS os,
 		os_version.version,
 		os_version.major,
@@ -131,7 +138,9 @@ const (
 		os_version.platform,
 		os_version.platform_like,
 		os_version.codename,
-		os_version.arch,
+		os_version.arch,`
+
+	osTables = `
 		system_info.hostname
 	FROM os_version, system_info LIMIT 1`
 
@@ -151,12 +160,23 @@ const (
 	FROM system_info LIMIT 1`
 )
 
-// kindToQuery maps each curated host:* fact kind to its SQL query.
+// kindToQuery maps each curated host:* fact kind to its SQL query. factQuery gives the
+// one for a platform.
 var kindToQuery = map[string]string{
 	"host:cpu":    queryCPU,
 	"host:memory": queryMemory,
 	"host:os":     queryOS,
 	"host:bios":   queryBIOS,
+}
+
+// factQuery returns the SQL query of a fact kind on a platform, a GOOS value, and
+// whether the kind exists.
+func factQuery(platform, kind string) (string, bool) {
+	if platform == "windows" && kind == "host:os" {
+		return queryOSWindows, true
+	}
+	sql, ok := kindToQuery[kind]
+	return sql, ok
 }
 
 // getHostFact runs the query for kind and returns a stable, non-ephemeral
@@ -169,7 +189,7 @@ var kindToQuery = map[string]string{
 // osquery means collection failed; an error is returned and no (even empty)
 // ConfigState is emitted. All-empty rows also fail closed.
 func getHostFact(ctx context.Context, runner *Runner, kind string) (modules.ConfigState, error) {
-	sql, ok := kindToQuery[kind]
+	sql, ok := factQuery(runtime.GOOS, kind)
 	if !ok {
 		return nil, fmt.Errorf("osquery: unsupported fact kind %q", kind)
 	}

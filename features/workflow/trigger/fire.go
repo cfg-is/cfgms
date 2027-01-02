@@ -218,6 +218,8 @@ type FireRecord struct {
 	// not verify and which called workflows to publish first. The pinned version is held
 	// by the trigger's tenant, whose callers read the record.
 	Publication *workflow.PublicationState `json:"publication,omitempty"`
+	// decidedOn is UpdatedAt of the trigger the fire was decided on. It is not stored.
+	decidedOn time.Time
 }
 
 // MaxRunsPerHistoryEntry caps the runs one history entry keeps.
@@ -331,6 +333,8 @@ var firerLogger = logging.ForModule("workflow.trigger.fire").WithField("componen
 // a *FireRefusedError; a refusal of a run-now caller (FireRefusal.Caller) returns a
 // forbidden *SetupError and is audited without being stored on the trigger. The tenants
 // and the version come only from the plan, never from data or the trigger's variables.
+// A due time of a schedule that error_handling stopped is no fire: errScheduleStopped, with
+// nothing recorded.
 func (f *Firer) Fire(ctx context.Context, trig *Trigger, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
 	if trig == nil {
 		return nil, &FireRefusedError{Reason: FireReasonAuthorizationUnavailable}
@@ -346,6 +350,9 @@ func (f *Firer) Fire(ctx context.Context, trig *Trigger, data map[string]interfa
 		c := *trig
 		f.recordRefusal(ctx, &c, nil, &FireRefusal{Reason: FireReasonAuthorizationUnavailable})
 		return nil, &FireRefusedError{Reason: FireReasonAuthorizationUnavailable}
+	}
+	if cur.scheduleStopped() && fireKind(ctx, cur) == string(TriggerTypeSchedule) {
+		return nil, errScheduleStopped
 	}
 	plan, refusal := f.authorize(ctx, cur)
 	if refusal != nil && refusal.Caller {
@@ -648,6 +655,7 @@ func (f *Firer) recordRefusal(ctx context.Context, trig *Trigger, plan *FirePlan
 func (f *Firer) record(ctx context.Context, trig *Trigger, rec FireRecord, stop *StopRecord) {
 	rec.RunNowBy = runNowCaller(ctx)
 	rec.Kind = fireKind(ctx, trig)
+	rec.decidedOn = trig.UpdatedAt
 	if f.Recorder != nil {
 		if err := f.Recorder.RecordTriggerFire(ctx, trig.ID, rec, stop); err != nil {
 			firerLogger.Warn("Trigger fire could not be recorded on the trigger",
@@ -703,7 +711,7 @@ func (tm *TriggerManagerImpl) dropLocalTrigger(ctx context.Context, triggerID st
 
 // fireRecordAttempts bounds the read-modify-write retries of RecordTriggerFire when the
 // stored record changes between its read and its conditional write.
-const fireRecordAttempts = 3
+const fireRecordAttempts = 10
 
 // RecordTriggerFire stores rec as the trigger's last fire, as a read-modify-write of the
 // stored record: it re-reads the record, sets only LastFire (and, for a stop, Stopped
@@ -732,9 +740,13 @@ func (tm *TriggerManagerImpl) RecordTriggerFire(ctx context.Context, triggerID s
 		defer tm.mutex.Unlock()
 		return tm.recordFireInMemoryLocked(ctx, triggerID, rec, stop)
 	}
-	_, _, err := tm.updateStoredState(ctx, store, updater, triggerID, func(stored *Trigger) (bool, bool) {
+	written, _, err := tm.updateStoredState(ctx, store, updater, triggerID, func(stored *Trigger) (bool, bool) {
 		return true, applyFireRecord(stored, rec, stop)
 	})
+	if written != nil && written.scheduleStopped() && written.ScheduleFailures.StoppedAt.Equal(rec.At) {
+		tm.logger.WarnCtx(ctx, "Schedule stopped by its error handling",
+			"trigger_id", logging.RedactedID(triggerID), "failures_in_a_row", written.ScheduleFailures.Count)
+	}
 	if errors.Is(err, errStoredStateChanged) {
 		return fmt.Errorf("trigger changed while its fire was recorded; fire record dropped")
 	}
@@ -794,18 +806,26 @@ func writeTriggerState(ctx context.Context, store business.TriggerStore, updater
 	if err != nil {
 		return nil, false, false, err
 	}
-	newUpdatedAt := time.Time{}
-	if stopping {
+	expected, newUpdatedAt := business.TriggerVersion{UpdatedAt: record.UpdatedAt}, time.Time{}
+	switch {
+	case stopping:
 		newUpdatedAt = stored.UpdatedAt
+	case stored.Type == TriggerTypeSchedule:
+		// Another fire record can have counted a failure or stopped the schedule since the
+		// read, which updated_at does not show. The other types keep no such state, and can
+		// fire too often to compare what each fire wrote.
+		expected.ConfigPayload = record.ConfigPayload
 	}
-	written, err := updater.UpdateTriggerState(ctx, record.ID, record.UpdatedAt, string(stored.Status), payload, newUpdatedAt)
+	written, err := updater.UpdateTriggerState(ctx, record.ID, expected, string(stored.Status), payload, newUpdatedAt)
 	return stored, stopping, written, err
 }
 
-// applyFireRecord sets rec, and a stop when it still applies, on stored. It reports
-// whether the trigger is being stopped.
+// applyFireRecord sets rec, the failures in a row with it (countScheduledStart), and a stop
+// when it still applies, on stored. It reports whether the trigger is being stopped.
 func applyFireRecord(stored *Trigger, rec FireRecord, stop *StopRecord) bool {
+	countScheduledStart(stored, rec)
 	last := rec
+	last.decidedOn = time.Time{}
 	last.Since = last.At
 	if prev := stored.LastFire; prev != nil && prev.Outcome == rec.Outcome && prev.Reason == rec.Reason && !prev.Since.IsZero() {
 		last.Since = prev.Since
@@ -901,13 +921,14 @@ func (tm *TriggerManagerImpl) mirrorFireRecordLocked(ctx context.Context, trigge
 	next := *existing
 	next.LastFire = stored.LastFire
 	next.RecentFires = stored.RecentFires
+	next.ScheduleFailures = stored.ScheduleFailures
 	if stopping {
 		next.Stopped, next.Status = stored.Stopped, stored.Status
 		next.LastDisabledAt = stored.LastDisabledAt
 	}
 	tm.triggers[triggerID] = &next
 	if next.Status != existing.Status {
-		tm.syncHandlerForStatus(ctx, &next, existing.Status, next.Status)
+		tm.syncHandlerForStatus(ctx, existing, &next)
 	}
 }
 
@@ -935,7 +956,7 @@ func (tm *TriggerManagerImpl) applyInMemoryLocked(ctx context.Context, triggerID
 	}
 	tm.triggers[triggerID] = &next
 	if stopping {
-		tm.syncHandlerForStatus(ctx, &next, existing.Status, next.Status)
+		tm.syncHandlerForStatus(ctx, existing, &next)
 	}
 	return &next, stopping
 }

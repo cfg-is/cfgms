@@ -76,8 +76,9 @@ definition with `legacy-token-removed`, and a steward without a stored identity
 refuses it
 ([floor-installed service definitions](../architecture/steward-operating-model.md#floor-installed-service-definitions)).
 
-For a new install, use `cfgms-steward install --regtoken-file PATH` with the
-required platform access controls and configured trust. Do not reinstall a
+For a new install, follow the
+[fleet walkthrough](../deployment/fleet/walkthrough.md#phase-4--upload-installer-artifacts-and-register-remote-stewards),
+which names the files and flags that the install needs. Do not reinstall a
 working identity merely to trigger a retry. A service restart can retry a
 connection but does not resolve an invalid credential, unapproved refresh or
 changed trust anchor.

@@ -515,6 +515,26 @@ type WorkflowExecution struct {
 	// (retryTerminalSave).
 	terminalRetry atomic.Bool `json:"-"`
 
+	// gates are the approvals that can start steps of this run. gateMu is held while a gate
+	// is stored and while a cancel closes them, so neither misses the other. waitsFor is the
+	// last of them the run began to wait for; a reader takes it without the lock.
+	gateMu   sync.Mutex
+	gates    []*approvalGate
+	waitsFor atomic.Pointer[approvalGate]
+	// resumedFrom is the gate the run was resumed from, nil for a run from its start.
+	resumedFrom *approvalGate
+	// letGo is set when another node continues the run: this copy is not stored any more, and
+	// its end does not touch the approval or the grant binding.
+	letGo atomic.Bool
+	// unsettled is set when a cancel came while the run stored its gate. The cancel, which waits
+	// for gateMu then, finds out who has the run; until it did, the run is not stored.
+	unsettled atomic.Bool
+
+	// over says that no node continues the ended run: a cancel ended it, or its steps after an
+	// approval came to their end. A run that a shutdown cut short has ended too, without it, and
+	// another node finishes that one. It is stored with the run. Guarded by mutex.
+	over bool
+
 	// Done is closed when executeWorkflowAsync fully completes (including all logging).
 	// Tests wait on this channel instead of polling status to avoid race conditions
 	// where goroutines are still writing logs after status reaches a terminal state.
@@ -597,11 +617,16 @@ func (we *WorkflowExecution) GetExecutionTrace() []ExecutionStep {
 	return result
 }
 
-// SetStatus safely sets the execution status
-func (we *WorkflowExecution) SetStatus(status ExecutionStatus) {
+// SetStatus moves the execution to status and reports whether it did. An execution that has
+// ended keeps the status it ended with, also when it ended before its goroutine started it.
+func (we *WorkflowExecution) SetStatus(status ExecutionStatus) bool {
 	we.mutex.Lock()
 	defer we.mutex.Unlock()
+	if we.Status.IsTerminal() {
+		return false
+	}
 	we.Status = status
+	return true
 }
 
 // GetStatus safely gets the execution status
@@ -696,6 +721,19 @@ func (s ExecutionStatus) IsTerminal() bool {
 	return s == StatusCompleted || s == StatusFailed || s == StatusCancelled
 }
 
+// GoesOn reports whether the run can go on although this copy of it is done: it waits for an
+// approval, another node has taken it on, or a cancel is finding out whether one has. Whoever
+// started the run then leaves its grant binding alone; the engine ends it.
+func (we *WorkflowExecution) GoesOn() bool {
+	return we.GetStatus() == StatusAwaitingApproval || we.letGo.Load() || we.unsettled.Load()
+}
+
+// endedUncancelled reports whether the execution completed or failed.
+func (we *WorkflowExecution) endedUncancelled() bool {
+	status := we.GetStatus()
+	return status.IsTerminal() && status != StatusCancelled
+}
+
 // Finish moves the execution to a terminal status in one locked write: status,
 // end time and, when given, the error message and details land together, so no
 // reader sees an end time on a non-terminal execution. An execution that is
@@ -721,20 +759,48 @@ func (we *WorkflowExecution) Finish(status ExecutionStatus, endTime time.Time, e
 	return true
 }
 
-// terminalSnapshot is a consistent view of the fields Finish writes together.
+// cancelUnlessWaiting ends the execution as cancelled, unless it has ended or waits at an
+// approval gate. It reports whether the execution waits.
+func (we *WorkflowExecution) cancelUnlessWaiting(endTime time.Time) (waits bool) {
+	we.mutex.Lock()
+	defer we.mutex.Unlock()
+	if we.Status == StatusAwaitingApproval {
+		return true
+	}
+	if !we.Status.IsTerminal() {
+		we.Status = StatusCancelled
+		we.EndTime = &endTime
+	}
+	we.over = we.over || we.Status == StatusCancelled
+	return false
+}
+
+// setOver marks a run that has ended as over. It reports whether the run has ended.
+func (we *WorkflowExecution) setOver() bool {
+	we.mutex.Lock()
+	defer we.mutex.Unlock()
+	if we.Status.IsTerminal() {
+		we.over = true
+	}
+	return we.over
+}
+
+// terminalSnapshot is a consistent view of the fields Finish and a cancel write together.
 type terminalSnapshot struct {
 	Status       ExecutionStatus
 	EndTime      *time.Time
 	Error        string
 	ErrorDetails *WorkflowError
+
+	Over bool
 }
 
-// snapshotTerminal reads status, end time and error fields under one lock
+// snapshotTerminal reads the fields of a terminalSnapshot under one lock
 // acquisition. The returned end time is a copy.
 func (we *WorkflowExecution) snapshotTerminal() terminalSnapshot {
 	we.mutex.RLock()
 	defer we.mutex.RUnlock()
-	snap := terminalSnapshot{Status: we.Status, Error: we.Error, ErrorDetails: we.ErrorDetails}
+	snap := terminalSnapshot{Status: we.Status, Error: we.Error, ErrorDetails: we.ErrorDetails, Over: we.over}
 	if we.EndTime != nil {
 		end := *we.EndTime
 		snap.EndTime = &end
@@ -817,7 +883,8 @@ type WorkflowEngine interface {
 	// ListExecutions returns all workflow executions
 	ListExecutions(ctx context.Context, tenantID string) ([]*WorkflowExecution, error)
 
-	// CancelExecution cancels a running workflow execution
+	// CancelExecution cancels a workflow execution this node runs, or one that waits for an
+	// approval, which it closes so that no node continues the run
 	CancelExecution(executionID string) error
 
 	// PauseExecution pauses a running workflow execution

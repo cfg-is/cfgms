@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -95,6 +96,18 @@ const (
 	StewardStatusTampered StewardStatus = "tampered"
 )
 
+// MayConnect reports whether a steward whose record has this status may connect to the
+// controller, reconnect and make calls. It is the one list of these states. A status
+// that only the registration-refresh flow (ADR-010 §3/§4) ends is not in it. The locked
+// state is, because such a steward must keep reporting; what it may receive is a separate
+// decision.
+func (s StewardStatus) MayConnect() bool { return slices.Contains(MayConnectStatuses(), s) }
+
+// MayConnectStatuses returns the states for which MayConnect is true.
+func MayConnectStatuses() []StewardStatus {
+	return []StewardStatus{StewardStatusRegistered, StewardStatusActive, StewardStatusLost, StewardStatusTampered}
+}
+
 // StewardRecord holds the durable fleet registration data for a single steward.
 // Fields that are only meaningful during the current process lifetime (task latency
 // counters, recovery attempt counters) belong in HealthMetrics, not here.
@@ -136,8 +149,8 @@ type StewardRecord struct {
 	LastSeen time.Time `json:"last_seen"`
 
 	// LastHeartbeatAt is the time of the last heartbeat or authenticated connect that a
-	// controller node recorded (UpdateHeartbeat). A connect of a tampered steward is not
-	// recorded.
+	// controller node recorded (UpdateHeartbeat). A connect of a tampered steward is
+	// recorded only while no time is held.
 	// Distinct from LastSeen: a steward may be visible (last_seen recent) without sending heartbeats.
 	LastHeartbeatAt time.Time `json:"last_heartbeat_at"`
 
@@ -208,6 +221,61 @@ type StewardRecord struct {
 	// LastRun is the result of the latest configuration run the steward
 	// reported, or nil when none was recorded. Written only by RecordRun.
 	LastRun *StewardRunResult `json:"last_run,omitempty"`
+
+	// Removal is the requested removal of the agent, or nil when none was
+	// requested. After registration it is written only by CompareAndSetRemoval,
+	// UpdateStewardTenant and the two rebind methods.
+	Removal *StewardRemoval `json:"removal,omitempty"`
+}
+
+// NeverConnected reports whether the steward registered and has had no connection recorded
+// since: the record is registered and holds no LastHeartbeatAt. The first
+// connection writes LastHeartbeatAt, and a re-admitted steward keeps it. False for a nil
+// record.
+func (r *StewardRecord) NeverConnected() bool {
+	return r != nil && r.Status == StewardStatusRegistered && r.LastHeartbeatAt.IsZero()
+}
+
+// StatusOrRegistered returns the status to store for a new record: Status, or registered
+// when it is empty.
+func (r *StewardRecord) StatusOrRegistered() StewardStatus {
+	if r.Status == "" {
+		return StewardStatusRegistered
+	}
+	return r.Status
+}
+
+// ConnectionFailure returns the reported connection failure of a steward that has never
+// connected (NeverConnected). ok is false when there is none.
+func (r *StewardRecord) ConnectionFailure() (failure HealthReasonRecord, ok bool) {
+	if !r.NeverConnected() {
+		return HealthReasonRecord{}, false
+	}
+	for _, reason := range r.HealthReasons {
+		if !reason.At.IsZero() {
+			return reason, true
+		}
+	}
+	return HealthReasonRecord{}, false
+}
+
+// ShownHealthReasons returns the reasons to show for the record: HealthReasons, without a
+// connection failure once the steward is no longer NeverConnected. Such a failure stays
+// stored until the steward's next heartbeat replaces the set.
+func (r *StewardRecord) ShownHealthReasons() []HealthReasonRecord {
+	if r == nil {
+		return nil
+	}
+	if r.NeverConnected() {
+		return r.HealthReasons
+	}
+	var out []HealthReasonRecord
+	for _, reason := range r.HealthReasons {
+		if reason.At.IsZero() {
+			out = append(out, reason)
+		}
+	}
+	return out
 }
 
 // LauncherReport is the launcher report SetLauncherIdentity writes onto a
@@ -578,6 +646,9 @@ type HealthReasonRecord struct {
 	Component string `json:"component"`
 	Code      string `json:"code"`
 	Message   string `json:"message,omitempty"`
+	// At is the time the controller received the report. It is set only for a
+	// connection failure (RecordConnectionFailure).
+	At time.Time `json:"at,omitzero"`
 }
 
 // StewardFilter defines criteria for filtering steward queries.
@@ -595,9 +666,19 @@ type StewardFilter struct {
 // Ephemeral per-process metrics (task latency, config errors, recovery counters)
 // belong in HealthMetrics and must NOT be stored here.
 type StewardStore interface {
-	// RegisterSteward creates a new steward record. Returns ErrStewardAlreadyExists
-	// if a record with the same ID already exists.
+	// RegisterSteward creates a new steward record. The store sets RegisteredAt and
+	// LastSeen to the current time, whatever the record holds. Returns
+	// ErrStewardAlreadyExists if a record with the same ID already exists.
 	RegisterSteward(ctx context.Context, record *StewardRecord) error
+
+	// ImportSteward writes a steward record copied from another store: RegisteredAt,
+	// LastSeen and LastHeartbeatAt are stored as the record holds them, to the precision
+	// of the store. When a record with the same ID exists, only its Status and these
+	// three times are replaced, and a record without a heartbeat time leaves the stored
+	// one. An empty Status is stored as registered. Returns ErrStewardDeviceIDConflict
+	// for a new record when RegisterSteward would. It is for storage migration; a steward
+	// that registers goes through RegisterSteward.
+	ImportSteward(ctx context.Context, record *StewardRecord) error
 
 	// UpdateHeartbeat records a heartbeat for the given steward, updating both
 	// last_heartbeat_at and last_seen to the current time. A non-empty version
@@ -675,6 +756,13 @@ type StewardStore interface {
 	// rewrites the whole record. Returns ErrStewardNotFound if no record exists.
 	SetHealthReasons(ctx context.Context, stewardID string, reasons []HealthReasonRecord) error
 
+	// RecordConnectionFailure replaces the steward's health reason set with reason,
+	// only while the stored status is registered and no last heartbeat is recorded,
+	// evaluated atomically with the write. It returns true when the write was applied
+	// and false (with a nil error) when the record is not in that state. It touches no
+	// other field. Returns ErrStewardNotFound if no record exists.
+	RecordConnectionFailure(ctx context.Context, stewardID string, reason HealthReasonRecord) (bool, error)
+
 	// SetLauncherIdentity replaces the launcher report on the steward's record
 	// with r (any value may be empty): the launcher version and hash, the state
 	// and target version of its most recent launcher change, and the declared
@@ -703,6 +791,17 @@ type StewardStore interface {
 	// exists. Read the result through GetSteward.
 	DeclareCapabilities(ctx context.Context, stewardID, connectionID string, c StewardCapabilityRecord) (applied bool, err error)
 
+	// CompareAndSetRemoval stores next as the steward's Removal only when the
+	// stored revision is expectRevision (0 when none is stored), evaluated
+	// atomically with the write. The stored removal has revision
+	// expectRevision+1 and the steward's tenant; next.Revision is ignored, and a
+	// next.TenantID that is set and is not the steward's is not applied. It touches
+	// only that field. It returns the stored removal with applied=true, or the
+	// present one (nil when none) with applied=false and a nil error. An invalid
+	// next (StewardRemoval.Validate) is an error and nothing is written. Returns
+	// ErrStewardNotFound if no record exists.
+	CompareAndSetRemoval(ctx context.Context, stewardID string, expectRevision int64, next StewardRemoval) (stored *StewardRemoval, applied bool, err error)
+
 	// RecordRun replaces the steward's LastRun with run, evaluated atomically
 	// with the write. It touches only that field (not last_seen). It returns
 	// applied=false with a nil error, leaving the record unchanged, when
@@ -727,7 +826,9 @@ type StewardStore interface {
 	// tenant already holds deviceID the call returns ErrStewardDeviceIDConflict
 	// and changes nothing. Returns ErrStewardNotFound if no record exists.
 	// Only the operator move-identity endpoint may call it; the repair path
-	// calls the compare-and-swap sibling RebindStewardIdentityIf instead.
+	// calls the compare-and-swap sibling RebindStewardIdentityIf instead. The
+	// same write ends an open or failed Removal as cancelled and drops a finished
+	// one (StewardRemoval.Rebound).
 	RebindStewardIdentity(ctx context.Context, stewardID, deviceID string, identityKeyPub []byte, keyProtectionLevel, keyAlgorithm string) error
 
 	// RebindStewardIdentityIf performs the same field replacement and clears the

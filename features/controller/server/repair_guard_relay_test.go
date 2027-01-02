@@ -10,9 +10,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/pkg/audit"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/logging"
+	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -22,6 +24,7 @@ func TestRepairGuardRelay_UnboundDoesNothing(t *testing.T) {
 	ctx := context.Background()
 	g.ObserveRevokedPeer(ctx, "s1", "1")
 	g.ObserveAdmittedPeer(ctx, "s1", "1")
+	g.ObserveAcceptedPeer(ctx, "s1", "1")
 	g.ObserveIdentityConflict(ctx, "s1")
 	g.HandleRepairHeartbeat(ctx, "s1", "1", nil)
 }
@@ -51,6 +54,37 @@ func TestRepairGuardRelay_TablesAreBounded(t *testing.T) {
 	}
 	assert.LessOrEqual(t, len(g.admitted), repairGuardMaxTracked)
 	assert.LessOrEqual(t, len(g.lastRevoked), repairGuardMaxTracked)
+}
+
+// Both accepted connections reach the API server: the entry is removed between them,
+// and the second one writes it again.
+func TestRepairGuardRelay_PassesOnEveryAcceptedConnection(t *testing.T) {
+	cfg := servernewCharConfig(t)
+	srv := servernewCharNewServer(t, cfg, logging.NewNoopLogger())
+	g := &repairGuardRelay{logger: logging.NewNoopLogger()}
+	g.Set(srv.httpServer)
+
+	// The entry is read through a store of its own on the same directory, as another node reads it.
+	store, err := api.NewSecretStore(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	entries, ok := store.(secretsif.TenantSecretAccessor)
+	require.True(t, ok)
+	ctx := context.Background()
+	const key = "current-steward-cert-steward-relay"
+	lastAccepted := func() string {
+		t.Helper()
+		entry, err := entries.GetTenantSecret(ctx, audit.SystemTenantID, key)
+		require.NoError(t, err)
+		return entry.Metadata["last_accepted"]
+	}
+
+	g.ObserveAcceptedPeer(ctx, "steward-relay", "100")
+	require.Equal(t, "100", lastAccepted())
+	require.NoError(t, entries.DeleteTenantSecret(ctx, audit.SystemTenantID, key))
+
+	g.ObserveAcceptedPeer(ctx, "steward-relay", "100")
+	assert.Equal(t, "100", lastAccepted())
 }
 
 var (

@@ -102,7 +102,6 @@ func TestPermissionAssurance_CatastrophicForwardDeclarations(t *testing.T) {
 		"publisher-trust:add",
 		"registration:approve-by-cidr", // Issue #2969: bulk CIDR approval
 		"tenant:approve-delete",        // Issue #3182: ADR-027 dual-control deletion approval
-		"osquery:execute",              // Issue #3569: catalog queries may reach sensitive host state
 		"signing-credential:request",   // Issue #3687: mints a CSR-signing credential
 		"trigger:manage",               // Issue #6488: a trigger runs a workflow later, so it takes the same tap as running one
 		"trigger:create",               // ADR-036 Amendment 3: only a person with a tap creates a trigger
@@ -385,7 +384,6 @@ func TestPermissionAssurance_NonCatastrophicNoUserPresence(t *testing.T) {
 		"registration:approve-by-cidr":        true, // Issue #2969
 		"tenant:approve-delete":               true, // Issue #3182: ADR-027 dual-control deletion approval
 		"tenant:crossing-approve-break-glass": true, // Issue #4707: mirrors tenant:approve-delete
-		"osquery:execute":                     true, // Issue #3569
 		"signing-credential:request":          true, // Issue #3687: mints a CSR-signing credential
 		"credential-request:approve":          true, // Issue #3718: decides the marker set/account binding for a credential
 		"hyperv-profile:create":               true, // Issue #3785: rendered and executed as root at guest first boot

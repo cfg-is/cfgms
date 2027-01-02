@@ -61,6 +61,7 @@ func (f *lockdownAuditFixture) entries(t *testing.T, action string) []*business.
 }
 
 func TestLockdownAuditObserver_CommandRefusedWritesEventInStewardTenant(t *testing.T) {
+	t.Parallel()
 	f := newLockdownAuditFixture(t)
 
 	f.obs.CommandRefused(context.Background(), "steward-known", controlplaneTypes.CommandSyncConfig, "locked down")
@@ -90,6 +91,7 @@ func TestLockdownAuditObserver_CommandRefusedWritesEventInStewardTenant(t *testi
 // A refusal for an unreadable lockdown status is logged as status unavailable,
 // never as a lockdown; the audit event is unchanged.
 func TestLockdownAuditObserver_LookupFailedLogsStatusUnavailable(t *testing.T) {
+	t.Parallel()
 	f := newLockdownAuditFixture(t)
 
 	f.obs.CommandRefused(context.Background(), "steward-known", controlplaneTypes.CommandSyncConfig, controlplaneInterfaces.RefusalReasonLookupFailed)
@@ -108,6 +110,7 @@ func TestLockdownAuditObserver_LookupFailedLogsStatusUnavailable(t *testing.T) {
 }
 
 func TestLockdownAuditObserver_OperatorCommandAllowedWritesHumanEvent(t *testing.T) {
+	t.Parallel()
 	f := newLockdownAuditFixture(t)
 
 	f.obs.OperatorCommandAllowed(context.Background(), "alice", "steward-known", controlplaneTypes.CommandOpenTerminal)
@@ -145,6 +148,7 @@ func TestLockdownAuditObserver_UnknownStewardFallsBackToSystemTenant(t *testing.
 }
 
 func TestLockdownAuditObserver_NoStewardStoreFallsBackToSystemTenant(t *testing.T) {
+	t.Parallel()
 	f := newLockdownAuditFixture(t)
 	obs := newLockdownAuditObserver(f.mgr, nil, f.logger)
 
@@ -189,6 +193,7 @@ func TestLockdownAuditObserver_RecordFailureIsLogged(t *testing.T) {
 // An operator-origin event with no operator principal fails audit validation;
 // the failure is logged rather than written under an anonymous identity.
 func TestLockdownAuditObserver_EmptyOperatorIsRejectedAndLogged(t *testing.T) {
+	t.Parallel()
 	f := newLockdownAuditFixture(t)
 
 	f.obs.OperatorCommandAllowed(context.Background(), "", "steward-known", controlplaneTypes.CommandOpenTerminal)

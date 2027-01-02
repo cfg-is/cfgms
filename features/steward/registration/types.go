@@ -45,6 +45,12 @@ var ErrRefreshNotAvailable = errors.New("pending registration refresh is no long
 // its device key through the refresh handshake instead (Issue #4532).
 var ErrDeviceAlreadyRegistered = errors.New("device is already registered with the controller")
 
+// ErrControllerRootRefused is returned when a controller response does not match
+// the controller root this steward is pinned to. The response was discarded and
+// nothing the steward stores changed. The steward retries on its normal pace; to
+// use another root, a person enrolls it again at the device.
+var ErrControllerRootRefused = errors.New("controller response refused: it does not match the controller root pin")
+
 // RefreshChallengeResponse is the response body from POST /api/v1/stewards/{device_id}/refresh/challenge.
 type RefreshChallengeResponse struct {
 	Nonce     string `json:"nonce"`      // base64url-encoded 32-byte random nonce

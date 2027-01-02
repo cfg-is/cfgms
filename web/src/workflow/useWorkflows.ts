@@ -245,9 +245,13 @@ export interface TriggerItem {
   scope?: TriggerScope
   authorized_by?: string
   authorized_at?: string
-  /** Any of owner_unknown, not_pinned, stopped, cannot_run. */
+  /** Any of owner_unknown, not_pinned, stopped, schedule_off, cannot_run. */
   attention?: string[]
-  /** Why the controller could not set the trigger up to fire (status error). */
+  /**
+   * Why the controller could not set the trigger up to fire (status error); on an active
+   * trigger, why error_handling stopped its schedule, why a fire finds no version to run
+   * (attention then has cannot_run), or both.
+   */
   status_reason?: string
   /** Set when the controller stopped the trigger; reason is a fire-time code. */
   stopped?: { reason: string; at: string; by?: string }
@@ -963,9 +967,10 @@ export function useTriggerList(attention?: string): UseTriggerListResult {
         if (!response.ok)
           throw new Error(`GET /api/v1/triggers — ${response.status}`)
         const body: unknown = await response.json()
+        // The controller answers in no fixed order: sorted, a row keeps its place when the list is read again.
         const parsed = parseTriggerList(
           (body as Record<string, unknown> | null)?.triggers,
-        )
+        ).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
         if (cancelled) return
         setOutcome({ key, data: parsed, fetchedAtMs: Date.now() })
       })

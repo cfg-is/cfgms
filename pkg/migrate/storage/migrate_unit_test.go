@@ -4,6 +4,7 @@ package storage_test
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/pkg/migrate"
 	migratestorage "github.com/cfgis/cfgms/pkg/migrate/storage"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -297,6 +299,7 @@ func TestStorageMigrator_RBACUpsertOnRerun(t *testing.T) {
 		Name:          "seed-role-renamed",
 		Description:   "Seed role for migration tests (revised)",
 		PermissionIds: []string{"perm-seed-1"},
+		QueryLimit:    120,
 	}))
 	require.NoError(t, rbac.StoreSubject(ctx, &common.Subject{
 		Id:          "subject-seed-1",
@@ -315,6 +318,7 @@ func TestStorageMigrator_RBACUpsertOnRerun(t *testing.T) {
 	dstRole, err := dst.GetRBACStore().GetRole(ctx, "role-seed-1")
 	require.NoError(t, err)
 	assert.Equal(t, "seed-role-renamed", dstRole.Name, "role update must reach the destination")
+	assert.Equal(t, int32(120), dstRole.QueryLimit, "a role the destination holds gets the limit of the source")
 	dstSubj, err := dst.GetRBACStore().GetSubject(ctx, "subject-seed-1")
 	require.NoError(t, err)
 	assert.False(t, dstSubj.IsActive, "subject update must reach the destination")
@@ -627,6 +631,63 @@ func TestStorageMigrator_QuerySetConflicts(t *testing.T) {
 			after, err := dst.GetRBACStore().ListQuerySets(ctx, "")
 			require.NoError(t, err)
 			assert.Equal(t, before, after)
+		})
+	}
+}
+
+// The own query set of a subject is copied, and a second run makes that of the
+// destination the one of the source again.
+func TestStorageMigrator_CopiesTheQuerySetOfASubject(t *testing.T) {
+	ctx := context.Background()
+	src := newOSSManager(t)
+	seedOSSManager(t, src)
+	require.NoError(t, src.GetRBACStore().SetSubjectQuerySet(ctx, "subject-seed-1", "tenant-seed-1", "", "query-set-seed-1"))
+	dst := newOSSManager(t)
+	m := migratestorage.NewStorageMigrator(src, dst)
+	assertSets := func(want string) {
+		t.Helper()
+		_, err := m.Run(ctx)
+		require.NoError(t, err)
+		got, err := dst.GetRBACStore().GetSubject(ctx, "subject-seed-1")
+		require.NoError(t, err)
+		assert.Equal(t, want, got.QuerySetId)
+	}
+
+	assertSets("query-set-seed-1")
+	require.NoError(t, dst.GetRBACStore().SetSubjectQuerySet(ctx, "subject-seed-1", "tenant-seed-1", "query-set-seed-1", "all"))
+	assertSets("query-set-seed-1")
+	require.NoError(t, src.GetRBACStore().SetSubjectQuerySet(ctx, "subject-seed-1", "tenant-seed-1", "query-set-seed-1", ""))
+	assertSets("")
+}
+
+// A destination that does not keep the own query set of a subject fails the migration
+// of that subject, at the first write and at a second run.
+func TestStorageMigrator_ALostQuerySetOfASubjectFails(t *testing.T) {
+	ctx := context.Background()
+	for name, event := range map[string]string{"first write": "INSERT", "second run": "UPDATE"} {
+		t.Run(name, func(t *testing.T) {
+			src := newOSSManager(t)
+			seedOSSManager(t, src)
+			require.NoError(t, src.GetRBACStore().SetSubjectQuerySet(ctx, "subject-seed-1", "tenant-seed-1", "", "all"))
+			dir := t.TempDir()
+			dst, err := interfaces.CreateOSSStorageManager(dir+"/flatfile", dir+"/cfgms.db")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = dst.Close() })
+			db, err := sql.Open("sqlite", dir+"/cfgms.db")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			m := migratestorage.NewStorageMigrator(src, dst)
+			if event == "UPDATE" {
+				_, err = m.Run(ctx)
+				require.NoError(t, err)
+			}
+			_, err = db.Exec(`CREATE TRIGGER lose_set AFTER ` + event + ` ON rbac_subjects
+				WHEN NEW.query_set_id <> '' BEGIN UPDATE rbac_subjects SET query_set_id = '' WHERE id = NEW.id; END`)
+			require.NoError(t, err)
+
+			_, err = m.Run(ctx)
+
+			require.ErrorContains(t, err, "subject subject-seed-1 does not hold the query set of the source")
 		})
 	}
 }

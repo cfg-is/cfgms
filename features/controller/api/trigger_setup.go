@@ -5,10 +5,12 @@ package api
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/cfgis/cfgms/features/controller/fleet/selector"
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/audit"
@@ -298,6 +300,11 @@ var errSetupCalledVersionNotVerified = setupForbidden(trigger.FireReasonVersionN
 var errSetupCalledVersionsUnavailable = trigger.NewSetupError(trigger.ErrSetupCheckUnavailable, trigger.FireReasonAuthorizationUnavailable,
 	"the workflows the pinned version calls could not be read; try again shortly")
 
+// errSetupPinnedVersionUnavailable is errSetupCalledVersionsUnavailable for the pinned
+// version itself (errPinnedVersionUnreadable).
+var errSetupPinnedVersionUnavailable = trigger.NewSetupError(trigger.ErrSetupCheckUnavailable, trigger.FireReasonAuthorizationUnavailable,
+	"the pinned workflow version could not be read; try again shortly")
+
 // withPublication is a copy of the set-up refusal err that carries state (why the pinned
 // version does not verify and which called workflows to publish first) and says it after
 // its own message. The trigger's set-up acts in the tenant that holds the pinned version,
@@ -405,6 +412,10 @@ func (a *triggerSetupAuthorizer) loadPinnedVersion(ctx context.Context, t *trigg
 		return nil, "", withPublication(errSetupCallsOtherWorkflows, a.s.pinnedPublicationState(ctx, t, a.s.publicationLookup()))
 	case errors.Is(err, errPinnedVersionNotVerified):
 		return nil, "", setupForbidden("version_not_published", "the pinned workflow version is not published")
+	case errors.Is(err, errPinnedVersionUnreadable):
+		a.s.logger.Error("Trigger set-up: the pinned workflow version could not be checked",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, "", errSetupPinnedVersionUnavailable
 	case err != nil:
 		return nil, "", trigger.NewSetupError(trigger.ErrSetupInvalid, "version_not_found", "the pinned workflow version was not found")
 	}
@@ -440,56 +451,127 @@ func (a *triggerSetupAuthorizer) checkApprovedForAutomation(ctx context.Context,
 // triggerSetupAuditor implements trigger.SetupAuditor with the server's audit manager.
 type triggerSetupAuditor struct{ s *Server }
 
-// RecordTriggerSetup files the event under the trigger's tenant and, for a successful
-// action, one copy under each tenant an explicit tenants scope names. A refused action
-// is filed only under the trigger's tenant: its scope may name tenants the caller had
-// no right to.
+// RecordTriggerSetup files the event under the trigger's tenant and, for a success or a
+// settled event, one copy under each other tenant the action affects (affectedTenants). A
+// refused action is filed only under the trigger's tenant: its scope may name tenants the
+// caller had no right to. When the affected tenants cannot be read, an action that can
+// still be refused is not recorded and the error refuses it; a settled one is recorded
+// under the trigger's tenant and the affected tenants that were read.
 func (a *triggerSetupAuditor) RecordTriggerSetup(ctx context.Context, ev trigger.SetupAuditEvent) error {
 	if a.s.auditManager == nil {
 		return errors.New("audit manager unavailable")
 	}
-	t := ev.Trigger
-	tenants := []string{t.TenantID}
-	if ev.Result == trigger.SetupAuditSuccess && t.EffectiveScopeMode() == trigger.ScopeModeTenants {
-		for _, id := range t.Scope.Tenants {
-			if id != t.TenantID {
-				tenants = append(tenants, id)
-			}
-		}
+	var copies []setupAuditCopy
+	var readErr error
+	if ev.Settled || ev.Result == trigger.SetupAuditSuccess {
+		copies, readErr = a.affectedTenants(ctx, ev)
 	}
-	actor, _ := ctx.Value(ctxkeys.UserIDKey).(string)
-	result := setupAuditResult(ev.Result)
-	full := triggerAuditDetails(t, ev.Reason)
-	for _, tenantID := range tenants {
-		details := full
-		if tenantID != t.TenantID {
-			// The copy under a scope tenant says only that this tenant is in the scope of
-			// that trigger: never the other tenants of the scope.
-			details = map[string]interface{}{
-				"trigger_id": logging.SanitizeLogValue(t.ID),
-				"owner":      logging.SanitizeLogValue(t.Owner),
-				"in_scope":   true,
-			}
-		}
-		b := audit.NewEventBuilder().
-			Tenant(logging.SanitizeLogValue(tenantID)).
-			Type(business.AuditEventConfiguration).
-			Action(ev.Action).
-			User(logging.SanitizeLogValue(actor), business.AuditUserTypeHuman).
-			Resource("trigger", logging.SanitizeLogValue(t.ID), logging.SanitizeLogValue(t.Name)).
-			Result(result).
-			Severity(business.AuditSeverityHigh).
-			Details(details).
-			Detail("trigger_tenant", logging.SanitizeLogValue(t.TenantID))
-		if err := a.s.auditManager.RecordEvent(ctx, b); err != nil {
+	if readErr != nil && !ev.Settled {
+		return readErr
+	}
+	if err := a.record(ctx, ev, ev.Trigger.TenantID, triggerAuditDetails(ev.Trigger, ev.Reason)); err != nil {
+		return err
+	}
+	for _, c := range copies {
+		if err := a.record(ctx, ev, c.tenantID, copyDetails(ev, c.inScope)); err != nil {
 			return err
 		}
 	}
-	return nil
+	return readErr
+}
+
+// copyDetails is what ev's copy under an affected tenant says. It never names another
+// tenant of the scope. The copy of a failure also holds the reason, and no in_scope when the
+// change was not made (ev.NotMade). The reasons are explained in docs/api/rest-api.md.
+func copyDetails(ev trigger.SetupAuditEvent, inScope bool) map[string]interface{} {
+	d := map[string]interface{}{
+		"trigger_id": logging.SanitizeLogValue(ev.Trigger.ID),
+		"owner":      logging.SanitizeLogValue(ev.Trigger.Owner),
+	}
+	if ev.Result == trigger.SetupAuditFailure {
+		d["reason"] = logging.SanitizeLogValue(ev.Reason)
+	}
+	if !ev.NotMade {
+		d["in_scope"] = inScope
+	}
+	return d
+}
+
+// record files ev with details under tenantID.
+func (a *triggerSetupAuditor) record(ctx context.Context, ev trigger.SetupAuditEvent, tenantID string, details map[string]interface{}) error {
+	t := ev.Trigger
+	actor, _ := ctx.Value(ctxkeys.UserIDKey).(string)
+	return a.s.auditManager.RecordEvent(ctx, audit.NewEventBuilder().
+		Tenant(logging.SanitizeLogValue(tenantID)).
+		Type(business.AuditEventConfiguration).
+		Action(ev.Action).
+		User(logging.SanitizeLogValue(actor), business.AuditUserTypeHuman).
+		Resource("trigger", logging.SanitizeLogValue(t.ID), logging.SanitizeLogValue(t.Name)).
+		Result(setupAuditResult(ev.Result)).
+		Severity(business.AuditSeverityHigh).
+		Details(details).
+		Detail("trigger_tenant", logging.SanitizeLogValue(t.TenantID)))
+}
+
+// setupAuditCopy is a tenant a set-up change affects, other than the trigger's own.
+type setupAuditCopy struct {
+	tenantID string
+	// inScope is false for a tenant the change took out of the trigger's scope.
+	inScope bool
+}
+
+// affectedTenants is the tenants other than the trigger's own that ev's change affects:
+// those the trigger's scope covers, and those only the scope it replaced covered. With an
+// error it returns the ones that could be read.
+func (a *triggerSetupAuditor) affectedTenants(ctx context.Context, ev trigger.SetupAuditEvent) ([]setupAuditCopy, error) {
+	covered, err := a.coveredTenants(ctx, ev.Trigger)
+	copies := make([]setupAuditCopy, 0, len(covered))
+	for _, id := range covered {
+		copies = append(copies, setupAuditCopy{tenantID: id, inScope: true})
+	}
+	bothClients := ev.Previous != nil && ev.Previous.EffectiveScopeMode() == trigger.ScopeModeClients &&
+		ev.Trigger.EffectiveScopeMode() == trigger.ScopeModeClients
+	if ev.Previous == nil || bothClients {
+		return copies, err
+	}
+	before, beforeErr := a.coveredTenants(ctx, ev.Previous)
+	for _, id := range before {
+		if !slices.Contains(covered, id) {
+			copies = append(copies, setupAuditCopy{tenantID: id})
+		}
+	}
+	return copies, errors.Join(err, beforeErr)
+}
+
+// coveredTenants is the tenants t's scope covers now, without t's own tenant: the direct
+// children for clients, the listed ones for tenants. A suspended tenant is covered, since
+// the trigger runs there once it is active again. A listed tenant that is gone or has left
+// the subtree of t's tenant is not, as at a fire. A scope mode this release does not know
+// covers none. With an error it returns the ones that could be read.
+func (a *triggerSetupAuditor) coveredTenants(ctx context.Context, t *trigger.Trigger) ([]string, error) {
+	if t.EffectiveScopeMode() == trigger.ScopeModeClients {
+		active, inactive, err := a.s.directChildren(ctx, t.TenantID)
+		return append(active, inactive...), err
+	}
+	var covered []string
+	var errs error
+	for _, id := range t.ScopeTenants() {
+		if id == t.TenantID {
+			continue
+		}
+		inside, err := a.s.tenantSubtreeContainsErr(ctx, t.TenantID, id)
+		if err != nil && !errors.Is(err, tenant.ErrTenantNotFound) {
+			errs = errors.Join(errs, err)
+		}
+		if inside {
+			covered = append(covered, id)
+		}
+	}
+	return covered, errs
 }
 
 // setupAuditResult is the audit result of a set-up event's result: success, failure (an
-// action asked for but not done, as a revocation that could not be written), else denied.
+// action that could not be completed, as a revocation that could not be written), else denied.
 func setupAuditResult(result string) business.AuditResult {
 	switch result {
 	case trigger.SetupAuditSuccess:
@@ -542,10 +624,11 @@ func (s *Server) installTriggerSetup(h *WorkflowHandler) {
 		return
 	}
 	if h.triggerAPI != nil {
-		// Each enabled trigger in the list and get shows its pinned version's publication
-		// state, other than a script's one-step workflow or a pinned version that cannot be
-		// read, and called workflows are named only to a caller that may read them.
-		h.triggerAPI.SetPinnedPublication(s.pinnedPublicationFor)
+		// Each enabled trigger in the list and get says when its pinned version is missing,
+		// and else shows that version's publication state, other than for a script's one-step
+		// workflow or a pinned version that cannot be read. Called workflows are named only to
+		// a caller that may read them.
+		h.triggerAPI.SetPinnedVersion(s.pinnedVersionFor)
 		h.triggerAPI.SetNamesWorkflows(s.triggerNamesWorkflows)
 	}
 	if inst, ok := h.triggerManager.(triggerSetupInstaller); ok {

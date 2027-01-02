@@ -90,6 +90,17 @@ Lifetime: 365 days (default)
 
 One certificate per steward, issued at registration.
 
+A controller node in cluster mode makes one more certificate of this type for itself at each
+start, for its calls to the
+[internal delivery service](../architecture/controller-operating-model.md#cluster-command-delivery--routing-table--internal-rpc--outbox-adr-031-decision-3-issue-3764)
+of the other nodes. Its CommonName is the cluster node ID and it carries the cluster node marker,
+extension `1.3.6.1.4.1.99999.1.5` (`cert.SetClusterNodeMarker`). No other certificate gets this
+marker: the extensions of a certificate signing request are never copied, and a renewed
+certificate does not keep it. The certificate and its key are in memory only, and the node sends
+it with the intermediate that issued it. `POST /api/v1/certificates/provision` and the routes that
+issue a certificate for an operator refuse the ID of a cluster node as its name with 403
+`FORBIDDEN`, and answer 503 `SERVICE_UNAVAILABLE` when the cluster membership cannot be read.
+
 ## Type Enum Stability
 
 Certificate type values are explicit integers (not iota) to prevent stored `metadata.json`
@@ -139,8 +150,9 @@ silent dual-identity is possible.
    ```
 4. Start the controller normally.
 
-All stewards must re-register after the CA is wiped, since the signing certificate will
-have a new key.
+All stewards must be enrolled again after the CA is wiped. An enrolled steward refuses the
+new CA, so a person does this on each device; see
+[Moving a steward to another controller root](../deployment/steward-refresh-management.md#moving-a-steward-to-another-controller-root).
 
 ### Why there is no migration command
 

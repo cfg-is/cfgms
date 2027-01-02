@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -426,6 +427,9 @@ var knownPSCommands = map[string]string{
 	"psBuildAnswerIso":                psBuildAnswerIso,
 	"psBootKeypress":                  psBootKeypress,
 	"psPrepCloudBootDisk":             psPrepCloudBootDisk,
+	"psPrepRawImage":                  psPrepRawImage,
+	"psStatDiskFile":                  psStatDiskFile,
+	"psRemoveDiskFile":                psRemoveDiskFile,
 	"psCreateVMFromDisk":              psCreateVMFromDisk,
 	"psSetHddFirstBoot":               psSetHddFirstBoot,
 	"psSetVMHome":                     psSetVMHome,
@@ -507,7 +511,7 @@ func TestDispatch_RunModes(t *testing.T) {
 	fresh := map[string]bool{
 		"NewSeedVHD": true, "MountSeedVHD": true, "CopyToSeedVHD": true, "DetachSeedVHD": true,
 		"AttachSeedDisk": true, "AttachDVD": true, "SetDVDFirstBoot": true, "BuildAnswerIso": true,
-		"BootKeypress": true, "PrepCloudBootDisk": true, "SetHddFirstBoot": true, "SetVMHome": true,
+		"BootKeypress": true, "PrepRawImage": true, "PrepCloudBootDisk": true, "SetHddFirstBoot": true, "SetVMHome": true,
 		"VMStorageMovePreflight": true,
 	}
 	for cmd, spec := range psDispatchTable {
@@ -719,34 +723,106 @@ func TestPreamble_DeleteSeedMediaUsesLiteralPathAndSilentContinue(t *testing.T) 
 		"Cfgms-DeleteSeedMedia must call Remove-Item")
 }
 
-// TestNewSeedVHD_DeletesExistingFileBeforeCreate guards the seed-VHDX idempotency
-// fix (Issue #2466). A failed/retried seed build previously wedged on a leftover
-// file: New-VHD refuses to overwrite an existing path with
-// "The file exists. (0x80070050)". The dispatch tests assert only the synthesised
-// Cfgms-NewSeedVHD call string, never the function body, so a missing guard stayed
-// green. This asserts the preamble function deletes an existing file at $Path
-// (mirroring Cfgms-PrepCloudBootDisk) and that the delete is ordered BEFORE
-// New-VHD, otherwise the stale file still blocks creation.
-func TestNewSeedVHD_DeletesExistingFileBeforeCreate(t *testing.T) {
-	body := preambleFunctionBody(t, "Cfgms-NewSeedVHD")
+// TestPreamble_MakersNeverReplaceAFile pins that each function that makes a disk
+// file checks its path before it makes it, and that it neither removes nor
+// overwrites a file (Issue #7756).
+func TestPreamble_MakersNeverReplaceAFile(t *testing.T) {
+	const copyNew = "Cfgms-CopyToNewFile -From $ImagePath -To "
+	cases := []struct{ verb, check, maker string }{
+		{"Cfgms-NewSeedVHD", "Cfgms-RequireFreePath -Path $Path", "New-VHD -Path"},
+		{"Cfgms-CreateVM", "Cfgms-RequireFreePath -Path $VHDPath", "New-VM -Name"},
+		{"Cfgms-PrepCloudBootDisk", "Cfgms-RequireFreePath -Path $VhdPath", "Convert-VHD -Path"},
+		{"Cfgms-PrepCloudBootDisk", copyNew + "$VhdPath", ""},
+		{"Cfgms-PrepRawImage", copyNew + "$TempPath", ""},
+		{"Cfgms-CopyToNewFile", "Cfgms-RequireFreePath -Path $To", "[System.IO.File]::Copy($From, $To, $false)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.verb+" "+tc.check, func(t *testing.T) {
+			body := preambleFunctionBody(t, tc.verb)
+			checkIdx, makeIdx := strings.Index(body, tc.check), strings.LastIndex(body, tc.maker)
+			require.NotEqual(t, -1, checkIdx)
+			require.NotEqual(t, -1, makeIdx)
+			assert.Less(t, checkIdx, makeIdx)
+			assert.NotContains(t, body, "Copy-Item", "Copy-Item overwrites a file that is there")
+			assert.NotContains(t, body, "Remove-Item")
+		})
+	}
+}
 
-	assert.Contains(t, body, "Test-Path -LiteralPath $Path",
-		"Cfgms-NewSeedVHD must test for an existing file via -LiteralPath (no glob expansion) before creating the VHD")
-	assert.Contains(t, body, "Remove-Item -LiteralPath $Path -Force",
-		"Cfgms-NewSeedVHD must delete an existing file at $Path before New-VHD, mirroring Cfgms-PrepCloudBootDisk")
-	assert.Contains(t, body, "New-VHD",
-		"Cfgms-NewSeedVHD must still create the seed VHD")
+// TestPSHost_ExistingFileIsNotReplaced runs the production functions in a real
+// PowerShell. The ones that use a Hyper-V cmdlet stop before they reach it; the
+// runner has none.
+func TestPSHost_ExistingFileIsNotReplaced(t *testing.T) {
+	tr := newTestPSHost(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		return path
+	}
+	stat := func(path string) diskFileState {
+		t.Helper()
+		state, err := (&hypervModule{transport: tr}).statDiskFile(ctx, path)
+		require.NoError(t, err)
+		return state
+	}
+	image, raw := write("image.vhdx", "image"), write("image.raw", strings.Repeat("x", 1024))
+	disk, temp := filepath.Join(dir, "disk [1].vhdx"), filepath.Join(dir, "disk.fixed.vhd") // brackets: a wildcard must not match
+	assert.False(t, stat(disk).exists)
+	_, err := (&hypervModule{transport: tr}).statDiskFile(ctx, `C:\ClusterStorage\cfgms-none\disk.vhdx`)
+	require.ErrorContains(t, err, "the volume is not available", "a file on a volume that is not there can come back")
 
-	testPathIdx := strings.Index(body, "Test-Path -LiteralPath $Path")
-	removeIdx := strings.Index(body, "Remove-Item")
-	newVHDIdx := strings.Index(body, "New-VHD")
-	require.NotEqual(t, -1, testPathIdx)
-	require.NotEqual(t, -1, removeIdx)
-	require.NotEqual(t, -1, newVHDIdx)
-	assert.Less(t, testPathIdx, removeIdx,
-		"the Test-Path existence guard must precede Remove-Item (delete only when the file is present)")
-	assert.Less(t, removeIdx, newVHDIdx,
-		"Remove-Item must be ordered before New-VHD, otherwise the leftover file blocks creation with 0x80070050")
+	lastYear := time.Now().AddDate(-1, 0, 0)
+	require.NoError(t, os.Chtimes(image, lastYear, lastYear))
+	started := time.Now().Truncate(time.Second)
+	_, err = tr.ExecutePS(ctx, psPrepCloudBootDisk, map[string]string{"ImagePath": image, "VhdPath": disk})
+	require.NoError(t, err)
+	_, err = tr.ExecutePS(ctx, psPrepRawImage, map[string]string{"ImagePath": raw, "TempPath": temp})
+	require.NoError(t, err)
+	info, err := os.Stat(temp)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1024+512), info.Size(), "image and footer")
+	first := stat(disk)
+	require.True(t, first.exists)
+	assert.Equal(t, first, stat(disk), "the stamp of an unchanged file stays the same")
+	assert.True(t, DiskFile{Since: started}.fits(first), "the file's time is read as the time that it was made")
+
+	write(filepath.Base(disk), "kept data")
+	write(filepath.Base(temp), "kept data")
+	assert.Equal(t, first.created, stat(disk).created)
+	assert.NotEqual(t, first.stamp(), stat(disk).stamp())
+	folder := filepath.Join(dir, "folder")
+	require.NoError(t, os.Mkdir(folder, 0o700))
+	refused := []struct {
+		verb string
+		args map[string]string
+	}{
+		{psPrepCloudBootDisk, map[string]string{"ImagePath": image, "VhdPath": disk}},
+		{psPrepCloudBootDisk, map[string]string{"ImagePath": temp, "VhdPath": disk}},
+		{psPrepRawImage, map[string]string{"ImagePath": raw, "TempPath": temp}},
+		{psCreateVM, map[string]string{"Name": "web-01", "MemoryMB": "1024", "CPU": "1", "VHDPath": disk, "SwitchName": "sw", "Generation": "2"}},
+		{psNewSeedVHD, map[string]string{"Path": disk, "SizeBytes": "1"}},
+		{psRemoveDiskFile, map[string]string{"Path": disk, "Created": "1"}},
+		{psRemoveDiskFile, map[string]string{"Path": folder, "Created": stat(folder).created}},
+	}
+	for _, tc := range refused {
+		_, err := tr.ExecutePS(ctx, tc.verb, tc.args)
+		require.Error(t, err, tc.verb)
+		assert.ErrorIs(t, diskVerbError("web-01", disk, tc.verb, err), ErrDiskFileExists)
+	}
+	for _, path := range []string{disk, temp} {
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, "kept data", string(got))
+	}
+	assert.DirExists(t, folder)
+
+	for range 2 { // no file there is not an error
+		_, err = tr.ExecutePS(ctx, psRemoveDiskFile, map[string]string{"Path": disk, "Created": first.created})
+		require.NoError(t, err)
+		assert.NoFileExists(t, disk)
+	}
 }
 
 // TestPreamble_PossibleOwnersFilterUsesStringCoercion guards the regression the

@@ -47,6 +47,10 @@ type StewardInfo struct {
 	HealthReasons []stewardHealthReason `json:"health_reasons,omitempty"`
 	// TamperCodes are the codes of the last tamper alarm; set only for a tampered steward.
 	TamperCodes []string `json:"tamper_codes,omitempty"`
+	// NeverConnected is set for a steward that registered and never connected.
+	NeverConnected *stewardNeverConnected `json:"never_connected,omitempty"`
+	// DNAUnreadable reports that the controller cannot read the stored DNA of the steward.
+	DNAUnreadable bool `json:"dna_unreadable,omitempty"`
 }
 
 // stewardKey returns the unambiguous per-steward output key used as the JSON

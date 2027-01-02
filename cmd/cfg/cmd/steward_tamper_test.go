@@ -287,3 +287,17 @@ func TestStewardTamperRepair_Flags(t *testing.T) {
 	require.NotNil(t, f.Lookup("reason"))
 	assert.Nil(t, f.Lookup("force"))
 }
+
+func banAgainst(t *testing.T, serverURL string) error {
+	t.Helper()
+	setTamperFlags(t, serverURL, true, "")
+	return runStewardTamperBan(stewardTamperBanCmd, []string{"steward-1"})
+}
+
+func TestStewardBan_PrintsRevocationGroups(t *testing.T) {
+	assertRevocationOutput(t, map[string]interface{}{"id": "steward-1", "status": "revoked"}, banAgainst)
+}
+
+func TestStewardBan_CertificatesNotFoundFails(t *testing.T) {
+	assertCertificatesNotFoundSurfaced(t, banAgainst)
+}

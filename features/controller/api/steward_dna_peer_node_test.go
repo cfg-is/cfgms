@@ -25,10 +25,10 @@ import (
 // DNA the steward stored last.
 
 // setupDNAPeerNodes returns two controller nodes that share the DNA storage and the
-// steward store. Their registries are their own.
+// steward store. Their registries are their own. The logger of node B records its lines.
 func setupDNAPeerNodes(t *testing.T) (nodeA, nodeB *Server, store business.StewardStore, dnaStore *fleetStorage.Manager) {
 	t.Helper()
-	nodeA, nodeB = setupTestServer(t), setupTestServer(t)
+	nodeA, nodeB = setupTestServer(t), setupTestServerWithLogger(t, logging.NewCapturingLogger())
 	seedTenantTree(t, nodeA)
 	seedTenantTree(t, nodeB)
 	dnaStore = wireFleetStorageBackedService(t, nodeA)

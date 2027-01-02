@@ -4,9 +4,12 @@
 package cmd
 
 // Query sets: cfg query-set list, show, kinds, create, update and delete, and
-// cfg role set-query-set. A query set names the fact kinds and osquery tables a
-// caller may ask for. The controller stores and manages the sets and the set of
-// each role; the query workspace that follows enforces them.
+// cfg role set-query-set and set-query-limit. A query set names the fact kinds and
+// osquery tables a caller may ask for; the query limit of a role is the number of
+// questions one holder may ask in a minute. The controller stores and manages the
+// sets, and the set and limit of each role. POST /api/v1/query (cfg query) enforces the
+// fact kinds of the sets, POST /api/v1/query/raw (cfg query raw) the tables of the sets
+// that allow raw queries, and both the limit.
 
 import (
 	"bytes"
@@ -71,9 +74,12 @@ var (
 	querySetAllowRaw    bool
 	querySetFilePath    string
 	querySetTenant      string
-	// roleQuerySetID and roleQuerySetJustification are the flags of cfg role set-query-set.
-	roleQuerySetID            string
-	roleQuerySetJustification string
+	// roleQuerySetID is --query-set of cfg role set-query-set, roleQueryLimit is
+	// --per-minute of cfg role set-query-limit, and roleSettingJustification is the
+	// --justification of both.
+	roleQuerySetID           string
+	roleQueryLimit           int32
+	roleSettingJustification string
 )
 
 var querySetCmd = &cobra.Command{
@@ -86,8 +92,8 @@ has one set;
 'cfg role set-query-set' changes it. The sets minimal-technician, agent-default and all
 are shipped and read-only.
 
-The sets are stored and managed now. They are enforced by the query workspace that
-follows: today no query is allowed or refused because of a set.
+'cfg query' (POST /api/v1/query) enforces the fact kinds of a set, and 'cfg query raw'
+(POST /api/v1/query/raw) its tables when it allows raw queries.
 
 Creating, changing and deleting a set takes a presence tap.`,
 }
@@ -108,10 +114,13 @@ var querySetShowCmd = &cobra.Command{
 
 var querySetKindsCmd = &cobra.Command{
 	Use:   "kinds",
-	Short: "List the fact kinds and safe tables a query set can hold",
+	Short: "List the fact kinds and safe tables a query set can hold, and the risky tables",
 	Long: `List the fact kinds and safe tables a query set can hold. COMMAND LINES marks a table
 that is not private but shows command lines or script text, where people put passwords: a
-set with raw queries (--allow-raw) opens them with the table.`,
+set with raw queries (--allow-raw) opens them with the table.
+
+The risky tables are listed with their reasons. A query over a risky table is refused on the
+platforms shown for it, and a set cannot hold a table that is safe on no platform.`,
 	Args: cobra.NoArgs,
 	RunE: runQuerySetKinds,
 }
@@ -159,7 +168,7 @@ which needs rbac:update-role and takes a presence tap). Only the set changes: a 
 change made at the same time is kept. The set is a shipped set or a custom set of the role's
 tenant or of a tenant above it. System roles cannot be changed.
 
-The set is stored now and enforced by the query workspace that follows.
+POST /api/v1/query enforces the fact kinds of the set.
 
 --justification is required (10 to 1000 plain-text characters).
 
@@ -169,10 +178,29 @@ Example:
 	RunE: runRoleSetQuerySet,
 }
 
+var roleSetQueryLimitCmd = &cobra.Command{
+	Use:   "set-query-limit <role-id>",
+	Short: "Set the question limit of an RBAC role",
+	Long: `Set the query limit of the RBAC role <role-id>: the number of questions one holder of the
+role may ask in a minute, 1 to 6000 (PUT /api/v1/rbac/roles/{id}/query-limit, which needs
+rbac:update-role and takes a presence tap). Only the limit changes. System roles cannot be
+changed.
+
+'cfg query' (POST /api/v1/query) counts the questions and enforces the limit.
+
+--justification is required (10 to 1000 plain-text characters).
+
+Example:
+  cfg role set-query-limit 6f1c2d9e-role --per-minute 120 --justification "helpdesk rollout"`,
+	Args: cobra.ExactArgs(1),
+	RunE: runRoleSetQueryLimit,
+}
+
 // querySetCommands are the commands that reach the controller.
 func querySetCommands() []*cobra.Command {
 	return []*cobra.Command{querySetListCmd, querySetShowCmd, querySetKindsCmd, querySetCreateCmd,
-		querySetUpdateCmd, querySetDeleteCmd, roleSetQuerySetCmd}
+		querySetUpdateCmd, querySetDeleteCmd, roleSetQuerySetCmd,
+		roleSetQueryLimitCmd}
 }
 
 func init() {
@@ -192,13 +220,17 @@ func init() {
 	}
 	querySetCreateCmd.Flags().StringVar(&querySetTenant, "tenant", "", "Tenant that owns the set (default: your own)")
 	roleSetQuerySetCmd.Flags().StringVar(&roleQuerySetID, "query-set", "", "ID of the query set (required)")
-	roleSetQuerySetCmd.Flags().StringVar(&roleQuerySetJustification, "justification", "",
-		"Why the change is made, 10 to 1000 plain-text characters, sent as X-Justification (required)")
+	roleSetQueryLimitCmd.Flags().Int32Var(&roleQueryLimit, "per-minute", 0,
+		"Questions one holder of the role may ask in a minute, 1 to 6000 (required)")
+	for _, c := range []*cobra.Command{roleSetQuerySetCmd, roleSetQueryLimitCmd} {
+		c.Flags().StringVar(&roleSettingJustification, "justification", "",
+			"Why the change is made, 10 to 1000 plain-text characters, sent as X-Justification (required)")
+	}
 
 	querySetCmd.AddCommand(querySetListCmd, querySetShowCmd, querySetKindsCmd, querySetCreateCmd,
 		querySetUpdateCmd, querySetDeleteCmd)
 	rootCmd.AddCommand(querySetCmd)
-	roleCmd.AddCommand(roleSetQuerySetCmd)
+	roleCmd.AddCommand(roleSetQuerySetCmd, roleSetQueryLimitCmd)
 }
 
 // querySetClient is the client of the query set commands.
@@ -341,6 +373,13 @@ func runQuerySetKinds(cmd *cobra.Command, _ []string) error {
 			CommandLines     bool `json:"command_lines"`
 			Platforms        []string
 		} `json:"tables"`
+		RiskyTables []struct {
+			Name  string
+			Risks []struct {
+				Platforms []string
+				Reason    string
+			}
+		} `json:"risky_tables"`
 	}
 	if err := decodeAccountData(bytes.NewReader(raw), &catalog); err != nil {
 		return err
@@ -358,6 +397,15 @@ func runQuerySetKinds(cmd *cobra.Command, _ []string) error {
 		_, _ = fmt.Fprintf(w, "%s\t%t\t%t\t%t\t%s\n", triggerText(table.Name), table.Minimal, table.Private, table.CommandLines,
 			triggerCell(strings.Join(table.Platforms, ",")))
 	}
+	_, _ = fmt.Fprintln(w, "\t\t")
+	_, _ = fmt.Fprintln(w, "RISKY TABLE\tRISKY ON\tREASON")
+	for _, table := range catalog.RiskyTables {
+		for _, risk := range table.Risks {
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", triggerText(table.Name), triggerCell(strings.Join(risk.Platforms, ",")),
+				triggerText(risk.Reason))
+		}
+	}
+	_, _ = fmt.Fprintln(w, "A query over a risky table is refused on these platforms; a set cannot hold one that is safe nowhere.")
 	return w.Flush()
 }
 
@@ -483,13 +531,27 @@ func runQuerySetDelete(cmd *cobra.Command, args []string) error {
 }
 
 func runRoleSetQuerySet(cmd *cobra.Command, args []string) error {
-	roleID := args[0]
 	if roleQuerySetID == "" {
 		return errors.New("--query-set is required: the ID of the query set; nothing was sent")
 	}
-	// The same rule as for cfg role assign and revoke.
-	roleSubjectJustification = roleQuerySetJustification
-	justification, err := roleSubjectJustificationValue()
+	return sendRoleSetting(cmd, args[0], "query-set", map[string]any{"query_set_id": roleQuerySetID},
+		"failed to set the query set of the role",
+		fmt.Sprintf("Role %s now uses query set %s", triggerText(args[0]), triggerText(roleQuerySetID)))
+}
+
+func runRoleSetQueryLimit(cmd *cobra.Command, args []string) error {
+	if !cmd.Flags().Changed("per-minute") {
+		return errors.New("--per-minute is required: the questions one holder may ask in a minute; nothing was sent")
+	}
+	return sendRoleSetting(cmd, args[0], "query-limit", map[string]any{"query_limit": roleQueryLimit},
+		"failed to set the query limit of the role",
+		fmt.Sprintf("Role %s now has a query limit of %d per minute", triggerText(args[0]), roleQueryLimit))
+}
+
+// sendRoleSetting sends PUT /api/v1/rbac/roles/{id}/<setting> with --justification, and
+// prints done, or the controller's JSON with --output json.
+func sendRoleSetting(cmd *cobra.Command, roleID, setting string, body map[string]any, action, done string) error {
+	justification, err := settingJustification()
 	if err != nil {
 		return err
 	}
@@ -497,19 +559,31 @@ func runRoleSetQuerySet(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	path := "/api/v1/rbac/roles/" + url.PathEscape(roleID) + "/" + setting
+	return putSetting(cmd, client, justification, path, body, action, done)
+}
+
+// settingJustification is --justification of a change of a query setting, under the same
+// rule as for cfg role assign and revoke.
+func settingJustification() (string, error) {
+	roleSubjectJustification = roleSettingJustification
+	return roleSubjectJustificationValue()
+}
+
+// putSetting sends body with PUT to path with the justification, and prints done, or the
+// controller's JSON with --output json.
+func putSetting(cmd *cobra.Command, client *APIClient, justification, path string, body map[string]any, action, done string) error {
 	ctx, err := withRequestHeader(cmd.Context(), justificationHeader, justification)
 	if err != nil {
 		return fmt.Errorf("failed to set the justification: %w", err)
 	}
-	path := "/api/v1/rbac/roles/" + url.PathEscape(roleID) + "/query-set"
-	raw, err := querySetCall(ctx, client, http.MethodPut, path, map[string]any{"query_set_id": roleQuerySetID},
-		http.StatusOK, "failed to set the query set of the role")
+	raw, err := querySetCall(ctx, client, http.MethodPut, path, body, http.StatusOK, action)
 	if err != nil {
 		return err
 	}
 	if automationJSON() {
 		return printAutomationJSON(cmd, raw)
 	}
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Role %s now uses query set %s\n", triggerText(roleID), triggerText(roleQuerySetID))
+	_, _ = fmt.Fprintln(cmd.OutOrStdout(), done)
 	return nil
 }

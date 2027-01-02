@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/cfgis/cfgms/features/controller/service"
@@ -89,24 +90,37 @@ func (s *Server) fleetStewardInfo(ctx context.Context, stewardID string) (*servi
 
 // durableStewardRecord fetches one steward from the durable store, or nil when
 // there is no store, no such record, or the lookup fails. Used as the
-// cluster-wide fallback when a steward is not attached to this node.
+// cluster-wide fallback when a steward is not attached to this node. A caller that
+// must tell a failed lookup from a missing record uses readStewardRecord.
 func (s *Server) durableStewardRecord(ctx context.Context, stewardID string) *business.StewardRecord {
-	store := s.stewardStore
-	if store == nil {
-		return nil
-	}
-	rec, err := store.GetSteward(ctx, stewardID)
+	rec, err := s.readStewardRecord(ctx, stewardID)
 	if err != nil {
-		// ErrStewardNotFound is the ordinary "no such steward" answer and is not
-		// worth logging on a lookup path; anything else is a real store problem.
-		if !errors.Is(err, business.ErrStewardNotFound) {
-			s.logger.Error("Durable steward lookup failed",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
 		return nil
 	}
 	return rec
+}
+
+// readStewardRecord fetches one steward from the durable store. The record is nil
+// with a nil error when there is no store or no such record. A lookup that fails is
+// logged here and returned as an error.
+func (s *Server) readStewardRecord(ctx context.Context, stewardID string) (*business.StewardRecord, error) {
+	store := s.stewardStore
+	if store == nil {
+		return nil, nil
+	}
+	rec, err := store.GetSteward(ctx, stewardID)
+	if err == nil {
+		return rec, nil
+	}
+	// ErrStewardNotFound is the ordinary "no such steward" answer and is not
+	// worth logging on a lookup path; anything else is a real store problem.
+	if errors.Is(err, business.ErrStewardNotFound) {
+		return nil, nil
+	}
+	s.logger.Error("Durable steward lookup failed",
+		"steward_id", logging.SanitizeLogValue(stewardID),
+		"error", logging.SanitizeLogValue(err.Error()))
+	return nil, err
 }
 
 // recordLastSeen is the last_seen of a steward known from its durable record alone: its
@@ -151,8 +165,10 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 		KeyProtectionLevel: rec.KeyProtectionLevel,
 		KeyAlgorithm:       effectiveKeyAlgorithm(rec.KeyAlgorithm),
 		HealthReasons:      healthReasonsFromRecord(rec),
+		Removal:            agentRemovalViewOf(rec),
 	}
 	setLauncherView(&info, business.LauncherReportOf(rec))
+	setNeverConnected(&info, rec)
 	s.attachTamperCodesTo(r.Context(), &info)
 	if rec.TenantID == "" {
 		// The compliance reads refuse such a record: it does not say who may read it.
@@ -173,16 +189,21 @@ func effectiveKeyAlgorithm(stored string) string {
 	return stored
 }
 
-// healthReasonsFromRecord converts a durable record's reason set to its API
-// form, re-applying the per-field caps so an over-long value can never leave
-// the controller even if it reached the store by another path. Returns nil for
-// an empty set.
+// healthReasonsFromRecord converts the reasons a durable record shows
+// (StewardRecord.ShownHealthReasons) to their API form. Returns nil for an empty set.
 func healthReasonsFromRecord(rec *business.StewardRecord) []HealthReasonInfo {
-	if rec == nil || len(rec.HealthReasons) == 0 {
+	return healthReasonInfos(rec.ShownHealthReasons())
+}
+
+// healthReasonInfos converts stored reasons to their API form, re-applying the per-field
+// caps so an over-long value can never leave the controller even if it reached the store
+// by another path. Returns nil for an empty set.
+func healthReasonInfos(records []business.HealthReasonRecord) []HealthReasonInfo {
+	if len(records) == 0 {
 		return nil
 	}
-	in := make([]controlplaneTypes.HealthReason, len(rec.HealthReasons))
-	for i, r := range rec.HealthReasons {
+	in := make([]controlplaneTypes.HealthReason, len(records))
+	for i, r := range records {
 		in[i] = controlplaneTypes.HealthReason{Component: r.Component, Code: r.Code, Message: r.Message}
 	}
 	capped := controlplaneTypes.TruncateHealthReasons(in)
@@ -193,31 +214,74 @@ func healthReasonsFromRecord(rec *business.StewardRecord) []HealthReasonInfo {
 	return out
 }
 
-// attachHealthReasons fills HealthReasons on each already-tenant-scoped list row
-// from the durable store with one batch read. Rows outside the list are never
-// looked up, so a scoped caller sees reasons only for stewards it may read. A
-// missing or failing store leaves the rows without reasons rather than failing
-// the list.
-func (s *Server) attachHealthReasons(ctx context.Context, list []StewardInfo) {
+// connectionUnknownMessage is the message of the connection.unknown health reason.
+const connectionUnknownMessage = "The steward has not reported why its control connection is not open."
+
+// setNeverConnected marks a view whose status is "registered" and whose durable record
+// rec has had no connection: it sets NeverConnected, clears ConnectedAt and makes one health
+// reason that of the control connection: the reported connection failure, with its time as
+// LastAttemptAt, or connection.unknown when none was reported. A view in another status
+// does not show a reported failure. It must run after the view has its final status and the
+// record's health reasons.
+func setNeverConnected(info *StewardInfo, rec *business.StewardRecord) {
+	if !rec.NeverConnected() {
+		return
+	}
+	failure, reported := rec.ConnectionFailure()
+	neverConnected := info.Status == string(business.StewardStatusRegistered)
+	if !neverConnected && !reported {
+		return
+	}
+	info.HealthReasons = slices.DeleteFunc(info.HealthReasons, func(r HealthReasonInfo) bool {
+		return r.Component == controlplaneTypes.ComponentControlConnection
+	})
+	if !neverConnected {
+		return
+	}
+	info.ConnectedAt = time.Time{}
+	info.NeverConnected = &NeverConnectedInfo{
+		RegisteredAt:   rec.RegisteredAt,
+		WaitingSeconds: max(int64(time.Since(rec.RegisteredAt)/time.Second), 0),
+	}
+	if !reported {
+		info.HealthReasons = append(info.HealthReasons, HealthReasonInfo{
+			Component: controlplaneTypes.ComponentControlConnection,
+			Code:      controlplaneTypes.ReasonCodeConnectionUnknown,
+			Message:   connectionUnknownMessage,
+		})
+		return
+	}
+	info.NeverConnected.LastAttemptAt = &failure.At
+	info.HealthReasons = append(info.HealthReasons, healthReasonInfos([]business.HealthReasonRecord{failure})...)
+}
+
+// attachRecordFacts fills HealthReasons, Removal and NeverConnected on each
+// already-tenant-scoped list row from the durable store with one batch read. Rows
+// outside the list are never looked up, so a scoped caller sees them only for stewards
+// it may read. A missing or failing store leaves the rows without them rather than
+// failing the list.
+func (s *Server) attachRecordFacts(ctx context.Context, list []StewardInfo) {
 	store := s.stewardStore
 	if store == nil || len(list) == 0 {
 		return
 	}
 	records, err := store.ListStewards(ctx)
 	if err != nil {
-		s.logger.Warn("Failed to read steward health reasons for list",
+		s.logger.Warn("Failed to read steward records for list",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
 	byID := make(map[string]*business.StewardRecord, len(records))
 	for _, rec := range records {
-		if rec != nil && len(rec.HealthReasons) > 0 {
+		if rec != nil {
 			byID[rec.ID] = rec
 		}
 	}
 	for i := range list {
 		if rec, ok := byID[list[i].ID]; ok {
 			list[i].HealthReasons = healthReasonsFromRecord(rec)
+			list[i].Removal = agentRemovalViewOf(rec)
+			setNeverConnected(&list[i], rec)
 		}
 	}
 }

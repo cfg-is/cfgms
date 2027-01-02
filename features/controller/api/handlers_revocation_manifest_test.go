@@ -32,18 +32,17 @@ import (
 // uses for an unscoped admin). This is the only principal the endpoint serves —
 // API keys always carry a tenant, since generateEphemeralKey rejects an empty
 // tenant ID, so a scoped key can never reach the manifest.
-func unscopedAdminManifestRequest(t *testing.T, certMgr *cert.Manager) *http.Request {
+func unscopedAdminManifestRequest(t *testing.T, server *Server, certMgr *cert.Manager) *http.Request {
 	t.Helper()
-	adminCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	adminCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       "operator-admin",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(adminCert.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 
 	req := httptest.NewRequest("GET", "/api/v1/certificates/revocation-manifest", nil)
 	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{x509Cert}}
@@ -69,7 +68,7 @@ func serveManifest(t *testing.T, server *Server, req *http.Request) (*httptest.R
 // getRevocationManifest requests the manifest as an unscoped mTLS admin.
 func getRevocationManifest(t *testing.T, server *Server, certMgr *cert.Manager) (*httptest.ResponseRecorder, SignedRevocationManifest) {
 	t.Helper()
-	return serveManifest(t, server, unscopedAdminManifestRequest(t, certMgr))
+	return serveManifest(t, server, unscopedAdminManifestRequest(t, server, certMgr))
 }
 
 // TestHandleGetRevocationManifest_SignatureVerifies verifies the manifest's
@@ -106,13 +105,12 @@ func TestHandleGetRevocationManifest_RevokeIncreasesVersionAndSerials(t *testing
 	server, certMgr := setupCertTestServer(t)
 	ensureSharedSigningCertificate(t, certMgr)
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-manifest-revoke",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-manifest-revoke",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	recBefore, before := getRevocationManifest(t, server, certMgr)
 	require.Equal(t, http.StatusOK, recBefore.Code, "body: %s", recBefore.Body.String())
@@ -136,13 +134,12 @@ func TestHandleGetRevocationManifest_SerialsSorted(t *testing.T) {
 	ensureSharedSigningCertificate(t, certMgr)
 
 	for i := 0; i < 3; i++ {
-		issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+		issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 			CommonName:   "steward-sort-order",
 			Organization: "Test CFGMS",
 			ClientID:     "steward-sort-order",
 			ValidityDays: 365,
 		})
-		require.NoError(t, err)
 		require.NoError(t, certMgr.Revoke(issued.SerialNumber))
 	}
 
@@ -159,7 +156,7 @@ func TestHandleGetRevocationManifest_SerialsSorted(t *testing.T) {
 // by a standalone manager because the server under test has none.
 func TestHandleGetRevocationManifest_NilCertManager_Returns503(t *testing.T) {
 	server := setupTestServer(t) // no cert manager
-	rec, _ := serveManifest(t, server, unscopedAdminManifestRequest(t, newTestCertManager(t)))
+	rec, _ := serveManifest(t, server, unscopedAdminManifestRequest(t, server, newTestCertManager(t)))
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }
 
@@ -202,13 +199,12 @@ func TestHandleGetRevocationManifest_TenantScopedCallerDenied(t *testing.T) {
 	ensureSharedSigningCertificate(t, certMgr)
 
 	// A revoked certificate belonging to a steward outside the caller's tenant.
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-other-tenant",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-other-tenant",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 	require.NoError(t, certMgr.Revoke(issued.SerialNumber))
 
 	scopedKey := NewEphemeralTestKey(t, server, []string{"certificate:list"}, "client-1", 5*time.Minute)
@@ -235,13 +231,12 @@ func TestHandleGetRevocationManifest_UnscopedCallerServedFleetWide(t *testing.T)
 	server, certMgr := setupCertTestServer(t)
 	ensureSharedSigningCertificate(t, certMgr)
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-any-tenant",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-any-tenant",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 	require.NoError(t, certMgr.Revoke(issued.SerialNumber))
 
 	rec, body := getRevocationManifest(t, server, certMgr)
@@ -467,13 +462,12 @@ func TestHandleGetRevocationManifest_NoWebAuthnCredentials_EmptyRoster(t *testin
 // controllerService.TenantForDevice to a registered device (Issue #4400).
 func stewardManifestRequest(t *testing.T, certMgr *cert.Manager, stewardID string) *http.Request {
 	t.Helper()
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   stewardID,
 		Organization: "Test CFGMS",
 		ClientID:     stewardID,
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
 	require.NoError(t, err)
 
@@ -511,13 +505,12 @@ func TestHandleGetStewardRevocationManifest_RegisteredStewardSucceeds(t *testing
 	const stewardID = "steward-manifest-ok"
 	require.NoError(t, server.controllerService.RegisterSteward(stewardID, "client-1", "", "active"))
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-manifest-ok-revoked-cert",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-manifest-ok-revoked-cert",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 	require.NoError(t, certMgr.Revoke(issued.SerialNumber))
 
 	rec, body := getStewardRevocationManifest(t, server, certMgr, stewardID)
@@ -580,13 +573,12 @@ func TestHandleGetStewardRevocationManifest_RevokedCertificateRefused(t *testing
 	const stewardID = "steward-manifest-revoked-cert"
 	require.NoError(t, server.controllerService.RegisterSteward(stewardID, "client-1", "", "active"))
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   stewardID,
 		Organization: "Test CFGMS",
 		ClientID:     stewardID,
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
 	require.NoError(t, err)
 
@@ -838,10 +830,9 @@ func TestHandleGetRevocationManifest_AuthorizedWebAuthnCredentials_CarriesCovere
 // stamped, for the shapes the roster must refuse.
 func issueRosterCert(t *testing.T, certMgr *cert.Manager, accountID string, marker func(*x509.Certificate)) string {
 	t.Helper()
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "roster-signer", ValidityDays: 30, KeySize: 2048, ClientID: accountID, TemplateModifier: marker,
+	issued := issueTestOperatorCert(t, certMgr, &cert.ClientCertConfig{
+		CommonName: "roster-signer", ValidityDays: 30, ClientID: accountID, TemplateModifier: marker,
 	})
-	require.NoError(t, err)
 	return issued.SerialNumber
 }
 

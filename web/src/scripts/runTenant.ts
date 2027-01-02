@@ -26,7 +26,7 @@ import { useMemo } from 'react'
 import { apiFetch } from '../api/client.ts'
 import { useAuth } from '../auth/AuthContext.tsx'
 import { useTenantList, type TenantInfo } from '../tenants/useTenants.ts'
-import { ownTenantLabel, tenantsBelow, type RunTenantOption } from '../workflow/runTenants.ts'
+import { ownTenantLabel, tenantLabel, tenantsBelow, type RunTenantOption } from '../workflow/runTenants.ts'
 
 export interface RunTenant {
   /** The tenants below the person's own the run can run in; none when there are none. */
@@ -63,11 +63,29 @@ function rootTenantId(tenants: TenantInfo[]): string | null {
   return roots.length === 1 ? roots[0]!.id : null
 }
 
-/** The run tenant of the choice `chosen` ('' for the person's own tenant). */
-export function useRunTenant(chosen: string): RunTenant {
+/* The signed-in person and the tenant list the console lists for them. */
+function useCallerTenants() {
   const { principal } = useAuth()
   const ownId = principal?.tenantId ?? ''
   const { tenants, loading, error } = useTenantList({ enabled: principal !== null, pendingDeletion: false })
+  return { principal, ownId, tenants, loading: principal === null || loading, error }
+}
+
+/**
+ * The person's own tenant, as a label "name (id)": the root tenant for a
+ * root-scoped person. The ID alone, or "The root tenant", when the list cannot
+ * name it; "Reading…" until the person and the list are read.
+ */
+export function useOwnTenant(): { label: string; loading: boolean } {
+  const { ownId, tenants, loading } = useCallerTenants()
+  const id = ownId || rootTenantId(tenants)
+  if (loading) return { label: 'Reading…', loading }
+  return { label: id ? tenantLabel(tenants, id) : 'The root tenant', loading }
+}
+
+/** The run tenant of the choice `chosen` ('' for the person's own tenant). */
+export function useRunTenant(chosen: string): RunTenant {
+  const { principal, ownId, tenants, loading, error } = useCallerTenants()
   const options = useMemo(() => tenantsBelow(tenants, ownId), [tenants, ownId])
   const tenant = options.some((o) => o.id === chosen) ? chosen : ''
   let stewardTenant: string | null = null
@@ -78,7 +96,7 @@ export function useRunTenant(chosen: string): RunTenant {
     ownLabel: ownTenantLabel(tenants, ownId),
     tenant,
     stewardTenant,
-    loading: principal === null || loading,
+    loading,
     rootOnly: ownId === '' || (own !== undefined && own.parent_id === ''),
     error,
   }

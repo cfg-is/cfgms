@@ -3,6 +3,8 @@
 
 package osquery
 
+const firewallKind = "firewall_state"
+
 var securityFactKinds = []FactKind{
 	live("certificates", "Certificates in the certificate stores.", columns(
 		"common_name", "subject common name",
@@ -20,18 +22,21 @@ var securityFactKinds = []FactKind{
 		"signatures_up_to_date", "1 when signatures are current, empty when not reported",
 	), map[string]LiveQuery{
 		"darwin": query("SELECT 'application_control' AS type, 'gatekeeper' AS name, "+
-			"CASE assessments_enabled WHEN 1 THEN 'on' ELSE 'off' END AS state, '' AS signatures_up_to_date FROM gatekeeper",
+			"CASE assessments_enabled WHEN 1 THEN 'on' WHEN 0 THEN 'off' ELSE 'unknown' END AS state, '' AS signatures_up_to_date FROM gatekeeper",
 			"gatekeeper"),
-		"windows": query("SELECT type, name, state, signatures_up_to_date FROM windows_security_products",
-			"windows_security_products"),
+		// Windows Server has no Security Center service. The table is empty there, as it is
+		// when the service does not answer.
+		"windows": orUnable("type IS NOT NULL", "Windows Security Center names no security product on this device, so its products are not known",
+			query("SELECT type, name, state, signatures_up_to_date "+
+				fromOrNull+"windows_security_products ON one = 1", "windows_security_products")),
 	}),
-	live("firewall_state", "State of the host firewall.", columns(
-		"name", "firewall the state is from",
-		"state", "state as the platform reports it",
+	storedOn(live(firewallKind, "State of the host firewall. On Windows it is read from stored facts, with one "+
+		"row for each of the profiles domain, private and public.", columns(
+		"name", "firewall the state is from, on Windows the profile",
+		"state", "on or off; on Windows unknown when the device could not read it",
 	), map[string]LiveQuery{
-		"darwin": query("SELECT 'application_firewall' AS name, CASE global_state WHEN 0 THEN 'off' ELSE 'on' END AS state FROM alf",
-			"alf"),
-		"windows": query("SELECT 'windows_security_center' AS name, firewall AS state FROM windows_security_center",
-			"windows_security_center"),
-	}),
+		"darwin": orUnable("ifnull(global_state IN (0, 1, 2), 0)", "macOS gives no state of the application firewall on this device",
+			query("SELECT 'application_firewall' AS name, CASE global_state WHEN 0 THEN 'off' ELSE 'on' END AS state "+
+				fromOrNull+"alf ON one = 1", "alf")),
+	}), "windows"),
 }

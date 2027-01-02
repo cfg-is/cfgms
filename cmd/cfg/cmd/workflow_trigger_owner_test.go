@@ -92,7 +92,9 @@ func TestWorkflowTriggerList_OwnershipColumnsAndAttention(t *testing.T) {
 	assert.Regexp(t, `1\.2\.0\s+alice\s+2 tenants\s+grant grant-7\s+stopped$`, rowWith(t, out, "trg-grant"))
 	assert.Regexp(t, `2\.0\.0\s+carol\s+clients\s+owner\s+-$`, rowWith(t, out, "trg-own"))
 
-	for _, v := range []string{"owner_unknown", "not_pinned", "stopped"} {
+	flagHelp := workflowTriggerListCmd.Flags().Lookup("attention").Usage
+	for _, v := range []string{"owner_unknown", "not_pinned", "stopped", "schedule_off", "cannot_run", "any"} {
+		assert.Contains(t, flagHelp, v, "the help of the flag names every value it takes")
 		ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"triggers": []any{}}))
 		_, err := runTriggerCmd(t, "workflow", "trigger", "list", "--attention", v, "--url", ts.URL)
 		require.NoError(t, err)
@@ -333,6 +335,8 @@ func TestWorkflowTriggerSet_ChangesOnlyWhatWasGiven(t *testing.T) {
 		{"tenants and grant", []string{"--tenants", "c1,c2", "--grant", "grant-7"}, map[string]string{
 			"scope": `{"mode":"tenants","tenants":["c1","c2"]}`, "authority": `{"kind":"grant","grant_id":"grant-7"}`}},
 		{"owner authority", []string{"--owner-authority"}, map[string]string{"authority": `{"kind":"owner"}`}},
+		{"schedule off", []string{"--schedule-enabled=false"}, map[string]string{"schedule": `{"cron_expression":"0 2 * * *","enabled":false}`}},
+		{"schedule on", []string{"--schedule-enabled"}, map[string]string{"schedule": `{"cron_expression":"0 2 * * *","enabled":true}`}},
 	}
 	var fetched map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal([]byte(fetchedTrigger), &fetched))
@@ -357,6 +361,14 @@ func TestWorkflowTriggerSet_ChangesOnlyWhatWasGiven(t *testing.T) {
 			assert.Contains(t, out, "Trigger changed")
 		})
 	}
+}
+
+func TestWorkflowTriggerSet_ScheduleOfATriggerWithoutOne(t *testing.T) {
+	ciReportOnFailure(t)
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, ownedTrigger("trg-1")))
+	_, err := runTriggerCmd(t, "workflow", "trigger", "set", "trg-1", "--schedule-enabled", "--url", ts.URL)
+	require.ErrorContains(t, err, "the trigger has no schedule")
+	assert.Equal(t, []triggerRequest{{http.MethodGet, "/api/v1/triggers/trg-1", ""}}, ts.requests(), "nothing is written")
 }
 
 func TestWorkflowTriggerSet_NotOwnerAndMissingTrigger(t *testing.T) {
@@ -798,6 +810,25 @@ func TestWorkflowTrigger_FailedStartSaysWhy(t *testing.T) {
 	out, err = runTriggerCmd(t, "workflow", "trigger", "executions", "trg-1", "--url", ts.URL)
 	require.NoError(t, err)
 	assert.Regexp(t, `failed\s.*exec_1\s+step_not_permitted`, out)
+}
+
+// An active trigger whose schedule error_handling stopped is marked in the list with no next
+// run, and show says why.
+func TestWorkflowTrigger_ScheduleStoppedByErrorHandling(t *testing.T) {
+	ciReportOnFailure(t)
+	const why = "error_handling stopped the schedule at 2030-01-02T02:00:00Z after 1 failed start"
+	stopped := scheduleTrigger("trg-1", "nightly", nil)
+	stopped["status"], stopped["attention"], stopped["status_reason"] = "active", []string{"stopped"}, why
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, stopped))
+	out, err := runTriggerCmd(t, "workflow", "trigger", "show", "trg-1", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `(?m)^attention:\s+stopped$`, out)
+	assert.Regexp(t, `(?m)^status_reason:\s+`+why+`$`, out)
+
+	ts = newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"triggers": []any{stopped}}))
+	out, err = runTriggerCmd(t, "workflow", "trigger", "list", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `trg-1\s+nightly\s+schedule\s+active\s+\S+\s+-\s.*stopped`, out)
 }
 
 // A trigger whose schedule cannot run is marked in the list, and show says why; enabling one

@@ -396,9 +396,10 @@ real launchd) and `windows-launcher-guard-live` on `windows-latest` (runs
 `changes.outputs.live_launcher == 'true'`: they run on the daily `schedule`, on a manual `workflow_dispatch`, and on a pull
 request that changes launcher or install code. `scripts/live-launcher-pr-filter.sh` decides that for a pull request from an
 explicit list of paths, not from the Go package closure (the rollout tests build `features/controller/api`, whose closure is
-nearly the whole controller). The list names the launcher update code (`features/steward/launcherupdate/`), the launcher program
+nearly the whole controller). The list names the launcher update code (`features/steward/launcherupdate/`,
+`features/steward/detachedjob/`), the launcher program
 (`cmd/cfgms-steward-launcher/`), the steward install code (`cmd/steward/service/` and the launcher guard and registration-token
-files of `cmd/steward/`), the launcher and upgrade files of `features/steward/client/` and `features/controller/api/`, the
+files of `cmd/steward/`), the full removal (`features/steward/removal/`, `cmd/steward/full_removal*`), the launcher and upgrade files of `features/steward/client/` and `features/controller/api/`, the
 launcher declaration files of `features/controller/service/` and `pkg/config/`, `pkg/modules/trust/launcher.go`, the floor release
 inputs (`scripts/compat/build-tag-steward.sh`, `test/compat/steward-support.yaml`), the PR workflow, the filter and
 `scripts/macos-gate-rule.sh`; the script holds the exact entries. `go.mod` and `go.sum` are not in it: the daily run covers a
@@ -420,7 +421,9 @@ baked in with the release build's `-ldflags -X`) and launchers, installs the ste
 production service (`cfgms-steward.service` on Linux, the `com.cfgms.steward` LaunchDaemon on macOS, the `CFGMSSteward` service on Windows) at the production paths, registers it with a controller in the test process, rolls out a
 new launcher (committed) and one that cannot start (rolled back to the previous launcher), then calls the launcher rollback route
 to make the steward run the older installed launcher again (committed), and asserts the fixed path bytes,
-the guard's result and the reports the controller receives. Without `CFGMS_LIVE_STEWARD_INSTALL=1` it skips, so it never
+the guard's result and the reports the controller receives. Last it runs `cfgms-steward uninstall --purge --all` twice from the
+install bundle and asserts that no service, guard, `cfgms` account (Linux) or CFGMS-named path, to a depth of four below the system folders it looks in, is left that was
+not there before the install. Without `CFGMS_LIVE_STEWARD_INSTALL=1` it skips, so it never
 installs the production service in a unit leg; with it, it fails without root or when a steward install exists. Its cleanup
 uninstalls with `--purge` and removes what is left at the production paths.
 The rollout tests also start from the support floor release's launcher (`floor:` in `test/compat/steward-support.yaml`):

@@ -21,6 +21,21 @@ function withAttrs(attributes: Record<string, string>, extra: Partial<Steward> =
   return { id: 'stw-1', dna: { hostname: 'h', attributes }, ...extra }
 }
 
+describe('name column', () => {
+  const name = COLUMNS.find((c) => c.key === 'name')
+
+  it('shows the hostname, else the ID', () => {
+    expect(name?.value(withAttrs({}))).toBe('h')
+    expect(name?.value({ id: 'stw-1' })).toBe('stw-1')
+  })
+
+  it('marks a steward whose stored DNA cannot be read', () => {
+    const entry = { id: 'stw-1', dna: {}, dna_unreadable: true }
+    const steward = parseStewardPage({ stewards: [entry], total: 1, limit: 50, offset: 0 }).stewards[0]
+    expect(steward && name?.value(steward)).toBe('stw-1 (DNA unreadable)')
+  })
+})
+
 describe('launcher column', () => {
   it('is an optional mono column labelled Launcher', () => {
     expect(launcher?.label).toBe('Launcher')

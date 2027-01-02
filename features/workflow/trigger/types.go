@@ -137,7 +137,7 @@ type Trigger struct {
 	// trigger's own tenant.
 	Scope *TriggerScope `json:"scope,omitempty" yaml:"scope,omitempty"`
 
-	// Authority is whose authority the trigger's runs act under; nil means the owner's.
+	// Authority is whose authority the trigger's runs start under; nil means the owner's.
 	Authority *TriggerAuthority `json:"authority,omitempty" yaml:"authority,omitempty"`
 
 	// WorkflowVersion is the pinned semantic version of WorkflowName.
@@ -163,11 +163,12 @@ type Trigger struct {
 	ScheduledAt time.Time `json:"scheduled_at,omitzero" yaml:"-"`
 
 	// Attention lists what an admin must look at (owner_unknown, not_pinned, stopped,
-	// cannot_run). It is computed on returned copies and never persisted.
+	// schedule_off, cannot_run). It is computed on returned copies and never persisted.
 	Attention []string `json:"attention,omitempty" yaml:"-"`
 
-	// StatusReason says why this node could not set the trigger up to fire (status error).
-	// It is found when the trigger is loaded and never persisted.
+	// StatusReason says why this node could not set the trigger up to fire (status error,
+	// found when the trigger is loaded), that error_handling stopped its schedule, or, in the
+	// list and get, why a fire finds no version to run. Never persisted.
 	StatusReason string `json:"status_reason,omitempty" yaml:"-"`
 
 	// LastFire is the outcome of the trigger's last fire (fire.go). Server-set only.
@@ -179,6 +180,12 @@ type Trigger struct {
 	// additive JSON: a node one version behind ignores it and may drop it when it
 	// writes its own fire record, which loses history, not data it depends on.
 	RecentFires []FireRecord `json:"recent_fires,omitempty" yaml:"-"`
+
+	// ScheduleFailures counts the starts of the schedule that failed in a row and says when
+	// error_handling stopped it (schedule_failures.go). Server-set only, written with
+	// LastFire and answered through ErrorHandling, Attention and StatusReason. Additive JSON
+	// in the config payload, like RecentFires.
+	ScheduleFailures *ScheduleFailures `json:"schedule_failures,omitempty" yaml:"-"`
 
 	// Stopped records why the trigger was stopped: by a fire (its owner was deleted,
 	// its grant revoked) or by an administrator who revoked its owner's set-up
@@ -211,7 +218,7 @@ type ScheduleConfig struct {
 	// CurrentRuns tracks the number of executions so far
 	CurrentRuns int `json:"current_runs,omitempty" yaml:"current_runs,omitempty"`
 
-	// Enabled allows temporarily disabling the schedule
+	// Enabled false turns the schedule off while the trigger stays active (scheduleOff)
 	Enabled bool `json:"enabled" yaml:"enabled"`
 
 	// Jitter adds randomness to execution time (in seconds)
@@ -309,6 +316,15 @@ type WebhookAuth struct {
 
 	// BasicAuth for HTTP Basic authentication
 	BasicAuth *BasicAuth `json:"basic_auth,omitempty" yaml:"basic_auth,omitempty"`
+}
+
+// holdsCredential reports whether a names a value that goes to the secret store.
+func (a *WebhookAuth) holdsCredential() bool {
+	if a == nil {
+		return false
+	}
+	basic := a.BasicAuth != nil && (a.BasicAuth.Username != "" || a.BasicAuth.Password != "")
+	return basic || a.Secret != "" || a.APIKey != "" || a.BearerToken != ""
 }
 
 // WebhookAuthType defines supported webhook authentication types
@@ -513,13 +529,15 @@ type TriggerErrorHandling struct {
 	// OnError defines actions to take on trigger errors
 	OnError TriggerErrorAction `json:"on_error" yaml:"on_error"`
 
-	// NotificationChannels defines where to send error notifications
+	// NotificationChannels is refused at set-up (refuseErrorNotify): a trigger sends no
+	// notification.
 	NotificationChannels []string `json:"notification_channels,omitempty" yaml:"notification_channels,omitempty"`
 
 	// MaxConsecutiveFailures defines when to disable the trigger
 	MaxConsecutiveFailures int `json:"max_consecutive_failures,omitempty" yaml:"max_consecutive_failures,omitempty"`
 
-	// CurrentConsecutiveFailures tracks current consecutive failures
+	// CurrentConsecutiveFailures is the failures in a row (Trigger.ScheduleFailures). It is
+	// computed on returned copies, never taken from a request body and never persisted.
 	CurrentConsecutiveFailures int `json:"current_consecutive_failures,omitempty" yaml:"current_consecutive_failures,omitempty"`
 }
 
@@ -551,7 +569,8 @@ const (
 	// TriggerErrorActionDisable disables the trigger permanently
 	TriggerErrorActionDisable TriggerErrorAction = "disable"
 
-	// TriggerErrorActionNotify sends notifications but continues
+	// TriggerErrorActionNotify is refused at set-up (refuseErrorNotify): a trigger sends no
+	// notification.
 	TriggerErrorActionNotify TriggerErrorAction = "notify"
 )
 
@@ -728,7 +747,8 @@ type TriggerFilter struct {
 	// CreatedBefore filters by creation date
 	CreatedBefore *time.Time `json:"created_before,omitempty"`
 
-	// Attention filters by attention marker: owner_unknown, not_pinned, stopped, cannot_run or any.
+	// Attention filters by attention marker: owner_unknown, not_pinned, stopped, schedule_off,
+	// cannot_run or any (AttentionAny).
 	Attention string `json:"attention,omitempty"`
 
 	// Limit limits the number of results
@@ -757,7 +777,7 @@ type Scheduler interface {
 	UnscheduleWorkflow(ctx context.Context, triggerID string) error
 
 	// AnsweredSchedule returns a copy of the trigger's schedule with NextExecution set to
-	// the next time after now it is due, nil when there is none
+	// the next time after now it is due, nil when there is none or error_handling stopped it
 	AnsweredSchedule(trigger *Trigger, now time.Time) *ScheduleConfig
 
 	// Start starts the scheduler

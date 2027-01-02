@@ -31,11 +31,10 @@ import (
 // maps each const to its Cfgms-* preamble function.
 
 const (
-	// psNewSeedVHD ensures the seed's parent directory exists, deletes any stale
-	// file already at $Path (New-VHD has no overwrite option, and a bounded
-	// seed-phase auto-retry re-enters creating against a partially-built seed,
-	// Issue #3802), then creates the empty dynamic seed disk. The preamble
-	// function is Cfgms-NewSeedVHD.
+	// psNewSeedVHD ensures the seed's parent directory exists and creates the
+	// empty dynamic seed disk. It fails when a file is already at $Path; the
+	// bounded seed-phase auto-retry (Issue #3802) removes its own earlier seed
+	// first (newSeedDisk). The preamble function is Cfgms-NewSeedVHD.
 	psNewSeedVHD = `Cfgms-NewSeedVHD`
 
 	// psMountSeedVHD lays a FAT32 volume (label $Label, default CFGMS_SEED; the
@@ -101,9 +100,10 @@ const (
 
 	// ── cloud-init (Linux VM-from-cloud-image) path (ADR-009 §6) ─────────────
 	//
-	// psPrepCloudBootDisk prepares the VM's boot disk from a cloud image: a raw
-	// image is wrapped with a fixed-VHD footer and converted to a dynamic VHDX (a
-	// .vhdx image is copied as-is), optionally resized. Host-native — no qemu-img,
+	// psPrepCloudBootDisk prepares the VM's boot disk from a cloud image: a .vhd
+	// image, and a raw one that psPrepRawImage has wrapped with a fixed-VHD footer,
+	// is converted to a dynamic VHDX (a .vhdx image is copied as-is), optionally
+	// resized. Host-native — no qemu-img,
 	// no xorriso, no WSL. The cloud image's signed bootloader is never modified.
 	psPrepCloudBootDisk = `Cfgms-PrepCloudBootDisk`
 
@@ -398,6 +398,17 @@ func (m *hypervModule) provisionVM(ctx context.Context, vmName, hostName string,
 		return nil
 	}
 
+	// The seed path is checked before the attempt counts, so a file that is in the
+	// way does not use up the retry budget. A record that is at failed already is
+	// not written again: its UpdatedAt must reach the age at which
+	// sweepStaleSeedMedia deletes the seed media.
+	if err := m.checkSeedFile(ctx, cfg, vmName, record); err != nil {
+		if record.State == ProvisionStateFailed {
+			return err
+		}
+		return m.failProvision(ctx, cfg, vmName, record, err)
+	}
+
 	// RetryCount counts every entry into creating — the original attempt (record
 	// was absent) and every bounded auto-retry re-entry (record was failed;
 	// Issue #3802). advanceProvision persists the whole record below, so bumping
@@ -473,10 +484,8 @@ func (m *hypervModule) runCreateSteps(ctx context.Context, vmName, hostName stri
 				"seed_to_vmstart_gap_ms", vmStartAt.Sub(seedAttachedAt).Milliseconds(),
 			)
 		}
-		if err := m.execStartVM(ctx, cfgResourceID, hostName,
-			map[string]interface{}{"state": "stopped"},
-			map[string]interface{}{"state": "running"}); err != nil {
-			return m.failProvision(ctx, cfg, vmName, record, err)
+		if err := m.startProvisionedVM(ctx, vmName, hostName, cfg, record); err != nil {
+			return err
 		}
 		return m.advanceProvision(ctx, cfg, vmName, record, ProvisionStateInstalling)
 	}
@@ -487,8 +496,6 @@ func (m *hypervModule) runCreateSteps(ctx context.Context, vmName, hostName stri
 // provisionInstaller renders and delivers the unattended answer file, attaches
 // the install media, powers on and advances creating → installing.
 func (m *hypervModule) provisionInstaller(ctx context.Context, vmName, hostName string, cfg *VMConfig, record *ProvisionRecord, generation int) error {
-	cfgResourceID := "vm:" + vmName
-
 	// Render the unattended answer file (os_family dispatch): linux → preseed
 	// (#2046), windows → autounattend.xml (#2047). The per-VM CorrelationID is
 	// baked in so the controller-side reconciler (#2050) can match the registered
@@ -520,10 +527,8 @@ func (m *hypervModule) provisionInstaller(ctx context.Context, vmName, hostName 
 	// Power on and advance creating → installing. The unattended install runs
 	// inside the guest; the host-side module observes no further until the
 	// controller-side reconciler (#2050) flips ready.
-	if err := m.execStartVM(ctx, cfgResourceID, hostName,
-		map[string]interface{}{"state": "stopped"},
-		map[string]interface{}{"state": "running"}); err != nil {
-		return m.failProvision(ctx, cfg, vmName, record, err)
+	if err := m.startProvisionedVM(ctx, vmName, hostName, cfg, record); err != nil {
+		return err
 	}
 
 	m.sendBootKeypress(ctx, vmName, hostName, cfg)
@@ -570,17 +575,9 @@ func (m *hypervModule) deliverWindowsAnswerISO(ctx context.Context, vmName, host
 func (m *hypervModule) deliverLinuxAnswerSeed(ctx context.Context, vmName, hostName string, cfg *VMConfig, record *ProvisionRecord, answerContent string) error {
 	cfgResourceID := "vm:" + vmName
 	seedPath := seedVHDPath(vmName, cfg.VHDPath, m.seedDir)
-	if err := validateSeedPath(seedPath); err != nil {
+	if err := m.newSeedDisk(ctx, cfg, vmName, seedPath, "seed VHDX", record); err != nil {
 		return m.failProvision(ctx, cfg, vmName, record, err)
 	}
-	if _, psErr := m.transport.ExecutePS(ctx, psNewSeedVHD, map[string]string{
-		"Path":      seedPath,
-		"SizeBytes": "268435456",
-	}); psErr != nil {
-		recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname, "New-VHD", cfgResourceID, nil, nil, psErr)
-		return m.failProvision(ctx, cfg, vmName, record, fmt.Errorf("hyperv: create seed VHDX for VM %q: %w", vmName, psErr))
-	}
-	recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname, "New-VHD", cfgResourceID, nil, nil, nil)
 	if _, psErr := m.transport.ExecutePS(ctx, psMountSeedVHD, map[string]string{"Path": seedPath}); psErr != nil {
 		recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname, "Format-Volume", cfgResourceID, nil, nil, psErr)
 		return m.failProvision(ctx, cfg, vmName, record, fmt.Errorf("hyperv: format seed VHDX for VM %q: %w", vmName, psErr))
@@ -758,17 +755,9 @@ func (m *hypervModule) provisionCloudInit(ctx context.Context, vmName, hostName 
 	// FileName2 / StewardDest parameters. The seed MUST be on a local (non-CSV)
 	// path — Mount-VHD against a CSV-resident VHDX hangs (seed_dir handles this).
 	seedPath := seedVHDPath(vmName, cfg.VHDPath, m.seedDir)
-	if err := validateSeedPath(seedPath); err != nil {
+	if err := m.newSeedDisk(ctx, cfg, vmName, seedPath, "CIDATA seed VHDX", record); err != nil {
 		return time.Time{}, m.failProvision(ctx, cfg, vmName, record, err)
 	}
-	if _, psErr := m.transport.ExecutePS(ctx, psNewSeedVHD, map[string]string{
-		"Path":      seedPath,
-		"SizeBytes": "268435456",
-	}); psErr != nil {
-		recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname, "New-VHD", cfgResourceID, nil, nil, psErr)
-		return time.Time{}, m.failProvision(ctx, cfg, vmName, record, fmt.Errorf("hyperv: create CIDATA seed VHDX for VM %q: %w", vmName, psErr))
-	}
-	recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname, "New-VHD", cfgResourceID, nil, nil, nil)
 	if _, psErr := m.transport.ExecutePS(ctx, psMountSeedVHD, map[string]string{
 		"Path":  seedPath,
 		"Label": cidataVolumeLabel,
@@ -999,7 +988,7 @@ func (m *hypervModule) vmIsRunning(ctx context.Context, vmName string) (bool, er
 // finalizeProvision delete that failed transiently. All Remove-Item calls use
 // psDeleteSeedMedia (SilentlyContinue), so absent files are not errors. Paths
 // are derived from seedVHDPath / answerISOPath; if neither seedDir is set nor
-// the VM's VHD path is known from the module cache, the path fails validation
+// the VM's VHD path is known from the module cache or the record, it fails validation
 // and that file is silently skipped.
 func (m *hypervModule) sweepStaleSeedMedia(ctx context.Context) {
 	if m.transport == nil {
@@ -1007,18 +996,15 @@ func (m *hypervModule) sweepStaleSeedMedia(ctx context.Context) {
 	}
 	records := m.provisionRecordsForSweep(ctx)
 	for _, rec := range records {
-		if rec.State == ProvisionStateAbsent {
+		if !seedMediaExpired(rec) {
 			continue
 		}
-		if time.Since(rec.UpdatedAt) < seedMediaTTL {
-			continue
-		}
-		// Derive the VHD path from the module's VM cache. Unknown VMs (deleted
-		// mid-provision) get an empty vhdPath, which is fine when seedDir is set.
+		// Derive the VHD path from the module's VM cache, or from the record. VMs
+		// that neither knows get an empty vhdPath, which is fine when seedDir is set.
 		m.vmsMu.RLock()
 		cachedCfg, ok := m.vms[rec.VMName]
 		m.vmsMu.RUnlock()
-		vhdPath := ""
+		vhdPath := rec.Disk
 		if ok {
 			vhdPath = cachedCfg.VHDPath
 		}
@@ -1027,7 +1013,7 @@ func (m *hypervModule) sweepStaleSeedMedia(ctx context.Context) {
 			answerISOPath(rec.VMName, vhdPath, m.seedDir),
 		} {
 			if !vmNamePattern.MatchString(rec.VMName) || validateSeedMediaPath(mediaPath, vhdPath, m.seedDir) != nil {
-				// Path not derivable (seedDir unset and VM absent from cache) or unsafe; skip.
+				// Path not derivable (seedDir unset and disk path unknown) or unsafe; skip.
 				continue
 			}
 			if _, psErr := m.transport.ExecutePS(ctx, psDeleteSeedMedia, map[string]string{
@@ -1043,28 +1029,36 @@ func (m *hypervModule) sweepStaleSeedMedia(ctx context.Context) {
 	}
 }
 
+// seedMediaExpired reports whether the sweep deletes the seed media of rec. A
+// record at absent counts when it claims files: a create was cut off.
+func seedMediaExpired(rec *ProvisionRecord) bool {
+	if rec.State == ProvisionStateAbsent && len(rec.Made) == 0 {
+		return false
+	}
+	return time.Since(rec.UpdatedAt) >= seedMediaTTL
+}
+
 // deleteSeedMediaForVM synchronously removes any staged seed media (seed VHDX +
 // answer ISO) for vmName. Both deletes are idempotent — psDeleteSeedMedia uses
 // -ErrorAction SilentlyContinue, so an absent file is not an error and no
 // existence pre-check is needed. Failures are logged and swallowed (best-effort,
 // matching finalizeProvision's per-media handling).
 //
-// This is required on the on_existing: recreate and VM-deletion paths, which both
-// call DeleteProvision immediately after removeVM. Once the provision record is
-// gone, sweepStaleSeedMedia's TTL safety net can no longer see the VM, so orphaned
-// media left by those paths would never be collected. On the recreate path a
-// leftover seed VHDX also wedges the rebuild at New-VHD with "The file exists.
-// (0x80070050)" (the Cfgms-NewSeedVHD guard covers the rebuild too). On a genuine
-// VM deletion nothing ever rebuilds, so this synchronous delete is the only thing
-// that reclaims the seed VHDX and the answer ISO.
+// This is required on the VM-deletion path: it removes the provision record, and
+// then sweepStaleSeedMedia's TTL safety net can no longer see the VM. Nothing ever
+// rebuilds, so this synchronous delete is the only thing that reclaims the seed
+// VHDX and the answer ISO.
 func (m *hypervModule) deleteSeedMediaForVM(ctx context.Context, vmName, vhdPath string) {
+	m.deleteSeedMediaFiles(ctx, vmName, vhdPath,
+		seedVHDPath(vmName, vhdPath, m.seedDir), answerISOPath(vmName, vhdPath, m.seedDir))
+}
+
+// deleteSeedMediaFiles is deleteSeedMediaForVM for the files at paths.
+func (m *hypervModule) deleteSeedMediaFiles(ctx context.Context, vmName, vhdPath string, paths ...string) {
 	if m.transport == nil || !vmNamePattern.MatchString(vmName) {
 		return
 	}
-	for _, mediaPath := range []string{
-		seedVHDPath(vmName, vhdPath, m.seedDir),
-		answerISOPath(vmName, vhdPath, m.seedDir),
-	} {
+	for _, mediaPath := range paths {
 		if validateSeedMediaPath(mediaPath, vhdPath, m.seedDir) != nil {
 			// Path not derivable (seedDir unset and VHD path unknown); skip.
 			continue

@@ -9,6 +9,9 @@
 // request id. QuerySteward takes only a query that passed
 // features/modules/extended/osquery.CheckQuery. The steward checks it again.
 //
+// In a cluster a steward's stream is held by one controller node. QuerySteward on
+// another node asks that node (cluster.go).
+//
 // What a steward sends is untrusted: answers for another steward or without a
 // waiting query are dropped and never decoded, an answer in a wrong form is refused,
 // the rows of one question have a limit over all stewards (Budget), and reasons are
@@ -33,6 +36,7 @@ import (
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
+	"github.com/cfgis/cfgms/pkg/controlplane/internaldelivery"
 	"github.com/cfgis/cfgms/pkg/logging"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 )
@@ -44,8 +48,8 @@ const answerTimeout = 10 * time.Second
 // Errors of QuerySteward, for errors.Is. The text of an error that comes from an
 // answer ends with the cleaned reason of the steward.
 var (
-	// ErrStewardNotConnected means the steward has no open OsqueryQuery stream on
-	// this controller node. Nothing was sent.
+	// ErrStewardNotConnected means no controller node that was asked has an open
+	// OsqueryQuery stream of the steward. Nothing was sent.
 	ErrStewardNotConnected = errors.New("osquery: steward not connected to osquery stream")
 	// ErrStewardDisconnected means the stream ended before the answer came.
 	ErrStewardDisconnected = errors.New("osquery: steward disconnected during query")
@@ -65,6 +69,12 @@ var (
 	ErrUnknownOutcome = errors.New("osquery: steward sent an answer without a known outcome")
 	// ErrMalformedAnswer means the rows of the answer break the rules of their form.
 	ErrMalformedAnswer = osquerymodule.ErrMalformedTable
+	// ErrPeerUnreachable means the node that holds the steward's stream could not
+	// be asked, or gave no reply. The text holds no node name and no address.
+	ErrPeerUnreachable = errors.New("osquery: the controller node that holds the connection of the device could not be asked")
+	// ErrTooManyForwarded means the query got no place among those that may run at a
+	// time on other nodes of the cluster. Nothing was sent to the steward.
+	ErrTooManyForwarded = errors.New("too many live questions to devices of other controller nodes are running")
 )
 
 // outcomeErrors maps the outcomes without rows to their errors.
@@ -131,7 +141,7 @@ func (s *stewardStream) take(id string) chan<- *transportpb.OsqueryQueryResponse
 // send sends req when no other request is being sent. A steward that does not
 // read blocks Send, so the caller waits only until ctx ends. The blocked call
 // keeps the turn, so there is never more than one.
-func (s *stewardStream) send(ctx context.Context, req *transportpb.OsqueryQueryRequest) error {
+func (s *stewardStream) send(ctx context.Context, logger logging.Logger, req *transportpb.OsqueryQueryRequest) error {
 	select {
 	case s.turn <- struct{}{}:
 	case <-ctx.Done():
@@ -146,8 +156,10 @@ func (s *stewardStream) send(ctx context.Context, req *transportpb.OsqueryQueryR
 	}()
 	select {
 	case err := <-sent:
-		if err != nil {
-			return fmt.Errorf("osquery: sending request to steward: %w", err)
+		if err != nil { // gRPC ends the stream
+			logger.Warn("Sending a query to a steward failed",
+				"steward_id", logging.SanitizeLogValue(req.GetStewardId()), "error", logging.SanitizeLogValue(err.Error()))
+			return ErrStewardDisconnected
 		}
 		return nil
 	case <-ctx.Done():
@@ -170,6 +182,15 @@ type OsqueryHandler struct {
 	// only when ctx carries the operator-origin marker (Issue #5666).
 	lockdown controlplaneInterfaces.LockdownChecker
 
+	// forwarder asks the node that holds a stream this node does not have. Nil
+	// outside of cluster mode.
+	forwarder Forwarder
+
+	// peerChecks checks the queries that other nodes send for a stream of this node.
+	peerChecks *peerChecks
+	// peerCheckLog limits the log lines about queries that did not pass.
+	peerCheckLog *internaldelivery.LogPause
+
 	// answerTimeout is the constant of the same name. Only tests change it.
 	answerTimeout time.Duration
 }
@@ -185,7 +206,10 @@ func NewOsqueryHandler(logger logging.Logger) *OsqueryHandler {
 	if logger == nil {
 		logger = logging.NewNoopLogger()
 	}
-	return &OsqueryHandler{logger: logger, streams: make(map[string]*stewardStream), answerTimeout: answerTimeout}
+	return &OsqueryHandler{
+		logger: logger, streams: make(map[string]*stewardStream), peerChecks: newPeerChecks(), answerTimeout: answerTimeout,
+		peerCheckLog: internaldelivery.NewLogPause(nil),
+	}
 }
 
 // HandleGRPC holds the OsqueryQuery stream a steward opened until it ends. The
@@ -209,8 +233,8 @@ func (h *OsqueryHandler) HandleGRPC(stream serverStream) error {
 		// The end of this call ends the stream, and with it the receiver.
 		return status.Error(codes.Aborted, "replaced by a newer stream of this steward")
 	case <-stream.Context().Done():
-		// The check for a revoked certificate ends only this context: Recv reads the
-		// one below it and would go on.
+		// The admission check of the server cancels this context when it ends the call.
+		// It lies above the one Recv reads, so it can end first.
 		return status.FromContextError(stream.Context().Err()).Err()
 	}
 }
@@ -264,7 +288,8 @@ func (h *OsqueryHandler) receive(stewardID string, s *stewardStream) error {
 
 // QuerySteward runs q on a connected steward and returns its answer. The answer
 // must come within answerTimeout. A query that gave no rows because the steward
-// refused it, failed, was busy or has no osquery is an error.
+// refused it, failed, was busy or has no osquery is an error. A steward whose
+// stream another node of the cluster holds is asked through that node.
 //
 // The queries of one question share its budget. Rows that no longer fit are left out,
 // and the answer is partial. A nil budget is one of its own for this query.
@@ -275,25 +300,41 @@ func (h *OsqueryHandler) QuerySteward(ctx context.Context, stewardID string, q *
 	if q == nil || q.SQL() == "" {
 		return nil, errors.New("osquery: no checked query")
 	}
-	h.streamsMu.RLock()
-	s := h.streams[stewardID]
-	h.streamsMu.RUnlock()
-	if s == nil {
-		return nil, ErrStewardNotConnected
-	}
 	ctx, cancel := context.WithTimeoutCause(ctx, h.answerTimeout, ErrNoAnswerInTime)
 	defer cancel()
 
+	var resp *transportpb.OsqueryQueryResponse
+	var err error
+	if s := h.stream(stewardID); s != nil {
+		resp, err = h.exchange(ctx, s, stewardID, q)
+	} else {
+		resp, err = h.askPeer(ctx, stewardID, q)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return newAnswer(resp, budget)
+}
+
+// stream returns the query stream of the steward on this node, or nil.
+func (h *OsqueryHandler) stream(stewardID string) *stewardStream {
+	h.streamsMu.RLock()
+	defer h.streamsMu.RUnlock()
+	return h.streams[stewardID]
+}
+
+// exchange sends q over s and returns the steward's answer. ctx bounds it.
+func (h *OsqueryHandler) exchange(ctx context.Context, s *stewardStream, stewardID string, q *osquerymodule.CheckedQuery) (*transportpb.OsqueryQueryResponse, error) {
 	id := rand.Text()
 	answer := s.expect(id)
 	defer s.take(id)
 	req := &transportpb.OsqueryQueryRequest{StewardId: stewardID, RequestId: id, Sql: q.SQL(), Tables: q.Tables()}
-	if err := s.send(ctx, req); err != nil {
+	if err := s.send(ctx, h.logger, req); err != nil {
 		return nil, err
 	}
 	select {
 	case resp := <-answer:
-		return newAnswer(resp, budget)
+		return resp, nil
 	case <-ctx.Done():
 		return nil, context.Cause(ctx)
 	case <-s.done:

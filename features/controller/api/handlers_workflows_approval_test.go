@@ -6,9 +6,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
-	"github.com/cfgis/cfgms/pkg/secrets/providers/steward"
+	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -32,29 +33,36 @@ const (
 	approvalDecider = "decider-user"
 )
 
-// approvalFixture is a real engine over a real approval store and encrypted secret
-// store, behind a real WorkflowHandler.
+// approvalFixture is a real engine over a real approval store and the secret store that the
+// controller opens (NewSecretStore), behind a real WorkflowHandler.
 type approvalFixture struct {
 	t       *testing.T
 	handler *WorkflowHandler
 	engine  *workflow.Engine
+	secrets secretsif.SecretStore
 	store   business.ApprovalStore
+	runs    business.WorkflowExecutionStore
 	audit   *audit.Manager
 	router  *mux.Router
 }
 
 func newApprovalFixture(t *testing.T) *approvalFixture {
 	t.Helper()
+	return newApprovalFixtureOver(t, func(store business.ApprovalStore) business.ApprovalStore { return store })
+}
+
+// newApprovalFixtureOver is newApprovalFixture whose engine and handler use the approval store
+// that wrap returns for the real one.
+func newApprovalFixtureOver(t *testing.T, wrap func(business.ApprovalStore) business.ApprovalStore) *approvalFixture {
+	t.Helper()
 	sm := pkgtesting.SetupTestStorage(t)
-	store := sm.GetApprovalStore()
-	require.NotNil(t, store)
-	secrets, err := (&steward.StewardProvider{}).CreateSecretStore(map[string]interface{}{"secrets_dir": filepath.Join(t.TempDir(), "secrets")})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = secrets.Close() })
+	require.NotNil(t, sm.GetApprovalStore())
+	store := wrap(sm.GetApprovalStore())
+	secrets := newGrantSecretStore(t, testConfig(t))
 
 	logger := logging.NewNoopLogger()
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, secrets, nil, nil, nil, nil,
-		workflow.WithApprovalStore(store), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(sm.GetConfigStore())))
+		workflow.WithApprovalStore(store), workflow.WithExecutionStore(sm.GetWorkflowExecutionStore()), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(sm.GetConfigStore())))
 	t.Cleanup(engine.Shutdown)
 
 	auditMgr, err := audit.NewManager(sm.GetAuditStore(), "controller")
@@ -67,7 +75,7 @@ func newApprovalFixture(t *testing.T) *approvalFixture {
 		p, _ := r.Context().Value(principalContextKey).(*Principal)
 		return (&Server{}).hasPermission(p, perm)
 	})
-	return &approvalFixture{t: t, handler: h, engine: engine, store: store, audit: auditMgr, router: newWorkflowRouter(h)}
+	return &approvalFixture{t: t, handler: h, engine: engine, secrets: secrets, store: store, runs: sm.GetWorkflowExecutionStore(), audit: auditMgr, router: newWorkflowRouter(h)}
 }
 
 // status reports the current status of execution id. Resume rebuilds the execution
@@ -84,6 +92,12 @@ func (f *approvalFixture) status(id string) workflow.ExecutionStatus {
 // to suspend at its approval gate.
 func (f *approvalFixture) startGatedRun(approverPermission string) (*workflow.WorkflowExecution, *business.WorkflowApproval) {
 	f.t.Helper()
+	return f.startGatedRunIn(approvalTenant, approverPermission)
+}
+
+// startGatedRunIn is startGatedRun in tenant.
+func (f *approvalFixture) startGatedRunIn(tenant, approverPermission string) (*workflow.WorkflowExecution, *business.WorkflowApproval) {
+	f.t.Helper()
 	wf := workflow.Workflow{
 		Name: "gated",
 		Steps: []workflow.Step{
@@ -94,14 +108,14 @@ func (f *approvalFixture) startGatedRun(approverPermission string) (*workflow.Wo
 		},
 	}
 	// A stored version with a list a person set: an approval step runs only then.
-	vw := storeEditedVersion(f.t, f.handler.configStore, approvalTenant, wf, "workflow:create-approval")
-	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, approvalTenant)
+	vw := storeEditedVersion(f.t, f.handler.configStore, tenant, wf, "workflow:create-approval")
+	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, tenant)
 	ctx = context.WithValue(ctx, ctxkeys.UserIDKey, approvalStarter)
 	exec, err := f.engine.ExecuteWorkflow(workflow.WithExecutingVersion(ctx, vw), vw.Workflow, nil)
 	require.NoError(f.t, err)
 	require.Eventually(f.t, func() bool { return exec.GetStatus() == workflow.StatusAwaitingApproval },
 		5*time.Second, 10*time.Millisecond, "run must suspend at the gate; error: %s", exec.GetError())
-	pending, err := f.store.ListPending(context.Background(), approvalTenant)
+	pending, err := f.store.ListPending(context.Background(), tenant)
 	require.NoError(f.t, err)
 	for _, p := range pending {
 		if p.ExecutionID == exec.ID {
@@ -142,6 +156,43 @@ func TestWorkflowApproval_ApproveResumesRun(t *testing.T) {
 	assert.Equal(t, "because", got.Justification)
 }
 
+// The checkpoint of a waiting run is in the controller's secret store under the tenant of the
+// run, also a tenant below others. The reference reads it as an earlier release does. It is gone
+// after the approved run has ended, and after a cancel.
+func TestWorkflowApproval_CheckpointIsKeptInTheControllersSecretStore(t *testing.T) {
+	ctx := context.Background()
+	for _, tenant := range []string{approvalTenant, "root/msp-a/client-1"} {
+		for _, end := range []string{"approve", "cancel"} {
+			t.Run(tenant+" "+end, func(t *testing.T) {
+				f := newApprovalFixture(t)
+				run, rec := f.startGatedRunIn(tenant, "")
+				checkpoint, err := f.secrets.GetSecret(ctx, rec.CheckpointRef)
+				require.NoError(t, err, "an earlier release reads the reference as it is")
+				assert.Equal(t, tenant, checkpoint.TenantID)
+				assert.Contains(t, checkpoint.Value, `"gate_step_id":"s0"`)
+
+				want := workflow.StatusCancelled
+				if end == "approve" {
+					want = workflow.StatusCompleted
+					require.NoError(t, f.store.DecideApproval(ctx, tenant, rec.ApprovalID, business.ApprovalStatusApproved, approvalDecider, "", time.Now()))
+					_, err = f.engine.ResumeFromApproval(ctx, tenant, rec.ApprovalID)
+					require.NoError(t, err)
+				} else {
+					require.NoError(t, f.engine.CancelExecution(run.ID))
+				}
+				require.Eventually(t, func() bool {
+					stored, err := f.runs.Get(ctx, tenant, run.ID)
+					return err == nil && stored.Status == string(want)
+				}, 10*time.Second, 10*time.Millisecond)
+				require.Eventually(t, func() bool {
+					_, err := f.secrets.(secretsif.TenantSecretAccessor).GetTenantSecret(ctx, tenant, checkpoint.Key)
+					return errors.Is(err, secretsif.ErrSecretNotFound)
+				}, 10*time.Second, 10*time.Millisecond, "the checkpoint is deleted")
+			})
+		}
+	}
+}
+
 func TestWorkflowApproval_RejectFailsRun(t *testing.T) {
 	f := newApprovalFixture(t)
 	exec, rec := f.startGatedRun("workflow:approve")
@@ -151,6 +202,149 @@ func TestWorkflowApproval_RejectFailsRun(t *testing.T) {
 
 	require.Eventually(t, func() bool { return f.status(exec.ID) == workflow.StatusFailed },
 		10*time.Second, 10*time.Millisecond, "rejected run must fail")
+}
+
+// A run cancelled while it waits for its approval has no approval to decide any more, and an
+// approver who still has it on the screen is refused.
+func TestWorkflowApproval_CancelledRunTakesNoDecision(t *testing.T) {
+	f := newApprovalFixture(t)
+	exec, rec := f.startGatedRun("workflow:approve")
+	do := func(method, path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		f.router.ServeHTTP(w, withTenantContext(httptest.NewRequest(method, path, nil), approvalTenant))
+		return w
+	}
+	resp := do(http.MethodPost, "/workflows/gated/executions/"+exec.ID+"/cancel")
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+
+	resp = do(http.MethodGet, "/workflows/approvals")
+	require.Equal(t, http.StatusOK, resp.Code)
+	assert.NotContains(t, resp.Body.String(), rec.ApprovalID)
+	for _, decision := range []string{"approve", "reject"} {
+		resp = f.decide(approvalTenant, approvalDecider, rec.ApprovalID, decision, "workflow:approve")
+		assert.Equal(t, http.StatusConflict, resp.Code, resp.Body.String())
+	}
+	assert.Equal(t, workflow.StatusCancelled, f.status(exec.ID))
+}
+
+// A controller of an earlier release left the approval pending when it cancelled the run. A
+// decision on it is answered with the reason that nothing resumes, not with a later resume.
+func TestWorkflowApproval_DecisionOnARunCancelledEarlierIsRefused(t *testing.T) {
+	ctx := context.Background()
+	for _, decision := range []string{"approve", "reject"} {
+		t.Run(decision, func(t *testing.T) {
+			f := newApprovalFixture(t)
+			exec, rec := f.startGatedRun("workflow:approve")
+			stored, err := f.runs.Get(ctx, approvalTenant, exec.ID)
+			require.NoError(t, err)
+			stored.Status = string(workflow.StatusCancelled)
+			require.NoError(t, f.runs.Save(ctx, stored))
+
+			resp := f.decide(approvalTenant, approvalDecider, rec.ApprovalID, decision, "workflow:approve")
+			assert.Equal(t, http.StatusConflict, resp.Code, resp.Body.String())
+			assert.Contains(t, resp.Body.String(), "the run of this approval was cancelled or has ended")
+			assert.Equal(t, workflow.StatusCancelled, f.status(exec.ID))
+			unresumed, err := f.store.ListUnresumed(ctx, time.Now().Add(time.Hour), time.Minute)
+			require.NoError(t, err)
+			assert.Empty(t, unresumed, "recovery has nothing to resume")
+		})
+	}
+}
+
+// A cancel that comes after the decision is refused and says so: the run goes on.
+func TestWorkflowApproval_CancelAfterTheDecisionIsRefused(t *testing.T) {
+	f := newApprovalFixture(t)
+	exec, rec := f.startGatedRun("workflow:approve")
+	require.NoError(t, f.store.DecideApproval(context.Background(), approvalTenant, rec.ApprovalID,
+		business.ApprovalStatusApproved, approvalDecider, "", time.Now()))
+	w := httptest.NewRecorder()
+	f.router.ServeHTTP(w, withTenantContext(httptest.NewRequest(http.MethodPost, "/workflows/gated/executions/"+exec.ID+"/cancel", nil), approvalTenant))
+	assert.Equal(t, http.StatusConflict, w.Code)
+	assert.Contains(t, w.Body.String(), "EXECUTION_NOT_WAITING")
+
+	resumed, err := f.engine.ResumeFromApproval(context.Background(), approvalTenant, rec.ApprovalID)
+	require.NoError(t, err)
+	<-resumed.Done
+	assert.Equal(t, workflow.StatusCompleted, resumed.GetStatus())
+}
+
+// approvalStoreDown is a real approval store whose DecideApproval fails while down is set, and
+// answers an error to a write that landed while lost is set.
+type approvalStoreDown struct {
+	business.ApprovalStore
+	down, lost atomic.Bool
+}
+
+func (s *approvalStoreDown) DecideApproval(ctx context.Context, tenantID, approvalID, status, principal, justification string, at time.Time) error {
+	if s.down.Load() {
+		return errors.New("injected approval store outage")
+	}
+	err := s.ApprovalStore.DecideApproval(ctx, tenantID, approvalID, status, principal, justification, at)
+	if err == nil && s.lost.Load() {
+		return errors.New("injected lost answer")
+	}
+	return err
+}
+
+// A decision that the store wrote is answered and audited as made, also when the answer of the
+// store was an error: the run goes by it.
+func TestWorkflowApproval_ADecisionWhoseAnswerWasLostIsMade(t *testing.T) {
+	ctx := context.Background()
+	f := newApprovalFixtureOver(t, func(real business.ApprovalStore) business.ApprovalStore {
+		store := &approvalStoreDown{ApprovalStore: real}
+		store.lost.Store(true)
+		return store
+	})
+	run, rec := f.startGatedRun("workflow:approve")
+	resp := f.decide(approvalTenant, approvalDecider, rec.ApprovalID, "approve", "workflow:approve")
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.Eventually(t, func() bool { return f.status(run.ID) == workflow.StatusCompleted }, 10*time.Second, 10*time.Millisecond)
+	assert.Equal(t, http.StatusConflict, f.decide(approvalTenant, "second-user", rec.ApprovalID, "approve", "workflow:approve").Code)
+
+	require.NoError(t, f.audit.Flush(ctx))
+	entries, err := f.audit.QueryEntries(ctx, &business.AuditFilter{TenantID: approvalTenant})
+	require.NoError(t, err)
+	var decided []string
+	for _, e := range entries {
+		if e.Action == "workflow.approval_decided" {
+			decided = append(decided, e.UserID)
+		}
+	}
+	assert.Equal(t, []string{approvalDecider}, decided)
+}
+
+// While the approval store is down, a cancel and a decision both answer 500, and the run waits
+// on. Both work when the store works again.
+func TestWorkflowApproval_AnOutageOfTheStoreLeavesTheRunWaiting(t *testing.T) {
+	var store *approvalStoreDown
+	f := newApprovalFixtureOver(t, func(real business.ApprovalStore) business.ApprovalStore {
+		store = &approvalStoreDown{ApprovalStore: real}
+		return store
+	})
+	cancel := func(execID string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		f.router.ServeHTTP(w, withTenantContext(httptest.NewRequest(http.MethodPost, "/workflows/gated/executions/"+execID+"/cancel", nil), approvalTenant))
+		return w
+	}
+	toCancel, _ := f.startGatedRun("workflow:approve")
+	toDecide, rec := f.startGatedRun("workflow:approve")
+
+	store.down.Store(true)
+	resp := cancel(toCancel.ID)
+	assert.Equal(t, http.StatusInternalServerError, resp.Code)
+	assert.Contains(t, resp.Body.String(), "failed to cancel execution")
+	assert.NotContains(t, resp.Body.String(), "injected", "the cause goes to the log only")
+	resp = f.decide(approvalTenant, approvalDecider, rec.ApprovalID, "approve", "workflow:approve")
+	assert.Equal(t, http.StatusInternalServerError, resp.Code)
+	assert.Contains(t, resp.Body.String(), "failed to record decision")
+	assert.Equal(t, workflow.StatusAwaitingApproval, f.status(toCancel.ID))
+	assert.Equal(t, workflow.StatusAwaitingApproval, f.status(toDecide.ID))
+
+	store.down.Store(false)
+	assert.Equal(t, http.StatusOK, cancel(toCancel.ID).Code)
+	assert.Equal(t, workflow.StatusCancelled, f.status(toCancel.ID))
+	assert.Equal(t, http.StatusOK, f.decide(approvalTenant, approvalDecider, rec.ApprovalID, "approve", "workflow:approve").Code)
+	require.Eventually(t, func() bool { return f.status(toDecide.ID) == workflow.StatusCompleted }, 10*time.Second, 10*time.Millisecond)
 }
 
 func TestWorkflowApproval_ListPendingScopedToTenant(t *testing.T) {

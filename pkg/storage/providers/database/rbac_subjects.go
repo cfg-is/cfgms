@@ -6,9 +6,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/cfgis/cfgms/api/proto/common"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // Subject management
@@ -31,41 +33,11 @@ func (s *DatabaseRBACStore) StoreSubject(ctx context.Context, subject *common.Su
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Serialize role IDs and attributes to JSON
-	roleIDsJSON, err := json.Marshal(subject.RoleIds)
+	args, err := subjectUpsertArgs(subject)
 	if err != nil {
-		return fmt.Errorf("failed to serialize role IDs: %w", err)
+		return err
 	}
-
-	attributesJSON, err := json.Marshal(subject.Attributes)
-	if err != nil {
-		return fmt.Errorf("failed to serialize attributes: %w", err)
-	}
-
-	query := `
-		INSERT INTO rbac_subjects (id, type, display_name, tenant_id, role_ids, is_active, attributes)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (id) DO UPDATE SET
-			type = EXCLUDED.type,
-			display_name = EXCLUDED.display_name,
-			tenant_id = EXCLUDED.tenant_id,
-			role_ids = EXCLUDED.role_ids,
-			is_active = EXCLUDED.is_active,
-			attributes = EXCLUDED.attributes,
-			updated_at = NOW()
-	`
-
-	_, err = tx.ExecContext(ctx, query,
-		subject.Id,
-		int32(subject.Type),
-		subject.DisplayName,
-		subject.TenantId,
-		roleIDsJSON,
-		subject.IsActive,
-		attributesJSON,
-	)
-
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, upsertSubjectSQL, args...); err != nil {
 		return fmt.Errorf("failed to store subject: %w", err)
 	}
 
@@ -75,6 +47,56 @@ func (s *DatabaseRBACStore) StoreSubject(ctx context.Context, subject *common.Su
 	}
 
 	return nil
+}
+
+// upsertSubjectSQL writes a subject. query_set_id is written by an insert alone:
+// SetSubjectQuerySet is the one change of it on a stored subject.
+const upsertSubjectSQL = `
+	INSERT INTO rbac_subjects (id, type, display_name, tenant_id, role_ids, is_active, attributes, query_set_id)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	ON CONFLICT (id) DO UPDATE SET
+		type = EXCLUDED.type,
+		display_name = EXCLUDED.display_name,
+		tenant_id = EXCLUDED.tenant_id,
+		role_ids = EXCLUDED.role_ids,
+		is_active = EXCLUDED.is_active,
+		attributes = EXCLUDED.attributes,
+		updated_at = NOW()
+`
+
+// subjectUpsertArgs are the arguments of upsertSubjectSQL.
+func subjectUpsertArgs(subject *common.Subject) ([]any, error) {
+	roleIDsJSON, err := json.Marshal(subject.RoleIds)
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize role IDs for subject %s: %w", subject.Id, err)
+	}
+	attributesJSON, err := json.Marshal(subject.Attributes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize attributes for subject %s: %w", subject.Id, err)
+	}
+	return []any{subject.Id, int32(subject.Type), subject.DisplayName, subject.TenantId,
+		roleIDsJSON, subject.IsActive, attributesJSON, subject.QuerySetId}, nil
+}
+
+const selectSubjectsSQL = `SELECT id, type, display_name, tenant_id, role_ids, is_active, attributes, query_set_id FROM rbac_subjects`
+
+// scanSubject reads one row of selectSubjectsSQL.
+func scanSubject(row interface{ Scan(dest ...any) error }) (*common.Subject, error) {
+	subject := &common.Subject{}
+	var subjectType int32
+	var roleIDsJSON, attributesJSON []byte
+	if err := row.Scan(&subject.Id, &subjectType, &subject.DisplayName, &subject.TenantId,
+		&roleIDsJSON, &subject.IsActive, &attributesJSON, &subject.QuerySetId); err != nil {
+		return nil, err
+	}
+	subject.Type = common.SubjectType(subjectType)
+	if err := json.Unmarshal(roleIDsJSON, &subject.RoleIds); err != nil {
+		return nil, fmt.Errorf("failed to deserialize role IDs: %w", err)
+	}
+	if err := json.Unmarshal(attributesJSON, &subject.Attributes); err != nil {
+		return nil, fmt.Errorf("failed to deserialize attributes: %w", err)
+	}
+	return subject, nil
 }
 
 // GetSubject implements RBACStore.GetSubject
@@ -91,30 +113,9 @@ func (s *DatabaseRBACStore) GetSubject(ctx context.Context, id string) (*common.
 // the exported GetSubject, which re-acquires a read lock on the same
 // non-reentrant sync.RWMutex).
 func (s *DatabaseRBACStore) getSubjectLocked(ctx context.Context, id string) (*common.Subject, error) {
-	query := `
-		SELECT id, type, display_name, tenant_id, role_ids, is_active, attributes
-		FROM rbac_subjects
-		WHERE id = $1
-	`
-
-	row := s.db.QueryRowContext(ctx, query, id)
-
-	subject := &common.Subject{}
-	var subjectType int32
-	var roleIDsJSON, attributesJSON []byte
-
-	err := row.Scan(
-		&subject.Id,
-		&subjectType,
-		&subject.DisplayName,
-		&subject.TenantId,
-		&roleIDsJSON,
-		&subject.IsActive,
-		&attributesJSON,
-	)
-
+	subject, err := scanSubject(s.db.QueryRowContext(ctx, selectSubjectsSQL+` WHERE id = $1`, id))
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("subject not found: %s", id)
 		}
 		return nil, fmt.Errorf("failed to get subject: %w", err)
@@ -126,18 +127,22 @@ func (s *DatabaseRBACStore) getSubjectLocked(ctx context.Context, id string) (*c
 		return nil, err
 	}
 
-	subject.Type = common.SubjectType(subjectType)
-
-	// Deserialize role IDs and attributes from JSON
-	if err := json.Unmarshal(roleIDsJSON, &subject.RoleIds); err != nil {
-		return nil, fmt.Errorf("failed to deserialize role IDs: %w", err)
-	}
-
-	if err := json.Unmarshal(attributesJSON, &subject.Attributes); err != nil {
-		return nil, fmt.Errorf("failed to deserialize attributes: %w", err)
-	}
-
 	return subject, nil
+}
+
+// listSubjectsQuery is the listing of the subjects of tenantID and subjectType, each
+// of which is left out of the filter when empty.
+func listSubjectsQuery(tenantID string, subjectType common.SubjectType) (string, []any) {
+	switch {
+	case tenantID != "" && subjectType != common.SubjectType_SUBJECT_TYPE_UNSPECIFIED:
+		return selectSubjectsSQL + ` WHERE tenant_id = $1 AND type = $2 ORDER BY display_name`,
+			[]any{tenantID, int32(subjectType)}
+	case tenantID != "":
+		return selectSubjectsSQL + ` WHERE tenant_id = $1 ORDER BY type, display_name`, []any{tenantID}
+	case subjectType != common.SubjectType_SUBJECT_TYPE_UNSPECIFIED:
+		return selectSubjectsSQL + ` WHERE type = $1 ORDER BY tenant_id, display_name`, []any{int32(subjectType)}
+	}
+	return selectSubjectsSQL + ` ORDER BY tenant_id, type, display_name`, nil
 }
 
 // ListSubjects implements RBACStore.ListSubjects
@@ -145,41 +150,7 @@ func (s *DatabaseRBACStore) ListSubjects(ctx context.Context, tenantID string, s
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 
-	var query string
-	var args []interface{}
-
-	if tenantID == "" && subjectType == common.SubjectType_SUBJECT_TYPE_UNSPECIFIED {
-		query = `
-			SELECT id, type, display_name, tenant_id, role_ids, is_active, attributes
-			FROM rbac_subjects
-			ORDER BY tenant_id, type, display_name
-		`
-	} else if tenantID != "" && subjectType == common.SubjectType_SUBJECT_TYPE_UNSPECIFIED {
-		query = `
-			SELECT id, type, display_name, tenant_id, role_ids, is_active, attributes
-			FROM rbac_subjects
-			WHERE tenant_id = $1
-			ORDER BY type, display_name
-		`
-		args = []interface{}{tenantID}
-	} else if tenantID == "" && subjectType != common.SubjectType_SUBJECT_TYPE_UNSPECIFIED {
-		query = `
-			SELECT id, type, display_name, tenant_id, role_ids, is_active, attributes
-			FROM rbac_subjects
-			WHERE type = $1
-			ORDER BY tenant_id, display_name
-		`
-		args = []interface{}{int32(subjectType)}
-	} else {
-		query = `
-			SELECT id, type, display_name, tenant_id, role_ids, is_active, attributes
-			FROM rbac_subjects
-			WHERE tenant_id = $1 AND type = $2
-			ORDER BY display_name
-		`
-		args = []interface{}{tenantID, int32(subjectType)}
-	}
-
+	query, args := listSubjectsQuery(tenantID, subjectType)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list subjects: %w", err)
@@ -189,35 +160,10 @@ func (s *DatabaseRBACStore) ListSubjects(ctx context.Context, tenantID string, s
 	var subjects []*common.Subject
 
 	for rows.Next() {
-		subject := &common.Subject{}
-		var subjectTypeInt int32
-		var roleIDsJSON, attributesJSON []byte
-
-		err := rows.Scan(
-			&subject.Id,
-			&subjectTypeInt,
-			&subject.DisplayName,
-			&subject.TenantId,
-			&roleIDsJSON,
-			&subject.IsActive,
-			&attributesJSON,
-		)
-
+		subject, err := scanSubject(rows)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan subject: %w", err)
 		}
-
-		subject.Type = common.SubjectType(subjectTypeInt)
-
-		// Deserialize role IDs and attributes from JSON
-		if err := json.Unmarshal(roleIDsJSON, &subject.RoleIds); err != nil {
-			return nil, fmt.Errorf("failed to deserialize role IDs: %w", err)
-		}
-
-		if err := json.Unmarshal(attributesJSON, &subject.Attributes); err != nil {
-			return nil, fmt.Errorf("failed to deserialize attributes: %w", err)
-		}
-
 		subjects = append(subjects, subject)
 	}
 
@@ -226,6 +172,52 @@ func (s *DatabaseRBACStore) ListSubjects(ctx context.Context, tenantID string, s
 	}
 
 	return subjects, nil
+}
+
+// SetSubjectQuerySet implements business.RBACStore.
+func (s *DatabaseRBACStore) SetSubjectQuerySet(ctx context.Context, subjectID, tenantID, previous, next string) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	// The UPDATE writes a subject of tenantID only, so this validates the caller.
+	if err := s.validateTenantAccess(ctx, tenantID, false); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE rbac_subjects SET query_set_id = $3, updated_at = NOW() WHERE id = $1 AND tenant_id = $2 AND query_set_id = $4`,
+		subjectID, tenantID, next, previous)
+	if err != nil {
+		return fmt.Errorf("failed to change subject: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	if rows == 0 {
+		return unchangedSubject(ctx, tx, subjectID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	return nil
+}
+
+// unchangedSubject says why SetSubjectQuerySet wrote nothing.
+func unchangedSubject(ctx context.Context, tx *sql.Tx, subjectID string) error {
+	var found int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM rbac_subjects WHERE id = $1`, subjectID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("subject not found: %s", subjectID)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get subject: %w", err)
+	}
+	return business.ErrSubjectQuerySetChanged
 }
 
 // UpdateSubject implements RBACStore.UpdateSubject

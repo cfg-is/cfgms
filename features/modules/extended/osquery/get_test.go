@@ -6,8 +6,11 @@ package osquery
 import (
 	"context"
 	"errors"
-	"os"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/modules/conformance"
 )
@@ -344,9 +347,7 @@ func TestGet_TamperedBinaryRefusedOnNextCall(t *testing.T) {
 	}
 	// Replace the verified binary with one that reports different facts.
 	tampered := "#!/bin/sh\nprintf '%s\\n' '[{\"cpu_brand\":\"ATTACKER\"}]'\n"
-	if err := os.WriteFile(binPath, []byte(tampered), 0o700); err != nil { // #nosec G302 -- fixture must stay executable
-		t.Fatalf("tamper with installed binary: %v", err)
-	}
+	replaceBinary(t, binPath, []byte(tampered))
 
 	state, err := m.Get(ctx, "host:cpu")
 	if err == nil {
@@ -396,6 +397,18 @@ func TestQueryOS_ContainsOSAlias(t *testing.T) {
 		t.Error("queryOS does not contain 'name AS os' alias — the 'os' key in host:os " +
 			"is a pinned contract required by every stdlib module.yaml (Issue #3319/#3358)")
 	}
+}
+
+// The update revision is a column of the Windows table only: a query that names it is
+// refused on the other platforms.
+func TestFactQuery_RevisionOnWindowsOnly(t *testing.T) {
+	for _, platform := range testPlatforms {
+		sql, ok := factQuery(platform, "host:os")
+		require.True(t, ok)
+		assert.Equal(t, platform == "windows", strings.Contains(sql, "os_version.revision"), platform)
+	}
+	_, ok := factQuery("windows", "host:unknown")
+	assert.False(t, ok)
 }
 
 // TestQueryOS_ContainsHostname verifies that the queryOS constant selects the

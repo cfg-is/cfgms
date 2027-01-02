@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
@@ -705,4 +706,170 @@ func TestWindowsLauncherChangePaths(t *testing.T) {
 	assert.Equal(t, `C:\Program Files\CFGMS\launchers\previous\cfgms-steward-launcher.exe`, p.PreviousPath(),
 		"a cancel restores the previous launcher file, not the launchers\\previous directory")
 	assert.Equal(t, launcherupdate.DefaultPaths(), p, "install uses the paths the steward places launchers with")
+}
+
+// TestControllerURLFromCommandLine reads the address back from the service command
+// line that install registers.
+func TestControllerURLFromCommandLine(t *testing.T) {
+	const url = "https://ctrl.example.com:8443"
+	commandLine := func(controllerURL string) string {
+		return windows.ComposeCommandLine(append([]string{windowsLauncherPath},
+			buildLauncherServiceArgs(windowsInstallDir, `C:\ProgramData\cfgms\registration-token`, controllerURL)...))
+	}
+
+	got, err := controllerURLFromCommandLine(commandLine(url))
+	require.NoError(t, err)
+	assert.Equal(t, url, got)
+
+	got, err = controllerURLFromCommandLine(commandLine(""))
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	_, err = controllerURLFromCommandLine(`"` + windowsInstallPath + `" --controller-url ` + url)
+	assert.ErrorIs(t, err, errDefinitionForm, "another form is unreadable, not without an address")
+}
+
+// TestWindowsServiceStatus_QueryRightsOnly reads the status of a throwaway service
+// from the real service control manager, through a handle that can only query.
+func TestWindowsServiceStatus_QueryRightsOnly(t *testing.T) {
+	requireElevatedToken(t, "creating a service needs Administrator")
+	scm, err := mgr.Connect()
+	require.NoError(t, err)
+	defer func() { _ = scm.Disconnect() }()
+
+	const url = "https://ctrl.example.com:8443"
+	name := fmt.Sprintf("CFGMSStatusTest_%d", os.Getpid())
+	created, err := scm.CreateService(name, windowsLauncherPath, mgr.Config{StartType: mgr.StartManual},
+		buildLauncherServiceArgs(windowsInstallDir, `C:\ProgramData\cfgms\registration-token`, url)...)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = created.Delete()
+		_ = created.Close()
+	})
+
+	status := windowsServiceStatus(name)
+	assert.True(t, status.Installed)
+	assert.False(t, status.Running)
+	assert.NoError(t, status.InstalledErr)
+	assert.NoError(t, status.RunningErr)
+	require.NoError(t, status.ControllerURLErr)
+	assert.Equal(t, url, status.ControllerURL)
+
+	s, err := openServiceForQuery(name)
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+	assert.ErrorIs(t, s.Start(), windows.ERROR_ACCESS_DENIED, "the handle must not carry the start right")
+	assert.ErrorIs(t, s.Delete(), windows.ERROR_ACCESS_DENIED, "the handle must not carry the delete right")
+}
+
+// TestWindowsServiceStatus_NotRegistered needs no Administrator: a service that is
+// not registered is known to be absent.
+func TestWindowsServiceStatus_NotRegistered(t *testing.T) {
+	status := windowsServiceStatus(fmt.Sprintf("CFGMSStatusMissing_%d", os.Getpid()))
+	assert.False(t, status.Installed)
+	assert.NoError(t, status.InstalledErr)
+	assert.NoError(t, status.ControllerURLErr)
+}
+
+// TestWindowsServiceMarkedForDeletion deletes a throwaway service while a
+// handle of it is open, as after an MSI removal: the service stays listed, is
+// reported as not installed, and removing it again is no failure.
+func TestWindowsServiceMarkedForDeletion(t *testing.T) {
+	requireElevatedToken(t, "creating a service needs Administrator")
+	scm, err := mgr.Connect()
+	require.NoError(t, err)
+	defer func() { _ = scm.Disconnect() }()
+
+	name := fmt.Sprintf("CFGMSDeleteTest_%d", os.Getpid())
+	held, err := scm.CreateService(name, `C:\Windows\System32\cmd.exe`, mgr.Config{StartType: mgr.StartDisabled})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = held.Delete()
+		_ = held.Close()
+	})
+	assert.True(t, windowsServiceStatus(name).Installed)
+
+	require.NoError(t, held.Delete())
+
+	listed, err := openServiceForQuery(name)
+	require.NoError(t, err, "the handle keeps the service listed")
+	require.NoError(t, listed.Close())
+	require.ErrorIs(t, held.Delete(), windows.ERROR_SERVICE_MARKED_FOR_DELETE)
+	status := windowsServiceStatus(name)
+	assert.False(t, status.Installed)
+	assert.NoError(t, status.InstalledErr)
+	assert.NoError(t, stopAndDeleteService(scm, name))
+
+	existing, err := scm.OpenService(name)
+	require.NoError(t, err)
+	assert.NoError(t, newReplaceDefinitionSteps(scm, &existing, "").deleteExisting())
+	assert.Nil(t, existing)
+}
+
+// A delete of a service that is marked already is done only when it is stopped.
+func TestDeleteOutcome(t *testing.T) {
+	in := func(state svc.State) func() (svc.Status, error) {
+		return func() (svc.Status, error) { return svc.Status{State: state}, nil }
+	}
+	marked := windows.ERROR_SERVICE_MARKED_FOR_DELETE
+	assert.NoError(t, deleteOutcome(nil, in(svc.Running)))
+	assert.NoError(t, deleteOutcome(marked, in(svc.Stopped)))
+	assert.ErrorIs(t, deleteOutcome(marked, in(svc.StopPending)), marked)
+	assert.ErrorIs(t, deleteOutcome(windows.ERROR_ACCESS_DENIED, in(svc.Stopped)), windows.ERROR_ACCESS_DENIED)
+	unreadable := func() (svc.Status, error) { return svc.Status{}, windows.ERROR_INVALID_HANDLE }
+	assert.ErrorIs(t, deleteOutcome(marked, unreadable), windows.ERROR_INVALID_HANDLE)
+}
+
+// TestStopAndDeleteService tells a service that is not registered from one that
+// cannot be opened.
+func TestStopAndDeleteService(t *testing.T) {
+	requireElevatedToken(t, "connecting to the SCM with full access needs Administrator")
+	scm, err := mgr.Connect()
+	require.NoError(t, err)
+	defer func() { _ = scm.Disconnect() }()
+
+	assert.NoError(t, stopAndDeleteService(scm, fmt.Sprintf("CFGMSDeleteMissing_%d", os.Getpid())))
+	assert.ErrorIs(t, stopAndDeleteService(scm, `not\a\service`), windows.ERROR_INVALID_NAME)
+}
+
+// TestStartWindowsService runs against the real service control manager: a service
+// that is not there, one that Windows refuses to start, and one that runs.
+func TestStartWindowsService(t *testing.T) {
+	requireElevatedToken(t, "connecting to the SCM with full access and creating a service need Administrator")
+	scm, err := mgr.Connect()
+	require.NoError(t, err)
+	defer func() { _ = scm.Disconnect() }()
+
+	name := fmt.Sprintf("CFGMSStartTest_%d", os.Getpid())
+	err = startWindowsService(name)
+	require.ErrorIs(t, err, windows.ERROR_SERVICE_DOES_NOT_EXIST)
+	assert.Contains(t, err.Error(), name+" is not installed")
+
+	s, err := scm.CreateService(name, `C:\Windows\System32\cmd.exe`, mgr.Config{StartType: mgr.StartDisabled})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = s.Delete()
+		_ = s.Close()
+	})
+	err = startWindowsService(name)
+	require.ErrorIs(t, err, windows.ERROR_SERVICE_DISABLED)
+	assert.Contains(t, err.Error(), "failed to start service "+name)
+
+	// Windows starts the event log service with the system.
+	assert.NoError(t, startWindowsService("EventLog"), "a service that runs is left as it is")
+}
+
+func TestWindowsManagerStart(t *testing.T) {
+	m := &windowsManager{}
+	if m.IsElevated() {
+		// The check lets this run through to the service control manager.
+		if status := windowsServiceStatus(windowsServiceName); status.Installed || status.InstalledErr != nil {
+			t.Skipf("the steward service is installed on this host, or its state cannot be read (%v); the test does not start it", status.InstalledErr)
+		}
+		err := m.Start()
+		assert.ErrorIs(t, err, windows.ERROR_SERVICE_DOES_NOT_EXIST)
+		assert.ErrorContains(t, err, windowsServiceName)
+		return
+	}
+	assert.ErrorContains(t, m.Start(), "Administrator")
 }
