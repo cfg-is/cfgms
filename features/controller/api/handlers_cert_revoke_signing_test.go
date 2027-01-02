@@ -99,8 +99,9 @@ func newRevokeFixture(t *testing.T) *revokeFixture {
 	server.SetSigningRetirementService(retire)
 
 	// Two rotations so the first rotated-out certificate is the cursor's rotating
-	// serial with its overlap window still open. They are the store steps of a
-	// rotation, with RSA-2048 keys and no push to the steward.
+	// serial with its overlap window still open. They repeat the store steps of
+	// rotateSigningCertificate in pkg/cert/manager.go, which makes an
+	// RSA-4096 key: here the keys are RSA-2048, and nothing is pushed to the steward.
 	original, err := mgrA.GetCurrentCertForPurpose(cert.PurposeSigning)
 	require.NoError(t, err)
 	_, err = cur.TransitionCursor(ctx, original.SerialNumber, 0, false)
