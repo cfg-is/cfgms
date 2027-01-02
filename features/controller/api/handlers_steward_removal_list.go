@@ -267,7 +267,8 @@ func (s *Server) requestRemovals(ctx context.Context, svc *agentremoval.Service,
 }
 
 // requestListed asks for the removal of one steward of a list. It runs outside the
-// request's own goroutine, so it turns a panic into that steward's error itself.
+// request's own goroutine, so it turns a panic into that steward's error itself, and
+// audits it: the removal may be recorded by then.
 func (s *Server) requestListed(ctx context.Context, svc *agentremoval.Service, record *business.StewardRecord,
 	target stewardSignedTarget, justification, credentialID string) (removal *AgentRemovalView, refusal *APIError) {
 	defer func() {
@@ -276,6 +277,8 @@ func (s *Server) requestListed(ctx context.Context, svc *agentremoval.Service, r
 				"steward_id", logging.SanitizeLogValue(record.ID),
 				"panic", logging.SanitizeLogValue(fmt.Sprint(p)))
 			removal, refusal = nil, &APIError{Code: "INTERNAL_ERROR", Message: "Failed to request the removal"}
+			s.emitStewardActionAudit(ctx, target.tenantID, target.principalID, record.ID, target.action, justification, credentialID, "",
+				business.AuditResultError, refusal.Message)
 		}
 	}()
 	answer := s.requestRemoval(ctx, svc, record, target, justification, credentialID, nil)

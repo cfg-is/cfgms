@@ -416,7 +416,8 @@ func (s *Server) handlePostStewardAction(kind string) http.HandlerFunc {
 // emitStewardActionAudit records a steward action request or its refusal. The resource
 // id is the cfg-declared steward id, never a live host name. The signing credential id is
 // recorded as "signer_id": the audit manager redacts any key containing "credential". The completion of an
-// accepted request is audited by the dispatcher when the steward reports.
+// accepted request is audited by the dispatcher when the steward reports. The entry is
+// written also when ctx has ended: a request can be carried out after its caller hung up.
 func (s *Server) emitStewardActionAudit(ctx context.Context, tenantID, principalID, stewardID string, action operatorpayload.Action,
 	justification, credentialID, runID string, result business.AuditResult, reason string, extra ...auditDetail) {
 	if s.auditManager == nil {
@@ -452,7 +453,9 @@ func (s *Server) emitStewardActionAudit(ctx context.Context, tenantID, principal
 	if reason != "" {
 		b = b.Detail("rejection_reason", reason)
 	}
-	if err := s.auditManager.RecordEvent(ctx, b); err != nil {
+	auditCtx, cancel := detachedAuditContext(ctx)
+	defer cancel()
+	if err := s.auditManager.RecordEvent(auditCtx, b); err != nil {
 		s.logger.Warn("Failed to emit steward action audit event",
 			"steward_id", logging.SanitizeLogValue(stewardID),
 			"error", logging.SanitizeLogValue(err.Error()))
