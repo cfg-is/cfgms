@@ -75,7 +75,6 @@ func getRevocationManifest(t *testing.T, server *Server, certMgr *cert.Manager) 
 // signature validates against the PurposeSigning certificate's public key
 // (REQUIRED TEST, Issue #3691 AC).
 func TestHandleGetRevocationManifest_SignatureVerifies(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	ensureSharedSigningCertificate(t, certMgr)
 
@@ -103,7 +102,6 @@ func TestHandleGetRevocationManifest_SignatureVerifies(t *testing.T) {
 // revoking a certificate via Manager.Revoke and re-requesting the manifest produces
 // a higher version containing the newly revoked serial (REQUIRED TEST, Issue #3691 AC).
 func TestHandleGetRevocationManifest_RevokeIncreasesVersionAndSerials(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	ensureSharedSigningCertificate(t, certMgr)
 
@@ -132,7 +130,6 @@ func TestHandleGetRevocationManifest_RevokeIncreasesVersionAndSerials(t *testing
 // TestHandleGetRevocationManifest_SerialsSorted verifies RevokedSerials is
 // deterministically sorted regardless of revocation order.
 func TestHandleGetRevocationManifest_SerialsSorted(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	ensureSharedSigningCertificate(t, certMgr)
 
@@ -158,7 +155,6 @@ func TestHandleGetRevocationManifest_SerialsSorted(t *testing.T) {
 // fails closed when no cert manager is configured. The admin certificate is minted
 // by a standalone manager because the server under test has none.
 func TestHandleGetRevocationManifest_NilCertManager_Returns503(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t) // no cert manager
 	rec, _ := serveManifest(t, server, unscopedAdminManifestRequest(t, server, newTestCertManager(t)))
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
@@ -168,7 +164,6 @@ func TestHandleGetRevocationManifest_NilCertManager_Returns503(t *testing.T) {
 // surfaces a clear server error rather than a panic when no PurposeSigning
 // certificate has been provisioned yet.
 func TestHandleGetRevocationManifest_NoSigningCert_Returns500(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t) // no EnsureSigningCertificate call
 
 	rec, _ := getRevocationManifest(t, server, certMgr)
@@ -200,7 +195,6 @@ func TestHandleGetRevocationManifest_RequiresPermission(t *testing.T) {
 // handleRevokeCertificate — and cannot be tenant-filtered without producing a signed
 // manifest that omits revocations, so scoped callers get 403 and no serials at all.
 func TestHandleGetRevocationManifest_TenantScopedCallerDenied(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	ensureSharedSigningCertificate(t, certMgr)
 
@@ -234,7 +228,6 @@ func TestHandleGetRevocationManifest_TenantScopedCallerDenied(t *testing.T) {
 // counterpart: an unscoped administrator still receives the complete fleet-wide
 // manifest, including serials owned by stewards in any tenant.
 func TestHandleGetRevocationManifest_UnscopedCallerServedFleetWide(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	ensureSharedSigningCertificate(t, certMgr)
 
@@ -299,7 +292,6 @@ func createManifestAccount(t *testing.T, server *Server, req AccountRequest) {
 // key, owning tenant and grant, and the manifest's signature still verifies with the
 // extended shape included.
 func TestHandleGetRevocationManifest_AuthorizedWebAuthnCredentials_IncludesRegisteredCredential(t *testing.T) {
-	t.Parallel()
 	server, certMgr, username := setupManifestServerWithWebAuthn(t)
 	credID := []byte("manifest-cred-1")
 	_, pubKey := generateSyntheticCredential(t)
@@ -348,7 +340,6 @@ func TestHandleGetRevocationManifest_AuthorizedWebAuthnCredentials_IncludesRegis
 // was produced with, and it chain-verifies against the CA — the property a caller with
 // no other side channel (e.g. a steward) relies on to trust it.
 func TestHandleGetRevocationManifest_SignerCertificatePEM_ChainsToCA(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	ensureSharedSigningCertificate(t, certMgr)
 
@@ -381,7 +372,6 @@ func TestHandleGetRevocationManifest_SignerCertificatePEM_ChainsToCA(t *testing.
 // to an account that holds no permission at all never appears, so it can never authorize
 // inline execution on a steward.
 func TestHandleGetRevocationManifest_AuthorizedWebAuthnCredentials_ZeroPrivilegeAccountExcluded(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupManifestServerWithoutAccount(t)
 	seedTenantTree(t, server)
 	const username = "manifest-zero-privilege"
@@ -402,7 +392,6 @@ func TestHandleGetRevocationManifest_AuthorizedWebAuthnCredentials_ZeroPrivilege
 // must be filtered out here — otherwise disabling a compromised operator would not stop
 // their passkey authorizing execution.
 func TestHandleGetRevocationManifest_AuthorizedWebAuthnCredentials_DisabledAccountExcluded(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupManifestServerWithoutAccount(t)
 	seedTenantTree(t, server)
 	const username = "manifest-disabled-user"
@@ -435,7 +424,6 @@ func TestHandleGetRevocationManifest_AuthorizedWebAuthnCredentials_DisabledAccou
 // verifies a root-scope (unscoped platform administrator) account's entry is marked as
 // such and carries no tenant — the only shape a steward accepts fleet-wide.
 func TestHandleGetRevocationManifest_AuthorizedWebAuthnCredentials_RootScopeAccountMarked(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupManifestServerWithoutAccount(t)
 	seedTenantTree(t, server)
 	const username = "manifest-root-scope-user"
@@ -457,7 +445,6 @@ func TestHandleGetRevocationManifest_AuthorizedWebAuthnCredentials_RootScopeAcco
 // TestHandleGetRevocationManifest_NoWebAuthnCredentials_EmptyRoster verifies the
 // no-credentials case is a valid, signable empty roster rather than an error.
 func TestHandleGetRevocationManifest_NoWebAuthnCredentials_EmptyRoster(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	ensureSharedSigningCertificate(t, certMgr)
 
@@ -511,7 +498,6 @@ func getStewardRevocationManifest(t *testing.T, server *Server, certMgr *cert.Ma
 // with RevokedSerials served in full (REQUIRED TEST, Issue #4400 AC: "a steward
 // certificate reaches the endpoint successfully").
 func TestHandleGetStewardRevocationManifest_RegisteredStewardSucceeds(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	seedTenantTree(t, server)
 	ensureSharedSigningCertificate(t, certMgr)
@@ -538,7 +524,6 @@ func TestHandleGetStewardRevocationManifest_RegisteredStewardSucceeds(t *testing
 // refused (REQUIRED TEST, Issue #4400 AC: "a certificate with neither the admin marker
 // nor a valid steward identity is still refused").
 func TestHandleGetStewardRevocationManifest_UnregisteredCertificateRefused(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	ensureSharedSigningCertificate(t, certMgr)
 
@@ -556,7 +541,6 @@ func TestHandleGetStewardRevocationManifest_UnregisteredCertificateRefused(t *te
 // certificate with neither the admin marker nor a valid steward identity is still
 // refused").
 func TestHandleGetStewardRevocationManifest_DecommissionedStewardRefused(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	seedTenantTree(t, server)
 	ensureSharedSigningCertificate(t, certMgr)
@@ -582,7 +566,6 @@ func TestHandleGetStewardRevocationManifest_DecommissionedStewardRefused(t *test
 // so the refusal is attributable to revocation alone and not to some unrelated difference
 // in the request.
 func TestHandleGetStewardRevocationManifest_RevokedCertificateRefused(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	seedTenantTree(t, server)
 	ensureSharedSigningCertificate(t, certMgr)
@@ -635,7 +618,6 @@ func TestHandleGetStewardRevocationManifest_NoPeerCertificateRefused(t *testing.
 // belonging to an operator scoped only to msp-b, but does receive its own tenant's
 // credential and any root-scope (fleet-wide) credential.
 func TestHandleGetStewardRevocationManifest_TenantIsolation_WebAuthnCredentials(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupManifestServerWithoutAccount(t)
 	seedTenantTree(t, server)
 
@@ -686,7 +668,6 @@ func TestHandleGetStewardRevocationManifest_TenantIsolation_WebAuthnCredentials(
 // entryAuthorizedForTenant denies this shape, and the server filter must not admit more
 // than the steward accepts.
 func TestHandleGetStewardRevocationManifest_UntenantedNonRootEntryExcluded(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupManifestServerWithoutAccount(t)
 	seedTenantTree(t, server)
 
@@ -777,7 +758,6 @@ func TestWebAuthnCredentialAuthorizedForSteward(t *testing.T) {
 // the fleet-wide admin manifest (REQUIRED for AC: "Each filtered response is signed by
 // the controller").
 func TestHandleGetStewardRevocationManifest_Signed(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	seedTenantTree(t, server)
 	ensureSharedSigningCertificate(t, certMgr)
@@ -816,7 +796,6 @@ func sortStringsIsSorted(s []string) bool {
 // store, so this signed list is its only evidence that its tenant sits beneath the
 // entry's tenant. A root-scope entry carries none (it already covers the fleet).
 func TestHandleGetRevocationManifest_AuthorizedWebAuthnCredentials_CarriesCoveredTenantIDs(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupManifestServerWithoutAccount(t)
 	seedTenantTree(t, server)
 
@@ -874,7 +853,6 @@ func rosterSerials(entries []AuthorizedX509Signer) []string {
 }
 
 func TestHandleGetRevocationManifest_AuthorizedX509Signers_ListsBoundCertificatesOfAuthorizedAccounts(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupManifestServerWithoutAccount(t)
 	seedTenantTree(t, server)
 	createManifestAccount(t, server, AccountRequest{Username: "roster-msp-a", TenantID: "msp-a", Permissions: []string{OperatorPayloadSignGrant}})
@@ -928,7 +906,6 @@ func TestHandleGetRevocationManifest_AuthorizedX509Signers_ListsBoundCertificate
 }
 
 func TestHandleGetRevocationManifest_AuthorizedX509Signers_DisabledOrDemotedAccountDropsOut(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupManifestServerWithoutAccount(t)
 	seedTenantTree(t, server)
 	createManifestAccount(t, server, AccountRequest{Username: "roster-demoted", TenantID: "msp-a", Permissions: []string{OperatorPayloadSignGrant}})
@@ -958,7 +935,6 @@ func TestHandleGetRevocationManifest_AuthorizedX509Signers_DisabledOrDemotedAcco
 }
 
 func TestHandleGetStewardRevocationManifest_TenantIsolation_X509Signers(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupManifestServerWithoutAccount(t)
 	seedTenantTree(t, server)
 	const stewardID = "steward-x509-isolation"

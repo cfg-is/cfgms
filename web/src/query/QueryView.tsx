@@ -353,7 +353,7 @@ function KindFields({ kinds, kind, operators, filters, onKind, onFilters }: {
         <span className="fq-lbl">Filters</span>
         {filters.map((filter, i) => {
           const versionHint =
-            orderOperators.has(filter.op) && kind.orders.get(filter.column) === 'version'
+            orderOperators.has(filter.op) && ['version', 'release'].includes(kind.orders.get(filter.column) ?? '')
               ? `fq-version-hint-${i}`
               : undefined
           return (
@@ -623,7 +623,8 @@ export default function QueryView() {
             <>
               {state.answer.notCompared > 0 && (
                 <p className="fq-hint fq-note">
-                  {notCompared(state.answer.notCompared)}: their version or number has no order that is known.{' '}
+                  {notCompared(state.answer.notCompared)}: {state.answer.notCompared === 1 ? 'its' : 'their'}{' '}
+                  version or number has no order that is known.{' '}
                   {state.answer.notCompared === 1 ? 'It is' : 'They are'} not shown.
                 </p>
               )}

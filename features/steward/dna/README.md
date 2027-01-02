@@ -245,6 +245,29 @@ this list and that test together.
 | `av_products_detected` | non-empty string | Security compliance baseline (value `"none"` on Server SKU is acceptable); not sent |
 | `bitlocker_enabled` | `"true"` or `"false"` | Encryption baseline; not sent |
 
+`windows_caption` is the name with the edition, for example `Windows 11 Pro`. The registry names a
+Windows 11 `Windows 10`; the steward gives a client Windows of build 22000 or higher the name Windows 11,
+and takes every other name as it is (`windows_version.go`). `windows_version` ends in the update revision,
+for example `10.0.26200.6584`, so each cumulative update changes it. It ends in the build when the revision cannot be read, and the
+log of the steward then names the registry value `UBR`.
+
+A selector compares the whole value. `dna.windows_build_number:26200` targets a release of Windows
+whatever its updates. A client and a server can share a build: Windows 11 24H2 and Windows Server 2025 both
+have 26100. Then add the name, in double quotes:
+`dna.windows_build_number:26100 dna.windows_caption:"Windows 11 Pro"`.
+
+A steward of an older version reports Windows 11 as `Windows 10` and a version without the revision.
+Before you upgrade the stewards, edit the selectors on these two values, in roles and in every other
+place that holds a selector, such as the steps of workflows. A device that a role no longer matches does not get what
+the role holds.
+
+- For a role with the old name of Windows, add a role with the new name of Windows and the same content. Keep the old
+  role until every device with Windows 11 has the new steward, and as long as it serves devices with
+  Windows 10. Roles apply in the order of their own names, so give the new role a name that sorts
+  beside the old one.
+- Replace a term on `windows_version` by one on `windows_build_number`, which both versions of the
+  steward report alike.
+
 ### macOS
 
 | Attribute Key | Expected value | Rationale |

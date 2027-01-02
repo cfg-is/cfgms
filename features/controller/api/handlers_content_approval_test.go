@@ -112,7 +112,6 @@ func (f *scriptApprovalFixture) auditCount(t *testing.T, action string) int {
 }
 
 func TestApproveScript_WithoutPresenceTokenReturnsStepUp(t *testing.T) {
-	t.Parallel()
 	f := newScriptApprovalFixture(t)
 	rec := f.serve(f.adminRequest(t, http.MethodPost, approvalsPath, f.body(f.approvalHash())))
 	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
@@ -138,7 +137,6 @@ func TestApproveScript_WithTokenRecordsApprovalAndOneAuditEvent(t *testing.T) {
 }
 
 func TestApproveScript_HashMismatchRefusedNoRecord(t *testing.T) {
-	t.Parallel()
 	f := newScriptApprovalFixture(t)
 	wrong := f.body("deadbeef")
 	rec := f.tappedApprove(t, wrong, wrong)
@@ -152,7 +150,6 @@ func TestApproveScript_HashMismatchRefusedNoRecord(t *testing.T) {
 // [REQUIRED TEST] The approve body must carry the approval hash; the content
 // hash alone is refused.
 func TestApproveScript_ContentHashOnlyBodyRefused(t *testing.T) {
-	t.Parallel()
 	f := newScriptApprovalFixture(t)
 	b, _ := json.Marshal(ApproveScriptRequest{ScriptID: "cleanup", Version: "1.0.0", ContentHash: f.vs.Hash})
 	rec := f.tappedApprove(t, string(b), string(b))
@@ -177,7 +174,6 @@ func TestApproveScript_TokenBoundToOtherHashRefused(t *testing.T) {
 
 // [REQUIRED TEST] An API-key principal and a grant-style (non-human) principal are refused.
 func TestApproveScript_APIKeyAndNonHumanPrincipalsRefused(t *testing.T) {
-	t.Parallel()
 	f := newScriptApprovalFixture(t)
 	key := NewEphemeralTestKey(t, f.server, []string{"content-approval:approve", "content-approval:revoke"}, f.owner, 5*time.Minute)
 	for _, method := range []string{http.MethodPost, http.MethodDelete} {
@@ -206,7 +202,6 @@ func TestApproveScript_APIKeyAndNonHumanPrincipalsRefused(t *testing.T) {
 }
 
 func TestApproveScript_UnknownScriptNotFound(t *testing.T) {
-	t.Parallel()
 	f := newScriptApprovalFixture(t)
 	b, _ := json.Marshal(ApproveScriptRequest{ScriptID: "missing", Version: "1.0.0", ApprovalHash: "x"})
 	rec := f.tappedApprove(t, string(b), string(b))
@@ -255,7 +250,6 @@ func TestRevokeScriptApproval_EvaluatorReturnsPending(t *testing.T) {
 
 // [REQUIRED TEST] If the audit event cannot be written, approve and revoke change nothing.
 func TestApproveAndRevoke_AuditFailureChangesNothing(t *testing.T) {
-	t.Parallel()
 	f := newScriptApprovalFixture(t)
 
 	auditMgr := f.server.auditManager
@@ -275,7 +269,6 @@ func TestApproveAndRevoke_AuditFailureChangesNothing(t *testing.T) {
 
 // A running audit manager whose store cannot write must refuse approve and revoke.
 func TestApproveScript_AuditStoreWriteFailureChangesNothing(t *testing.T) {
-	t.Parallel()
 	f := newScriptApprovalFixture(t)
 	auditMgr := f.server.auditManager
 	useAppendFailingAuditManager(t, f.server)
@@ -295,7 +288,6 @@ func TestApproveScript_AuditStoreWriteFailureChangesNothing(t *testing.T) {
 }
 
 func TestListScriptApprovals_ShowsBothHashesAndState(t *testing.T) {
-	t.Parallel()
 	f := newScriptApprovalFixture(t)
 	list := func() ScriptApprovalListResponse {
 		rec := f.serve(f.adminRequest(t, http.MethodGet, approvalsPath, ""))

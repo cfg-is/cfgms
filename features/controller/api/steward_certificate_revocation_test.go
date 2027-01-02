@@ -212,7 +212,6 @@ func (f *revocationCluster) requireIssuedByRepairKept(t *testing.T, rec *httptes
 }
 
 func TestStewardRevocation_RegisteredOnOneNodeRotatedOnTheOther(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	issued := f.register(t, f.first)
 	require.Equal(t, http.StatusOK, issued.rec.Code, issued.rec.Body.String())
@@ -226,7 +225,6 @@ func TestStewardRevocation_RegisteredOnOneNodeRotatedOnTheOther(t *testing.T) {
 }
 
 func TestStewardRevocation_CertificatesOfBothNodes(t *testing.T) {
-	t.Parallel()
 	for name, pick := range rotatingNodes() {
 		t.Run(name, func(t *testing.T) {
 			f := newRevocationCluster(t)
@@ -248,7 +246,6 @@ func rotatingNodes() map[string]func(*revocationCluster) signingCertNode {
 }
 
 func TestStewardRevocation_EveryCallerEndsACertificateOfTheOtherNode(t *testing.T) {
-	t.Parallel()
 	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
 		serial := provisionedSerial(t, f.first, caller.subject)
 
@@ -262,7 +259,6 @@ func TestStewardRevocation_EveryCallerEndsACertificateOfTheOtherNode(t *testing.
 }
 
 func TestStewardRevocation_CertificateKnownOnlyFromADirectory(t *testing.T) {
-	t.Parallel()
 	tests := []struct {
 		name                        string
 		beforeRestart, afterRestart bool // when the steward connects with the certificate
@@ -302,7 +298,6 @@ func TestStewardRevocation_CertificateKnownOnlyFromADirectory(t *testing.T) {
 
 // The steward gets the new certificate the way it does in the field: with its device key.
 func TestStewardRevocation_RepeatAfterTheStewardRefreshed(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	deviceKey := f.addRefreshSteward(t)
 	first := generateClient(t, f.first, refreshSteward, 1, nil)
@@ -326,7 +321,6 @@ func TestStewardRevocation_RepeatAfterTheStewardRefreshed(t *testing.T) {
 // An action on the other node overtakes a refresh that has recorded its certificate and has not
 // answered yet.
 func TestStewardRevocation_OvertakenRefreshIsWithheld(t *testing.T) {
-	t.Parallel()
 	rotate := func(f *revocationCluster) *httptest.ResponseRecorder {
 		return rotateOn(f.second, stewardCertTenant, refreshSteward)
 	}
@@ -391,7 +385,6 @@ func approveRefreshOn(n signingCertNode, pendingID string) *httptest.ResponseRec
 // The steward is archived already when its refresh is approved, so a rotation on the other node
 // that runs during the approval changes neither its status nor its device.
 func TestStewardRevocation_RotationDuringAnApproval(t *testing.T) {
-	t.Parallel()
 	steps := map[string]func(f *revocationCluster, rotate func()){
 		"before the certificate is recorded": func(f *revocationCluster, rotate func()) { f.first.failRecords().beforeStore = rotate },
 		"after the certificate is recorded":  func(f *revocationCluster, rotate func()) { f.first.failRecords().afterStore = rotate },
@@ -435,7 +428,6 @@ func TestStewardRevocation_RotationDuringAnApproval(t *testing.T) {
 // Two rotations of one steward overlap: the one on the second node begins first, and the one on
 // the first node runs while the second node reads the records.
 func TestStewardRevocation_OverlappingRotations(t *testing.T) {
-	t.Parallel()
 	tests := map[string]struct {
 		known  bool
 		inner  int
@@ -469,7 +461,6 @@ func TestStewardRevocation_OverlappingRotations(t *testing.T) {
 
 // The steps of two rotations, in the orders that one request inside the other cannot make.
 func TestStewardRotation_Steps(t *testing.T) {
-	t.Parallel()
 	type steps struct {
 		older, later *stewardRotation
 		began        func(*testing.T, signingCertNode) *stewardRotation
@@ -546,7 +537,6 @@ func TestStewardRotation_Steps(t *testing.T) {
 
 // Another rotation counts itself between the count and the archive step of this one. Both fail.
 func TestStewardRotation_TwoBeginTogether(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	addActive(t, f)
 	f.second.server.stewardStore = &hookedStewardStore{
@@ -560,7 +550,6 @@ func TestStewardRotation_TwoBeginTogether(t *testing.T) {
 }
 
 func TestStewardRotation_EntryNotWritable(t *testing.T) {
-	t.Parallel()
 	failWrites := func(store *recordFaultStore) {
 		store.prefixes, store.writesOnly = []string{currentStewardCertificateKeyPrefix}, true
 	}
@@ -597,7 +586,6 @@ func TestStewardRotation_EntryNotWritable(t *testing.T) {
 // After a rotation the steward's entry says that a refresh needs an approval, also when the
 // status of the record does not.
 func TestStewardRotation_NextRefreshNeedsAnApproval(t *testing.T) {
-	t.Parallel()
 	rotatedSteward := func(t *testing.T, status business.StewardStatus) (*revocationCluster, ed25519.PrivateKey) {
 		f := newRevocationCluster(t)
 		deviceKey := f.addRefreshSteward(t)
@@ -633,7 +621,6 @@ func TestStewardRotation_NextRefreshNeedsAnApproval(t *testing.T) {
 
 // A rotation runs after the refresh has loaded the record, on a tenant whose policy accepts it.
 func TestStewardRevocation_RotationDuringAnAcceptedRefresh(t *testing.T) {
-	t.Parallel()
 	for name, lateStatus := range map[string]business.StewardStatus{
 		"record archived": business.StewardStatusArchived, "record not archived": business.StewardStatusActive,
 	} {
@@ -663,7 +650,6 @@ func TestStewardRevocation_RotationDuringAnAcceptedRefresh(t *testing.T) {
 // The queued machine can claim only after the revocation, so its certificate is neither revoked
 // nor taken for the one of the previous machine.
 func TestStewardRevocation_MoveRevokesBeforeItApproves(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	addActive(t, f)
 	f.env(f.first).addPending(t, revPending, cloneTenant, revSubject, cloneDeviceB)
@@ -687,7 +673,6 @@ func TestStewardRevocation_MoveRevokesBeforeItApproves(t *testing.T) {
 
 // Another action changes the status of the steward while a rotation runs.
 func TestStewardRevocation_StatusChangesDuringARotation(t *testing.T) {
-	t.Parallel()
 	set := func(t *testing.T, f *revocationCluster, status business.StewardStatus) {
 		require.NoError(t, f.storage.GetStewardStore().UpdateStewardStatus(context.Background(), revSubject, status))
 	}
@@ -732,7 +717,6 @@ func TestStewardRevocation_StatusChangesDuringARotation(t *testing.T) {
 }
 
 func TestStewardRevocation_CertificateRecordedFromAConnection(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	addActive(t, f)
 	ctx, leaf := connectionContext(t, f.first, revSubject)
@@ -745,7 +729,6 @@ func TestStewardRevocation_CertificateRecordedFromAConnection(t *testing.T) {
 }
 
 func TestStewardRevocation_UnknownCurrentCertificateIsNeverASuccess(t *testing.T) {
-	t.Parallel()
 	for name, older := range map[string]bool{"no certificate": false, "an older revoked certificate": true} {
 		t.Run(name, func(t *testing.T) {
 			eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
@@ -777,7 +760,6 @@ func TestStewardRevocation_UnknownCurrentCertificateIsNeverASuccess(t *testing.T
 }
 
 func TestStewardRevocation_EarlierRevokedCertificateIsListedApart(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	addActive(t, f)
 	earlier := generateClient(t, f.second, revSubject, 1, nil)
@@ -792,7 +774,6 @@ func TestStewardRevocation_EarlierRevokedCertificateIsListedApart(t *testing.T) 
 }
 
 func TestStewardRevocation_SecondRotate(t *testing.T) {
-	t.Parallel()
 	for name, pick := range rotatingNodes() {
 		t.Run(name, func(t *testing.T) {
 			f := newRevocationCluster(t)
@@ -812,7 +793,6 @@ func TestStewardRevocation_SecondRotate(t *testing.T) {
 }
 
 func TestStewardRevocation_StoreFailureIsNeverASuccess(t *testing.T) {
-	t.Parallel()
 	failReads := func(prefix string) func(*revocationCluster, string) {
 		return func(f *revocationCluster, stewardID string) {
 			f.second.failRecords().prefixes = []string{prefix + stewardID}
@@ -843,7 +823,6 @@ func TestStewardRevocation_StoreFailureIsNeverASuccess(t *testing.T) {
 }
 
 func TestStewardRevocation_RenewalAfterTheOtherNodeReadTheEntry(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	addActive(t, f)
 	first := provisionedSerial(t, f.first, revSubject)
@@ -857,7 +836,6 @@ func TestStewardRevocation_RenewalAfterTheOtherNodeReadTheEntry(t *testing.T) {
 }
 
 func TestStewardRevocation_RenewedCertificateNotYetUsed(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	addActive(t, f)
 	used := provisionedSerial(t, f.first, revSubject)
@@ -871,7 +849,6 @@ func TestStewardRevocation_RenewedCertificateNotYetUsed(t *testing.T) {
 }
 
 func TestStewardRevocation_SingleNodeTakesTheNewestOfItsDirectory(t *testing.T) {
-	t.Parallel()
 	for name, ha := range map[string]*config.HAConfig{"no HA settings": nil, "single mode": {Mode: "single"}} {
 		t.Run(name, func(t *testing.T) {
 			env := newCloneEnv(t)
@@ -892,7 +869,6 @@ func TestStewardRevocation_SingleNodeTakesTheNewestOfItsDirectory(t *testing.T) 
 }
 
 func TestStewardRevocation_PendingStartStepChangesNothing(t *testing.T) {
-	t.Parallel()
 	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
 		serial := provisionedSerial(t, f.first, caller.subject)
 		subject, bound := f.record(t, caller.subject), f.record(t, caller.bound)
@@ -919,7 +895,6 @@ func TestStewardRevocation_PendingStartStepChangesNothing(t *testing.T) {
 }
 
 func TestStewardRevocation_CertificateIssuedDuringTheCall(t *testing.T) {
-	t.Parallel()
 	for name, at := range map[string]int{
 		"before the rotation is counted": 1, "before the known certificates are listed": 2,
 		"after the known certificates are revoked": 3, "before the rotation ends": 4,
@@ -949,7 +924,6 @@ func TestStewardRevocation_CertificateIssuedDuringTheCall(t *testing.T) {
 // The record is archived after the certificate of a refresh was recorded and before the refresh
 // changes the status.
 func TestStewardRevocation_ArchivedDuringAnAcceptedRefresh(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	deviceKey := f.addRefreshSteward(t)
 	stewards := f.storage.GetStewardStore()
@@ -964,7 +938,6 @@ func TestStewardRevocation_ArchivedDuringAnAcceptedRefresh(t *testing.T) {
 }
 
 func TestStewardRevocation_ApprovalIsStoredWhenTheRequestEnds(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	deviceKey := f.addRefreshSteward(t)
 	provisionedSerial(t, f.second, refreshSteward)
@@ -988,7 +961,6 @@ func TestStewardRevocation_ApprovalIsStoredWhenTheRequestEnds(t *testing.T) {
 // Two certificates are issued during the call. The first is on the list and is named last, and
 // the second is not on the list.
 func TestStewardRevocation_CertificatesIssuedCrosswise(t *testing.T) {
-	t.Parallel()
 	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
 		provisionedSerial(t, f.first, caller.subject)
 		ctx := context.Background()
@@ -1009,7 +981,6 @@ func TestStewardRevocation_CertificatesIssuedCrosswise(t *testing.T) {
 }
 
 func TestStewardRevocation_FinishesWhenTheCallerGoesAway(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	serial := provisionedSerial(t, f.first, revSubject)
 	f.second.failRecords().prefixes = []string{} // nothing fails but an ended context
@@ -1042,7 +1013,6 @@ func (s contextStewardStore) RebindStewardIdentityIf(ctx context.Context, id str
 
 // The request ends while the records are read; the steps after it still run.
 func TestStewardRevocation_ActionFinishesWhenTheRequestEnds(t *testing.T) {
-	t.Parallel()
 	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
 		device := f.record(t, caller.bound).DeviceID
 		if caller.deviceMoves {
@@ -1076,7 +1046,6 @@ func (approvalFaultStore) UpdateStatus(context.Context, string, string) error {
 }
 
 func TestStewardRevocation_MoveWithoutAnApprovalIsPutBack(t *testing.T) {
-	t.Parallel()
 	const baseline = `{"hostname":"known"}`
 	const revoked, unknown, stillValid = "certificates of the steward are revoked", "is not known", "can still be valid"
 	tests := map[string]struct {
@@ -1180,7 +1149,6 @@ func (s *changeOnceStore) RebindStewardIdentityIf(ctx context.Context, id string
 
 // The revocation fails and the first step of the action cannot be undone.
 func TestStewardRevocation_FailedRollbackIsAudited(t *testing.T) {
-	t.Parallel()
 	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
 		if caller.name == "move" || strings.HasPrefix(caller.name, "link") {
 			return // a move keeps the device, and a link fails before its first change
@@ -1224,7 +1192,6 @@ func (s approvedByAnotherStore) UpdateStatus(ctx context.Context, pendingID, sta
 }
 
 func TestStewardRevocation_MoveThatCannotPutTheEntryBack(t *testing.T) {
-	t.Parallel()
 	stores := map[string]func(business.PendingRegistrationStore) business.PendingRegistrationStore{
 		"store failure": func(s business.PendingRegistrationStore) business.PendingRegistrationStore {
 			return reassignFaultStore{approvalFaultStore{s}, revSubject}
@@ -1262,7 +1229,6 @@ func (baselineFaultStore) SetStewardProvenance(context.Context, string, string) 
 }
 
 func TestStewardRevocation_MoveThatCannotTakeTheQueuedEntry(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	addActive(t, f)
 	f.env(f.first).addPending(t, revPending, cloneTenant, revSubject, cloneDeviceB)
@@ -1283,7 +1249,6 @@ func TestStewardRevocation_MoveThatCannotTakeTheQueuedEntry(t *testing.T) {
 
 // A link that stops after it revoked certificates names them in its audit event.
 func TestStewardRevocation_StoppedLinkNamesWhatItRevoked(t *testing.T) {
-	t.Parallel()
 	t.Run("the entry is not approved", func(t *testing.T) {
 		f := newRevocationCluster(t)
 		addLockedCopy(revSubject)(t, f)
@@ -1328,7 +1293,6 @@ func (f *revocationCluster) queued(t *testing.T) *business.PendingRegistrationEn
 // The steward connects after the link found no current certificate for the old identity and before
 // the link revokes.
 func TestStewardRevocation_LinkCountsItsOwnRevocations(t *testing.T) {
-	t.Parallel()
 	f := newRevocationCluster(t)
 	addLockedCopy(revSubject)(t, f)
 	provisionedSerial(t, f.first, revQueued)

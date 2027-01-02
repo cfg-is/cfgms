@@ -15,7 +15,7 @@ import (
 // change and reads only safe tables.
 func FuzzCheckQuery(f *testing.F) {
 	for _, seed := range []string{
-		queryCPU, queryMemory, queryOS, queryBIOS,
+		queryCPU, queryMemory, queryOS, queryOSWindows, queryBIOS,
 		"SELECT * FROM processes",
 		"SELECT * FROM file",
 		"SELECT 'it''s' || x'41' FROM uptime -- x",

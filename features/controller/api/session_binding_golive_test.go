@@ -83,7 +83,6 @@ func goLiveSessions(t *testing.T, mgr session.Manager) []*session.Session {
 // [criterion 1] Each issuing path refuses a request without a proof and creates
 // nothing; with a proof each issues a session bound to the proof's key.
 func TestGoLive_NoCfgSessionIsIssuedWithoutAKey(t *testing.T) {
-	t.Parallel()
 	f := newEnfFixture(t, true, false)
 	srv := f.server
 	goLiveWire(t, srv)
@@ -231,7 +230,6 @@ func goLiveLoginFailures(t *testing.T, srv *Server) []interface{} {
 // [criterion 8] A browser login needs no proof and its cookie works alone; a
 // cfg --authenticator login needs a proof, and its cookie works only with one.
 func TestGoLive_BrowserLoginIsUnchangedAndAuthenticatorLoginNeedsAKey(t *testing.T) {
-	t.Parallel()
 	t.Run("browser", func(t *testing.T) {
 		srv, username := setupPasskeySessionServer(t)
 		goLiveWire(t, srv)

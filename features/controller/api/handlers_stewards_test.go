@@ -96,7 +96,6 @@ func TestHandleDecommissionSteward_HappyPath(t *testing.T) {
 // TestHandleDecommissionSteward_APIKeyRejected verifies that an API-key caller
 // is rejected with 403 at the Tier-3 gate (via the full router).
 func TestHandleDecommissionSteward_APIKeyRejected(t *testing.T) {
-	t.Parallel()
 	server, _ := setupDecommissionServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:decommission"})
 
@@ -143,7 +142,6 @@ func TestHandleDecommissionSteward_NilStore(t *testing.T) {
 
 // TestHandleDecommissionSteward_NotFound verifies 404 for an unknown steward ID.
 func TestHandleDecommissionSteward_NotFound(t *testing.T) {
-	t.Parallel()
 	server, _ := setupDecommissionServer(t)
 
 	rec := deleteDecommissionSteward(server, "nonexistent-steward")
@@ -762,7 +760,6 @@ func TestHandleListStewards_FragmentSourced_HostnameSummary(t *testing.T) {
 // fragments. The "tenant" key is injected by the controller; all other keys must
 // come from the registered fragments.
 func TestHandleGetSteward_FragmentSourced_AttributesPassthrough(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:read"})
 
@@ -1241,7 +1238,6 @@ func TestHandleGetSteward_DescendantTenant_Returns200(t *testing.T) {
 // TestHandleGetSteward_UnscopedAdmin_Returns200 verifies that a principal with an empty
 // tenant context (unscoped / root admin) receives 200 for a steward in any tenant (AC3).
 func TestHandleGetSteward_UnscopedAdmin_Returns200(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 
 	// Register steward under an arbitrary tenant.
@@ -1295,7 +1291,6 @@ func TestHandleGetSteward_SiblingPrefixTenant_Returns404(t *testing.T) {
 // root > {msp-a > client-1, msp-b, msp-ab}, a caller scoped to msp-a reads a steward in
 // client-1 (200) and gets 404 for stewards in msp-b and in msp-ab (shared string prefix).
 func TestHandleGetSteward_SubtreeScope_RealTenants(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	seedTenantTree(t, server)
 	callerKey := NewEphemeralTestKey(t, server, []string{"steward:read"}, "msp-a", 5*time.Minute)
@@ -1416,7 +1411,6 @@ func TestHandleDeleteStewardConfig_DeliversConfigSync(t *testing.T) {
 }
 
 func TestHandleDeleteStewardConfig(t *testing.T) {
-	t.Parallel()
 	t.Run("success 204 when config exists", func(t *testing.T) {
 		server := setupTestServer(t)
 		apiKey := NewEphemeralTestKey(t, server, []string{"steward:delete-config"}, "test-tenant", 5*time.Minute)
@@ -1538,7 +1532,6 @@ func TestHandleGetStewardConfig_StewardNotRegistered(t *testing.T) {
 // TestHandleGetStewardConfig_InsufficientPermission verifies 403 when the API key
 // lacks steward:read-config permission.
 func TestHandleGetStewardConfig_InsufficientPermission(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:list"})
 
@@ -1986,7 +1979,6 @@ func TestHandleGetStewardLogs_ReturnsEmpty(t *testing.T) {
 // TestHandleGetStewardLogs_StewardNotFound verifies that GET /api/v1/stewards/{id}/logs
 // returns 404 when the steward ID is not found.
 func TestHandleGetStewardLogs_StewardNotFound(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:read-logs"})
 
@@ -2396,7 +2388,6 @@ func TestHandleListStewards_Pagination_HandlerRejectsInvalidParams(t *testing.T)
 // no-params response keeps the existing shape: data is a plain JSON array of
 // stewards (not a pagination envelope) so cfg and existing clients cannot break.
 func TestHandleListStewards_NoParams_BackwardCompatiblePlainList(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:list"})
 	sortedIDs := registerNStewards(t, server, 3, "linux")
@@ -2439,7 +2430,6 @@ func listStewardsDirect(t *testing.T, server *Server, query string) *httptest.Re
 // applied on the unfiltered GetAllStewards path with deterministic ID order
 // and post-slice total.
 func TestHandleListStewards_Pagination_UnfilteredPath(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	for _, id := range []string{"pg-c", "pg-a", "pg-b"} {
 		require.NoError(t, server.controllerService.RegisterSteward(id, "test-tenant", "addr-"+id, "registered"))
@@ -2785,7 +2775,6 @@ func TestHandleMoveSteward_HappyPath(t *testing.T) {
 // yields a 409 in any attempt and still fails the test deterministically — the
 // retry filters scheduling, not regressions.
 func TestMoveSteward_ConcurrentMovesToDifferentDestinationsCAS(t *testing.T) {
-	t.Parallel()
 	nodeA, st, _ := setupMoveStewardServer(t)
 	nodeB := setupTestServer(t)
 	nodeB.SetStewardStore(st)
@@ -2938,7 +2927,6 @@ func TestHandleMoveSteward_SelfMove(t *testing.T) {
 // TestHandleMoveSteward_RevokedSourceRejected verifies that a move from a revoked
 // steward returns 400 STEWARD_REVOKED — moving would back-door re-entry.
 func TestHandleMoveSteward_RevokedSourceRejected(t *testing.T) {
-	t.Parallel()
 	server, st, _ := setupMoveStewardServer(t)
 
 	seedSteward(t, st, &business.StewardRecord{ID: "s-revoked", TenantID: "source-tenant", Status: business.StewardStatusRevoked})
@@ -2955,7 +2943,6 @@ func TestHandleMoveSteward_RevokedSourceRejected(t *testing.T) {
 // TestHandleMoveSteward_AllowedSourceStatuses verifies that each allowed source status
 // succeeds and the status is not promoted (no implicit status change on move).
 func TestHandleMoveSteward_AllowedSourceStatuses(t *testing.T) {
-	t.Parallel()
 	allowedStatuses := []business.StewardStatus{
 		business.StewardStatusRegistered,
 		business.StewardStatusActive,
@@ -3076,7 +3063,6 @@ func wireFleetStorageBackedService(t *testing.T, server *Server) *fleetStorage.M
 // authoritative. Without this write the steward reverts to its pre-move tenant on
 // the next reconnect or controller restart (Issue #3324).
 func TestHandleMoveSteward_PersistsDeviceTenantMapping(t *testing.T) {
-	t.Parallel()
 	server, st, _ := setupMoveStewardServer(t)
 	mgr := wireFleetStorageBackedService(t, server)
 
@@ -3097,7 +3083,6 @@ func TestHandleMoveSteward_PersistsDeviceTenantMapping(t *testing.T) {
 // controller start) still succeeds and still rewrites the durable mapping — the
 // case the handler explicitly tolerates, and the one that reverted (Issue #3324).
 func TestHandleMoveSteward_OfflineStewardPersistsMapping(t *testing.T) {
-	t.Parallel()
 	server, st, _ := setupMoveStewardServer(t)
 	mgr := wireFleetStorageBackedService(t, server)
 
@@ -3120,7 +3105,6 @@ func TestHandleMoveSteward_OfflineStewardPersistsMapping(t *testing.T) {
 // move that would silently revert. The failure is induced with real components by
 // closing the fleet-storage manager before the move.
 func TestHandleMoveSteward_DeviceTenantWriteFails(t *testing.T) {
-	t.Parallel()
 	server, st, _ := setupMoveStewardServer(t)
 	mgr := wireFleetStorageBackedService(t, server)
 
@@ -3207,7 +3191,6 @@ func TestHandleMoveSteward_InvalidTenantIDFormat(t *testing.T) {
 // TestHandleMoveSteward_APIKeyRejected verifies that an API-key caller (non-mTLS) is
 // rejected with 403 at the Tier-3 gate when hitting the route via the router.
 func TestHandleMoveSteward_APIKeyRejected(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:move"})
 
@@ -4060,7 +4043,6 @@ func TestListStewards_RootScopedSession_SeesAllTenants(t *testing.T) {
 // TestListStewards_NonRootAccount_NoCrossTenantLeakage verifies that a non-root
 // web (or API-key) session scoped to "msp-a" never sees stewards from "msp-b".
 func TestListStewards_NonRootAccount_NoCrossTenantLeakage(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 
 	// Register one steward per tenant.
@@ -4130,7 +4112,6 @@ func tenantDefaultRows(extra map[string]string) map[string]string {
 }
 
 func TestHandleListStewards_TenantCaller_DefaultLeavesOutGoneQuarantinedAndHidden(t *testing.T) {
-	t.Parallel()
 	server, key := newTenantDefaultsServer(t)
 	want := tenantDefaultRows(nil)
 
@@ -4149,7 +4130,6 @@ func TestHandleListStewards_TenantCaller_DefaultLeavesOutGoneQuarantinedAndHidde
 }
 
 func TestHandleListStewards_TenantCaller_IncludeParamAddsItsOwnKind(t *testing.T) {
-	t.Parallel()
 	server, key := newTenantDefaultsServer(t)
 
 	for param, extra := range map[string]map[string]string{
@@ -4168,7 +4148,6 @@ func TestHandleListStewards_TenantCaller_IncludeParamAddsItsOwnKind(t *testing.T
 }
 
 func TestHandleListStewards_TenantCaller_FilteredListStaysInSubtree(t *testing.T) {
-	t.Parallel()
 	server, key := newTenantDefaultsServer(t)
 
 	listed := listedStatuses(t, server, key, "?status=any")
@@ -4182,7 +4161,6 @@ func TestHandleListStewards_TenantCaller_FilteredListStaysInSubtree(t *testing.T
 // TestHandleListStewards_ExactTenantLock_LeavesOutChildTenants: a caller locked to
 // exactly its own tenant, as a relayed script run is, lists no child tenant's steward.
 func TestHandleListStewards_ExactTenantLock_LeavesOutChildTenants(t *testing.T) {
-	t.Parallel()
 	server, _ := newTenantDefaultsServer(t)
 	req := withTenant(httptest.NewRequest(http.MethodGet, "/api/v1/stewards", nil), "msp-a")
 	req = req.WithContext(ctxkeys.WithExactTenantLock(req.Context(), "msp-a"))
@@ -4194,7 +4172,6 @@ func TestHandleListStewards_ExactTenantLock_LeavesOutChildTenants(t *testing.T) 
 // TestHandleListStewards_NoUsableScope_ListsNothing: a request that carries no tenant
 // scope is not taken for a root caller.
 func TestHandleListStewards_NoUsableScope_ListsNothing(t *testing.T) {
-	t.Parallel()
 	server, _ := newTenantDefaultsServer(t)
 	for _, query := range []string{"", "?status=any"} {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards"+query, nil)
@@ -4392,7 +4369,6 @@ func TestHandleSetStewardVisibility_AssuranceMachineRejected(t *testing.T) {
 // TestHandleSetStewardVisibility_ListExclusion verifies that hidden/quarantined stewards
 // are excluded from the default list and restored with the include params.
 func TestHandleSetStewardVisibility_ListExclusion(t *testing.T) {
-	t.Parallel()
 	server, st := setupVisibilityServer(t)
 
 	require.NoError(t, st.RegisterSteward(context.Background(), &business.StewardRecord{
@@ -4922,7 +4898,6 @@ func TestHandleListStewards_SelectorPath_DenylistedDNAAttributesRedacted(t *test
 // TestHandleGetSteward_DenylistedDNAAttributesRedacted covers GET /stewards/{id},
 // which copied DNAFromProto's attribute map into the response verbatim.
 func TestHandleGetSteward_DenylistedDNAAttributesRedacted(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:read"})
 	stewardID := registerTestStewardWithDNA(t, server, sensitiveDNAAttrs(), "test-tenant")
@@ -5197,7 +5172,6 @@ func TestHandleValidateConfig_CrossTenant_Returns404(t *testing.T) {
 
 // Issue #4595: list items carry per-steward tags from one batch store read.
 func TestHandleListStewards_IncludesTags_ScopedCallerSeesOnlyVisibleRows(t *testing.T) {
-	t.Parallel()
 	server := setupTagServer(t)
 	ctx := context.Background()
 	require.NoError(t, server.controllerService.RegisterStewardWithAttributes(
@@ -5295,7 +5269,6 @@ func getStewardInfo(t *testing.T, server *Server, apiKey, id string) StewardInfo
 }
 
 func TestHandleGetSteward_KeyProtection_BothPaths(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("attached steward with tpm ecdsa-p256 record", func(t *testing.T) {
@@ -5524,7 +5497,6 @@ func resolveAllAsRoot(t *testing.T, server *Server) []StewardInfo {
 // heartbeat without the fields (a steward reinstalled without a launcher, or
 // an older one) keeps the last reported identity.
 func TestStewards_LauncherIdentityFromHeartbeat(t *testing.T) {
-	t.Parallel()
 	server, svc, st := versionTestServer(t)
 	ctx := ctxkeys.WithSystem(context.Background())
 	const id = "s-launcher"
@@ -5668,7 +5640,6 @@ func launcherChangeOf(list []StewardInfo, id string) (state, changeVersion strin
 // resolve, a peer node sharing the durable store that never saw the steward,
 // and a restarted node. A steward that never reported a change has none.
 func TestStewards_LauncherChangeFromHeartbeat(t *testing.T) {
-	t.Parallel()
 	server, svc, st := versionTestServer(t)
 	ctx := ctxkeys.WithSystem(context.Background())
 	const id = "s-change"
@@ -5776,7 +5747,6 @@ func launcherPlacementOf(list []StewardInfo, id string) (declared, state, reason
 // record), and a restarted node. A steward that never reported one (an older
 // steward) has none.
 func TestStewards_LauncherPlacementFromHeartbeat(t *testing.T) {
-	t.Parallel()
 	server, svc, st := versionTestServer(t)
 	ctx := ctxkeys.WithSystem(context.Background())
 	const id = "s-placement"
@@ -5856,7 +5826,6 @@ func TestStewards_LauncherPlacementFromHeartbeat(t *testing.T) {
 // and as the failure when it is an older launcher (a reinstall with an older
 // launcher after the commit).
 func TestStewards_StoredPlacementFailureShownSettled(t *testing.T) {
-	t.Parallel()
 	_, _, st := versionTestServer(t)
 	ctx := ctxkeys.WithSystem(context.Background())
 	sum := strings.Repeat("ab", 32)
@@ -6285,7 +6254,6 @@ func TestHandleDecommissionSteward_RefreshRequestsOnRepeat(t *testing.T) {
 }
 
 func TestHandleDecommissionSteward_RefreshStoreError(t *testing.T) {
-	t.Parallel()
 	for name, failing := range map[string]*failingRefreshStore{
 		"listing fails": {failList: true},
 		"update fails":  {failUpdate: true},

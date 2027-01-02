@@ -69,7 +69,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
-	"github.com/cfgis/cfgms/pkg/version"
 )
 
 const (
@@ -155,12 +154,6 @@ func setupLiveRollout(t *testing.T, httpAddr string, check func(*liveHost)) *liv
 	t.Setenv("ProgramData", programData)
 	if !set {
 		require.NoError(t, os.Unsetenv("ProgramData"))
-	}
-	// The launcher under test sets these for its own steward; TestMain's values are for
-	// the in-process stewards.
-	for _, name := range []string{version.EnvStewardLauncherManaged, version.EnvLauncherVersion} {
-		t.Setenv(name, "")
-		require.NoError(t, os.Unsetenv(name))
 	}
 	h := newLiveHost(os.Environ(), fail)
 	fail.enter("check host")

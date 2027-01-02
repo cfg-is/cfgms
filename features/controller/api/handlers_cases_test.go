@@ -774,7 +774,6 @@ func (b *readBarrierCaseStore) UpdateCaseCAS(ctx context.Context, c *business.Ca
 // writers are guaranteed to share the same expected version and the
 // compare-and-swap is guaranteed contended, deterministically, in one attempt.
 func TestUpdateCase_ConcurrentUpdateLosesCleanly(t *testing.T) {
-	t.Parallel()
 	nodeA := setupCasesTestServer(t)
 	realStore := nodeA.CasesStore()
 	nodeB := setupTestServer(t)
@@ -985,7 +984,6 @@ func TestHandleAddPin_DriftRecordPin(t *testing.T) {
 // TestHandleAddPin_EIDPin_WithinCaseTenant proves the happy path for eid kind:
 // an entity that exists within the case's own tenant is successfully pinned.
 func TestHandleAddPin_EIDPin_WithinCaseTenant(t *testing.T) {
-	t.Parallel()
 	srv, egp := setupCasesWithEGTestServer(t)
 	cs := srv.CasesStore()
 	c := seedCase(t, cs, "tenant-alpha")
@@ -1018,7 +1016,6 @@ func TestHandleAddPin_EIDPin_WithinCaseTenant(t *testing.T) {
 // The request must be rejected with 404 and no pin persisted — checked against
 // the case's tenant, not the caller's ambient tenant.
 func TestHandleAddPin_CrossTenantEIDDenied(t *testing.T) {
-	t.Parallel()
 	srv, egp := setupCasesWithEGTestServer(t)
 	cs := srv.CasesStore()
 
@@ -1061,7 +1058,6 @@ func TestHandleAddPin_CrossTenantEIDDenied(t *testing.T) {
 // The entity is in "msp-a" — visible to the caller but outside the case's
 // own subtree. The pin must be rejected.
 func TestHandleAddPin_CaseTenantIsEIDCeiling(t *testing.T) {
-	t.Parallel()
 	srv, egp := setupCasesWithEGTestServer(t)
 	seedTenantTree(t, srv)
 	cs := srv.CasesStore()
@@ -1404,7 +1400,6 @@ func requireNoPins(t *testing.T, cs business.CaseStore, caseID string) {
 // path: both endpoints resolve inside the case's tenant and the persisted
 // identity is the canonical three-field subject.
 func TestHandleAddPin_EdgeIdentityPin_WithinCaseTenant(t *testing.T) {
-	t.Parallel()
 	srv, egp := setupCasesWithEGTestServer(t)
 	cs := srv.CasesStore()
 	c := seedCase(t, cs, "tenant-alpha")
@@ -1440,7 +1435,6 @@ func TestHandleAddPin_EdgeIdentityPin_WithinCaseTenant(t *testing.T) {
 // TestHandleAddPin_EdgeIdentityPin_RelatedEscapeAccepted proves the open
 // related:<discriminator> subtype (ADR-022 §2) is a valid edge_type.
 func TestHandleAddPin_EdgeIdentityPin_RelatedEscapeAccepted(t *testing.T) {
-	t.Parallel()
 	srv, egp := setupCasesWithEGTestServer(t)
 	cs := srv.CasesStore()
 	c := seedCase(t, cs, "tenant-alpha")
@@ -1464,7 +1458,6 @@ func TestHandleAddPin_EdgeIdentityPin_RelatedEscapeAccepted(t *testing.T) {
 }
 
 func TestHandleAddPin_EdgeIdentityMissingEndpointsReturns400(t *testing.T) {
-	t.Parallel()
 	srv, egp := setupCasesWithEGTestServer(t)
 	cs := srv.CasesStore()
 	c := seedCase(t, cs, "tenant-alpha")
@@ -1489,7 +1482,6 @@ func TestHandleAddPin_EdgeIdentityMissingEndpointsReturns400(t *testing.T) {
 // parses as an EID but carries the subject delimiter is rejected — otherwise it
 // would shift the field boundaries of the stored three-field identity.
 func TestHandleAddPin_EdgeIdentityEndpointDelimiterRejected(t *testing.T) {
-	t.Parallel()
 	srv, egp := setupCasesWithEGTestServer(t)
 	cs := srv.CasesStore()
 	c := seedCase(t, cs, "tenant-alpha")
@@ -1533,7 +1525,6 @@ func TestHandleAddPin_EdgeIdentityEndpointDelimiterRejected(t *testing.T) {
 // passed verifyEntityAccess; an empty or unknown edge_type yields a malformed
 // subject that no taxonomy consumer can interpret.
 func TestHandleAddPin_EdgeIdentityEdgeTypeValidated(t *testing.T) {
-	t.Parallel()
 	srv, egp := setupCasesWithEGTestServer(t)
 	cs := srv.CasesStore()
 	c := seedCase(t, cs, "tenant-alpha")
@@ -1606,7 +1597,6 @@ func TestHandleAddPin_NoProviderForEdgeIdentityKindReturns503(t *testing.T) {
 // are checked against the case's tenant ceiling: an out-of-subtree endpoint on
 // either side is a 404, indistinguishable from a nonexistent entity.
 func TestHandleAddPin_EdgeIdentityCrossTenantEndpointDenied(t *testing.T) {
-	t.Parallel()
 	for name, body := range map[string]map[string]interface{}{
 		"from_eid outside the case tenant": {
 			"kind": "edge-identity", "edge_type": "runs-on",
@@ -1638,7 +1628,6 @@ func TestHandleAddPin_EdgeIdentityCrossTenantEndpointDenied(t *testing.T) {
 // happy path: the subject resolves inside the case's tenant and both bounds are
 // persisted.
 func TestHandleAddPin_SubjectTimeRangePin_WithinCaseTenant(t *testing.T) {
-	t.Parallel()
 	srv, egp := setupCasesWithEGTestServer(t)
 	cs := srv.CasesStore()
 	c := seedCase(t, cs, "tenant-alpha")
@@ -1678,7 +1667,6 @@ func TestHandleAddPin_SubjectTimeRangePin_WithinCaseTenant(t *testing.T) {
 }
 
 func TestHandleAddPin_SubjectTimeRangeValidationReturns400(t *testing.T) {
-	t.Parallel()
 	srv, egp := setupCasesWithEGTestServer(t)
 	cs := srv.CasesStore()
 	c := seedCase(t, cs, "tenant-alpha")
@@ -1746,7 +1734,6 @@ func TestHandleAddPin_NoProviderForSubjectTimeRangeKindReturns503(t *testing.T) 
 // tenant: the caller here is scoped to the parent MSP tenant and can see the
 // entity, but the case cannot.
 func TestHandleAddPin_SubjectTimeRangeCrossTenantSubjectDenied(t *testing.T) {
-	t.Parallel()
 	srv, egp := setupCasesWithEGTestServer(t)
 	seedTenantTree(t, srv)
 	cs := srv.CasesStore()
@@ -1772,7 +1759,6 @@ func TestHandleAddPin_SubjectTimeRangeCrossTenantSubjectDenied(t *testing.T) {
 // check must never be reported as a 404 (which would read as "no such entity")
 // and must not echo the provider error or the eid.
 func TestHandleAddPin_EntityAccessFailureReturns500(t *testing.T) {
-	t.Parallel()
 	start := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	end := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
 
@@ -1832,7 +1818,6 @@ func (p eidRoutedEGProvider) GetEntity(ctx context.Context, eid eginterfaces.EID
 // (to_eid) access-check error branch independently: from_eid resolves against a
 // live provider, to_eid against a closed one.
 func TestHandleAddPin_EdgeIdentityToEIDAccessFailureReturns500(t *testing.T) {
-	t.Parallel()
 	live := newTestEntityGraphProvider(t)
 	closed := newTestEntityGraphProvider(t)
 	require.NoError(t, closed.Close(), "closing provider to induce a real GetEntity failure")
@@ -1866,7 +1851,6 @@ func TestHandleAddPin_EdgeIdentityToEIDAccessFailureReturns500(t *testing.T) {
 // per-kind required-field rejections so every buildPinRef validation branch is
 // exercised.
 func TestHandleAddPin_PerKindRequiredFieldsReturn400(t *testing.T) {
-	t.Parallel()
 	srv, _ := setupCasesWithEGTestServer(t)
 	cs := srv.CasesStore()
 	c := seedCase(t, cs, "tenant-alpha")

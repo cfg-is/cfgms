@@ -148,7 +148,6 @@ func TestHandlerspasskeyloginChar_NonClusterIgnoresClientKey(t *testing.T) {
 }
 
 func TestHandlerspasskeyloginChar_ThrottleRejections(t *testing.T) {
-	t.Parallel()
 	t.Run("per-ip", func(t *testing.T) {
 		srv, username := setupPasskeySessionServer(t)
 		ipKey := srv.clientIPKey(httptest.NewRequest(http.MethodPost, "/", nil))
@@ -333,7 +332,6 @@ func TestHandlerspasskeyloginChar_WebAuthnAndSessionManagerUnavailable(t *testin
 }
 
 func TestHandlerspasskeyloginChar_UnresolvableUserHandleFailsVerification(t *testing.T) {
-	t.Parallel()
 	for name, handle := range map[string][]byte{"blank": nil, "unknown": []byte("no-such-account-id")} {
 		t.Run(name, func(t *testing.T) {
 			srv, username := setupPasskeySessionServer(t)

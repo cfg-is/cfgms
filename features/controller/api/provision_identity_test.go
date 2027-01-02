@@ -34,7 +34,6 @@ import (
 // admin certificate alike — and a certificate it does mint is refused by the
 // peer authorizer even when its CommonName is a cluster node's.
 func TestProvisionCertificate_NeverMintsAControllerPeerIdentity(t *testing.T) {
-	t.Parallel()
 	server, _, _ := setupProvisionTestServer(t)
 	const nodeID = "ctrl-node-1"
 	server.deliveryPeerNodeIDs = nodesOf(nodeID)
@@ -104,7 +103,6 @@ func TestProvisionCertificate_NeverMintsAControllerPeerIdentity(t *testing.T) {
 // No route that issues a certificate for an operator uses the ID of a cluster node as its
 // name. Without the cluster membership none of them issues a certificate.
 func TestOperatorCertificates_NeverNameAClusterNode(t *testing.T) {
-	t.Parallel()
 	const tenant, nodeID = "node-name-tenant", "ctrl-node-1"
 	named := nodesOf("ctrl-node-0", nodeID)
 	unknown := func(context.Context) ([]string, error) { return []string{"ctrl-node-0"}, errors.New("store down") }

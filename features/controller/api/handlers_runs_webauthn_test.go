@@ -77,7 +77,6 @@ func runCmdEnvelope(targets []string) operatorpayload.Envelope {
 }
 
 func TestRunCommand_WebAuthnProofForTwoTargetsQueuesOneCommandEach(t *testing.T) {
-	t.Parallel()
 	f, p, ids := newWebAuthnRunFixture(t)
 	env := runCmdEnvelope(ids)
 	body := webAuthnRunBody(t, f, env)
@@ -108,7 +107,6 @@ func TestRunCommand_WebAuthnProofForTwoTargetsQueuesOneCommandEach(t *testing.T)
 }
 
 func TestRunCommand_WebAuthnProofRefusedWhenRequestDiffersFromSignedEnvelope(t *testing.T) {
-	t.Parallel()
 	f, p, ids := newWebAuthnRunFixture(t)
 	post := func(mutate func(map[string]interface{})) {
 		t.Helper()
@@ -138,7 +136,6 @@ func TestRunCommand_WebAuthnProofRefusedWhenRequestDiffersFromSignedEnvelope(t *
 }
 
 func TestRunCommand_WebAuthnProofRefusedWhenExpiredOrTooFar(t *testing.T) {
-	t.Parallel()
 	f, p, ids := newWebAuthnRunFixture(t)
 	for _, exp := range []time.Time{
 		time.Now().Add(-time.Minute).Truncate(time.Second),

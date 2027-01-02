@@ -363,7 +363,6 @@ func runLoginSequence(t *testing.T, srv *Server, username, sequence string) []pa
 // (TestWebAuthnCluster_SingleNodeAndClusterAgreeOnBeginsAndSuccesses): successes never
 // use up the per-client cap, abandoned begins do.
 func TestPasskeyLoginBegin_SuccessesDoNotCountAgainstPerClientCap(t *testing.T) {
-	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	srv.passkeyLoginSessionClientCap = 3
 

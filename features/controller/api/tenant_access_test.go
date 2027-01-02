@@ -77,7 +77,6 @@ var listCallers = []listCaller{
 // tenant and a scopeless caller (Issue #4665): root sees every tenant, a tenant
 // caller its own, and a caller with no scope nothing.
 func TestCallerTenantFilter_ListSites(t *testing.T) {
-	t.Parallel()
 	t.Run("accounts", func(t *testing.T) {
 		server := setupTestServer(t)
 		for _, tenant := range []string{"tenant-a", "tenant-b"} {
@@ -250,7 +249,6 @@ func TestTenantReadScope_DecisionTable(t *testing.T) {
 }
 
 func TestTenantReadScope_CrossingTenants(t *testing.T) {
-	t.Parallel()
 	server := readScopeFixture(t, logging.NewNoopLogger())
 	ctx := context.Background()
 	operator := boundRootOperator("ct-op")
@@ -356,7 +354,6 @@ func (c *countingTenantStore) GetTenantPath(ctx context.Context, id string) ([]s
 }
 
 func TestTenantReadScope_CostBound(t *testing.T) {
-	t.Parallel()
 	server := readScopeFixture(t, logging.NewNoopLogger())
 	ctx := context.Background()
 	v, ok := testTenantStores.Load(server.tenantManager)

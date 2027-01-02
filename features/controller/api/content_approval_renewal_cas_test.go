@@ -91,7 +91,6 @@ func (c *casRaceStore) CompareAndDeleteConfig(ctx context.Context, key *cfgconfi
 // follows its event with approve_not_stored, and answers with the stored approval. One
 // record, and no answer names an approver that was not stored.
 func TestApproveScript_ConcurrentApprovalsOverCompareAndSwapAuditTruthfully(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	hash := srgRenewalVersion(t, f)
 	const n = 5
@@ -156,7 +155,6 @@ func TestApproveScript_ConcurrentApprovalsOverCompareAndSwapAuditTruthfully(t *t
 // An approve whose audit event cannot be stored changes nothing: here a renewal, so the
 // approval that no longer counts stays as it was.
 func TestApproveScript_AuditFailureStoresNothing(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	hash := srgRenewalVersion(t, f)
 	alice := approverAccount(t, f.srv, "audit-alice", publishTenant)
@@ -197,7 +195,6 @@ func (s approvalWriteFailStore) AtomicLockRoot() string {
 // approve_not_stored event naming the approval and the cause, and the answer says the
 // approval was not stored.
 func TestApproveScript_WriteFailureAfterTheAuditIsRecordedAsNotStored(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	hash := srgRenewalVersion(t, f)
 	st, err := NewContentApprovalStore(approvalWriteFailStore{f.cs})
@@ -252,7 +249,6 @@ func (s *approvalWriteAndReadFailStore) AtomicLockRoot() string {
 // unknown: the answer says it could not be confirmed, names no approver and does not say
 // it was not stored, and no approve_not_stored event is written.
 func TestApproveScript_UnconfirmedWriteIsNotReportedAsNotStored(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	hash := srgRenewalVersion(t, f)
 	fail := &approvalWriteAndReadFailStore{ConfigStore: f.cs}
@@ -304,7 +300,6 @@ func (s *approvalReadHookStore) AtomicLockRoot() string {
 // withdrawn approval is not brought back by a renewal decided on it. The approve event is
 // followed by approve_not_stored and the answer is 409 APPROVAL_CHANGED.
 func TestApproveScript_RevokeBetweenDecisionAndWriteIsNotUndone(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	hash := srgRenewalVersion(t, f)
 	alice := approverAccount(t, f.srv, "race-revoke-alice", publishTenant)
@@ -385,7 +380,6 @@ func (f *srgFixture) srvApproveEventCount(t *testing.T) int {
 // The approver of an approval that no longer counts cannot renew it themselves, even
 // once their own new approval would count: another person renews it.
 func TestApproveScript_SameApproverCannotRenewTheirOwnApproval(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	hash := srgRenewalVersion(t, f)
 	alice := approverAccount(t, f.srv, "self-alice", publishTenant)

@@ -145,7 +145,6 @@ func devicesAnalyzed(t *testing.T, rec *httptest.ResponseRecorder) float64 {
 }
 
 func TestRootReportReads_TenantSelection(t *testing.T) {
-	t.Parallel()
 	f := newReportReadFixture(t)
 
 	t.Run("compliance and drift with no tenant named cover root-tenant data only", func(t *testing.T) {
@@ -183,7 +182,6 @@ func TestRootReportReads_TenantSelection(t *testing.T) {
 }
 
 func TestRootReportReads_DeviceSelection(t *testing.T) {
-	t.Parallel()
 	f := newReportReadFixture(t)
 	generate := func(op *Principal, device string) *httptest.ResponseRecorder {
 		return f.do(op, http.MethodPost, "/api/v1/reports/generate", f.generateBody(nil, []string{device}))
@@ -209,7 +207,6 @@ func TestRootReportReads_DeviceSelection(t *testing.T) {
 }
 
 func TestRootReportReads_DashboardAnonymizedAggregate(t *testing.T) {
-	t.Parallel()
 	f := newReportReadFixture(t)
 	op := boundRootOperator("report-dash")
 
@@ -243,7 +240,6 @@ func TestRootReportReads_DashboardAnonymizedAggregate(t *testing.T) {
 }
 
 func TestRootReportReads_UnchangedCallers(t *testing.T) {
-	t.Parallel()
 	f := newReportReadFixture(t)
 
 	t.Run("an unrestricted certificate admin keeps all-tenant reach", func(t *testing.T) {

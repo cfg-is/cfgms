@@ -148,7 +148,6 @@ func requireNoEntry(t *testing.T, node *Server) {
 }
 
 func TestStewardConfigAndRebootWindow_ServedFromDurableRecord(t *testing.T) {
-	t.Parallel()
 	nodeA, nodeB := setupConfigPeerNodes(t)
 	requireNoEntry(t, nodeB)
 
@@ -185,7 +184,6 @@ func TestStewardConfigAndRebootWindow_ServedFromDurableRecord(t *testing.T) {
 // A node without a tag store cannot know the tags of a steward it has no entry for. It does
 // not answer with a configuration that lacks the role the tag selects.
 func TestStewardConfigAndRebootWindow_PeerNodeWithoutATagStoreCannotKnowTheTags(t *testing.T) {
-	t.Parallel()
 	nodeA, nodeB := setupConfigPeerNodes(t)
 	nodeB.controllerService.SetTagStore(nil)
 
@@ -201,7 +199,6 @@ func TestStewardConfigAndRebootWindow_PeerNodeWithoutATagStoreCannotKnowTheTags(
 }
 
 func TestStewardConfigAndRebootWindow_RecordOnlyStewardKeepsTheTenantBoundary(t *testing.T) {
-	t.Parallel()
 	_, nodeB := setupConfigPeerNodes(t)
 
 	for _, route := range configPeerRoutes {
@@ -223,7 +220,6 @@ func TestStewardConfigAndRebootWindow_RecordOnlyStewardKeepsTheTenantBoundary(t 
 // steward and on one without. A write then stores no document, deletes none and records no
 // delivery.
 func TestStewardConfigRoutes_RecordedTenantCannotBeRead(t *testing.T) {
-	t.Parallel()
 	nodeWithEntry, nodeWithout := setupConfigPeerNodes(t)
 	for name, node := range map[string]*Server{"node with an entry": nodeWithEntry, "node without an entry": nodeWithout} {
 		t.Run(name, func(t *testing.T) { requireConfigRoutesRefuseWithoutTenant(t, node) })
@@ -292,7 +288,6 @@ func requireConfigRoutesRefuseWithoutTenant(t *testing.T, node *Server) {
 // A steward ID that the controller has no record of is validated for the tenant of the
 // caller: a configuration can be checked before the steward connects.
 func TestValidateStewardConfig_StewardWithoutARecord(t *testing.T) {
-	t.Parallel()
 	_, nodeB := setupConfigPeerNodes(t)
 	rec := httptest.NewRecorder()
 	nodeB.handleValidateConfig(rec, requestAsPrincipal(t, http.MethodPost, "/api/v1/stewards/steward-new/config/validate",
@@ -317,7 +312,6 @@ func (s *readOnceStewardStore) GetSteward(ctx context.Context, id string) (*busi
 // The config sync of a tag change is recorded under the tenant that the change was authorized
 // for, without a second read of the steward's record.
 func TestStewardTagChange_SyncIsRecordedUnderTheAuthorizedTenant(t *testing.T) {
-	t.Parallel()
 	_, nodeB := setupConfigPeerNodes(t)
 	nodeB.SetTagStore(nodeB.controllerService.TagStore())
 	_, commands := newSyncRecorder(t, nodeB)
@@ -348,7 +342,6 @@ func TestStewardTagChange_SyncIsRecordedUnderTheAuthorizedTenant(t *testing.T) {
 // record, so a root caller was admitted without a crossing. The configuration of client-1 is
 // not given.
 func TestStewardConfigAndRebootWindow_StewardMovedAfterTheAccessCheck(t *testing.T) {
-	t.Parallel()
 	_, nodeB := setupConfigPeerNodes(t)
 	before := newTestSQLiteStewardStore(t)
 	seedSteward(t, before, &business.StewardRecord{ID: configPeerSteward, TenantID: testRootTenantID, Status: business.StewardStatusActive})
@@ -367,7 +360,6 @@ func TestStewardConfigAndRebootWindow_StewardMovedAfterTheAccessCheck(t *testing
 // A reboot window declared through a node that knows the steward only from its record is
 // stored under the steward's tenant, so the node that has the entry serves it.
 func TestPutStewardRebootWindow_RecordOnlyStewardStoresUnderTheRecordedTenant(t *testing.T) {
-	t.Parallel()
 	nodeA, nodeB := setupConfigPeerNodes(t)
 	const newWindow = "schedules:\n  - freq: weekly\n    days: [monday]\n    start: \"05:00\"\n    end: \"06:00\"\n"
 	put := func(tenantID string) *httptest.ResponseRecorder {

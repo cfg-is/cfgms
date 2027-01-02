@@ -83,7 +83,6 @@ func storeTestConfig(t *testing.T, server *Server, tenantID, stewardID string) {
 }
 
 func TestHandleListConfigs(t *testing.T) {
-	t.Parallel()
 	t.Run("200 with empty list when no configs stored", func(t *testing.T) {
 		server := setupTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"config:list"})

@@ -172,7 +172,6 @@ func TestRoleConfigCreate_CannotDeclareALauncher(t *testing.T) {
 // accepted and does not pin the declaration at the steward level; a different
 // declaration is still refused.
 func TestStewardConfig_GetEditPutRoundTripWithInheritedLauncher(t *testing.T) {
-	t.Parallel()
 	server := newGuardServer(t)
 	ctx := context.Background()
 	if _, err := server.tenantManager.CreateTenant(ctx, &tenant.TenantRequest{ID: "test-tenant", ParentID: testRootTenantID}); err != nil {

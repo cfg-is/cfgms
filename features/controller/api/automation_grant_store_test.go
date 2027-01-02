@@ -135,7 +135,6 @@ func TestAutomationGrant_CreateValidation(t *testing.T) {
 }
 
 func TestAutomationGrant_NoExpiryAuthenticatesAfterMoreThan90Days(t *testing.T) {
-	t.Parallel()
 	a, b, _ := newGrantStores(t)
 	ctx := context.Background()
 	grant, cred, err := a.Create(ctx, "t1", "n", "u", nil)
@@ -278,7 +277,6 @@ func TestAutomationGrant_RevokeVisibleToPeerStore(t *testing.T) {
 // Amendment 1), resolved by Server.tenantSubtreeIDs; "msp-ab" shares a string
 // prefix with "msp-a" but is a sibling and must not be listed.
 func TestAutomationGrant_ListSubtree(t *testing.T) {
-	t.Parallel()
 	srv := setupTestServer(t)
 	seedTenantTree(t, srv)
 	store, _, _ := newGrantStores(t)

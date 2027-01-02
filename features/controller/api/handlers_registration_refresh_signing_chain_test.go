@@ -113,7 +113,6 @@ func decodeSigningChain(t *testing.T, body []byte) (RefreshCompleteResponse, []*
 // one, so the steward can verify the signing certificate only with the chain
 // that signing_cert carries.
 func TestRefreshSigningChain_AfterIntermediateRotation(t *testing.T) {
-	t.Parallel()
 	mgr, rootPEM := newRotatedIntermediateCertManager(t)
 	current, err := mgr.GetCurrentCertForPurpose(cert.PurposeSigning)
 	require.NoError(t, err)
@@ -135,7 +134,6 @@ func TestRefreshSigningChain_AfterIntermediateRotation(t *testing.T) {
 }
 
 func TestRefreshSigningChain_WithoutIntermediateIsLeafOnly(t *testing.T) {
-	t.Parallel()
 	mgr := newTestCertManager(t)
 	require.NoError(t, mgr.EnsureSigningCertificate(testSigningCertConfig))
 
@@ -148,7 +146,6 @@ func TestRefreshSigningChain_WithoutIntermediateIsLeafOnly(t *testing.T) {
 }
 
 func TestRefreshSigningChain_TamperedStewardGetsNoSigningMaterial(t *testing.T) {
-	t.Parallel()
 	mgr, _ := newRotatedIntermediateCertManager(t)
 
 	var fields map[string]string

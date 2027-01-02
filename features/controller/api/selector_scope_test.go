@@ -102,6 +102,10 @@ func newSelFixture(t *testing.T) *selFixture {
 	require.NoError(t, server.persistAccount(ctx, acct, "test"))
 	server.cacheAccount(acct)
 	f.accountID = acct.ID
+	// The account may ask a live fact kind, more often than any test here asks.
+	askingKinds(t, server, acct.TenantID, "sel-ask", 6000, "uptime")
+	rec := assignVia(t, server, asRootCaller(), acct.ID, "sel-ask")
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 
 	server.certManager = newTLSTestCertManager(t)
 	server.blobStore = newFSBlobStore(t)
@@ -166,7 +170,7 @@ func (s *selJobStore) CreateBatchJob(ctx context.Context, job *business.BatchJob
 func (f *selFixture) principal(tenantID string) *Principal {
 	p := &Principal{
 		ID: f.accountID, Assurance: session.AssuranceStrong, CertSerial: "selector-test",
-		AccountBound: true, TenantID: tenantID, ImplicitAdmin: true,
+		AccountBound: true, TenantID: tenantID, ImplicitAdmin: true, Channel: AuthChannelWebCookie,
 	}
 	if tenantID == "" {
 		p.GlobalScope, p.RootScoped = true, true
@@ -246,8 +250,8 @@ func (f *selFixture) call(t *testing.T, route string, c selCall) selOutcome {
 	case "osquery":
 		dispatcher := &stubOsqueryDispatcher{}
 		s.SetOsqueryDispatcher(dispatcher)
-		out := f.serve(t, c, http.MethodPost, "/api/v1/osquery/query",
-			osqueryQueryRequest{CatalogID: "host_info", Selector: c.selector}, s.handleOsqueryQuery)
+		out := f.serve(t, c, http.MethodPost, "/api/v1/query",
+			fleetQueryRequest{Kind: "uptime", Selector: c.selector}, s.handleFleetQuery)
 		dispatcher.mu.Lock()
 		defer dispatcher.mu.Unlock()
 		for _, d := range dispatcher.calls {
@@ -334,7 +338,6 @@ func (f *selFixture) requireRefused(t *testing.T, route string, c selCall) selOu
 // TestSelectorScope_ParentAdminPathReachesNamedSubtree proves that every accepted path
 // form reaches the named tenant and all tenants below it, narrowed by the selector.
 func TestSelectorScope_ParentAdminPathReachesNamedSubtree(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	cases := map[string][]string{
 		"web-01":                                    {selC1Web, selS1Web, selC2Web},
@@ -369,7 +372,6 @@ func TestSelectorScope_ParentAdminPathReachesNamedSubtree(t *testing.T) {
 // TestSelectorScope_EveryRouteReachesTheSameStewards proves that one tenant path selector
 // acts on one steward set through all eight routes, read from each route's effect.
 func TestSelectorScope_EveryRouteReachesTheSameStewards(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	cases := []struct {
 		selector string
@@ -392,7 +394,6 @@ func TestSelectorScope_EveryRouteReachesTheSameStewards(t *testing.T) {
 // TestSelectorScope_ChildAdminRefusalsAreIndistinguishable proves that on every route an
 // ancestor, a sibling, an unrelated tenant and a missing tenant give one response.
 func TestSelectorScope_ChildAdminRefusalsAreIndistinguishable(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	for _, route := range selAllRoutes {
 		t.Run(route, func(t *testing.T) {
@@ -414,7 +415,6 @@ func TestSelectorScope_ChildAdminRefusalsAreIndistinguishable(t *testing.T) {
 // TestSelectorScope_BrokenChainAndEmptySegmentRefused proves that segments which are not
 // parent and child, and empty segments, are refused on every route.
 func TestSelectorScope_BrokenChainAndEmptySegmentRefused(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	for _, route := range selAllRoutes {
 		for _, selector := range []string{
@@ -430,7 +430,6 @@ func TestSelectorScope_BrokenChainAndEmptySegmentRefused(t *testing.T) {
 // TestSelectorScope_RunCommandHonoursTenantPath proves that a run creates jobs only in the
 // named subtree, matches nothing outside it by ID and refuses a foreign tenant.
 func TestSelectorScope_RunCommandHonoursTenantPath(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	f.requireMatched(t, "run", selCall{tenant: "msp-a", selector: "msp-a/client-1/all"}, selClient1Subtree...)
 
@@ -446,7 +445,6 @@ func TestSelectorScope_RunCommandHonoursTenantPath(t *testing.T) {
 // TestSelectorScope_RootWithoutCrossingLearnsNothing proves that a boundary-subject root
 // caller gets the MSP's challenge, or an empty read, whether or not the tenant exists.
 func TestSelectorScope_RootWithoutCrossingLearnsNothing(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	const existing, missing = "msp-a/client-1/all", "msp-a/nope/all"
 	for _, route := range []string{"list", "resolve"} {
@@ -488,7 +486,6 @@ func TestSelectorScope_RootWithoutCrossingLearnsNothing(t *testing.T) {
 // TestSelectorScope_RootWithCrossingOnMSP proves that a crossing on the MSP lets a root
 // caller reach exactly the named subtree on every route.
 func TestSelectorScope_RootWithCrossingOnMSP(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	seedCrossing(t, f.server, "grant-msp", "msp-a", f.accountID, "msp-a-admin", business.TenantCrossingKindGrant)
 	const selector = "msp-a/client-1/all"
@@ -505,7 +502,6 @@ func TestSelectorScope_RootWithCrossingOnMSP(t *testing.T) {
 // TestSelectorScope_RootWithCrossingOnClientOnly proves that a crossing below the MSP
 // admits the path to that tenant and nothing beside it.
 func TestSelectorScope_RootWithCrossingOnClientOnly(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	seedCrossing(t, f.server, "grant-client", "client-1", f.accountID, "client-1-admin", business.TenantCrossingKindGrant)
 	for _, route := range selActionRoutes {
@@ -530,7 +526,6 @@ func TestSelectorScope_RootWithCrossingOnClientOnly(t *testing.T) {
 // does not. A chain that is not parent and child gets the challenge too, so the answer
 // does not tell which tenant is whose parent.
 func TestSelectorScope_RootPathBelowMSPIsDecidedOnTheNamedTenant(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	for _, route := range selActionRoutes {
 		for _, selector := range []string{
@@ -559,7 +554,6 @@ func TestSelectorScope_RootPathBelowMSPIsDecidedOnTheNamedTenant(t *testing.T) {
 // named tenant admits a path that starts below the MSP, on every route, and that a broken
 // chain is then refused.
 func TestSelectorScope_RootPathBelowMSPWithCrossing(t *testing.T) {
-	t.Parallel()
 	for _, crossing := range []string{"msp-a", "site-1"} {
 		f := newSelFixture(t)
 		seedCrossing(t, f.server, "grant-"+crossing, crossing, f.accountID, crossing+"-admin", business.TenantCrossingKindGrant)
@@ -630,7 +624,6 @@ func (f *selFixture) withFaultStore(t *testing.T) func(fail string) {
 // TestSelectorScope_TenantStoreFaultIs503 proves that a failed hierarchy read is answered
 // 503, not as a refusal or a narrower match, and that nothing is acted on.
 func TestSelectorScope_TenantStoreFaultIs503(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	setFault := f.withFaultStore(t)
 
@@ -666,7 +659,6 @@ func TestSelectorScope_TenantStoreFaultIs503(t *testing.T) {
 // root caller cannot read the ancestry or the root, the answer is 503 and nothing is acted
 // on, not a refusal of the tenant.
 func TestSelectorScope_RootDecisionReadFaultIs503(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	setFault := f.withFaultStore(t)
 	seedCrossing(t, f.server, "grant-msp", "msp-a", f.accountID, "msp-a-admin", business.TenantCrossingKindGrant)
@@ -691,7 +683,6 @@ func TestSelectorScope_RootDecisionReadFaultIs503(t *testing.T) {
 // tenant, with the store working again right after it, does not make the answer to a root
 // caller with no crossing depend on what exists below the MSP the path names.
 func TestSelectorScope_RootLookupFaultLearnsNothing(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	setFault := f.withFaultStore(t)
 	for _, route := range selActionRoutes {
@@ -720,7 +711,6 @@ func TestSelectorScope_RootLookupFaultLearnsNothing(t *testing.T) {
 // pushing a config of one MSP gets one refusal for a tenant of another MSP, whether or not
 // it exists.
 func TestSelectorScope_PushOutsideRootBoundConfigTenantIsOneRefusal(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	seedCrossing(t, f.server, "grant-msp-b", "msp-b", f.accountID, "msp-b-admin", business.TenantCrossingKindGrant)
 	f.requireMatched(t, "push", selCall{selector: "msp-b/all", cfgTenant: "msp-b"}, selMSPB)
@@ -736,7 +726,6 @@ func TestSelectorScope_PushOutsideRootBoundConfigTenantIsOneRefusal(t *testing.T
 // byte or invalid UTF-8 is answered like a tenant that does not exist, without asking the
 // tenant store, which could only answer it with an error.
 func TestSelectorScope_UnstorableSegmentIsRefusedAsMissing(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	setFault := f.withFaultStore(t)
 	nul := []string{"nope\x00/all", "msp-a/client\x00-1/all", "msp-a/\x00/all", "\x00/client-1/all"}
@@ -778,7 +767,6 @@ func TestSelectorScope_UnstorableSegmentIsRefusedAsMissing(t *testing.T) {
 // TestSelectorScope_RunRecordKeepsTheNamedTenant proves that the stored run records the
 // tenant the selector named beside the run's own tenant, and no subtree for "all".
 func TestSelectorScope_RunRecordKeepsTheNamedTenant(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	for selector, subtree := range map[string]string{"msp-a/client-1/all": "client-1", "all": ""} {
 		t.Run(selector, func(t *testing.T) {
@@ -794,11 +782,19 @@ func TestSelectorScope_RunRecordKeepsTheNamedTenant(t *testing.T) {
 // TestSelectorScope_NoTenantManagerAcceptsOwnTenantOnly proves that with no hierarchy
 // only a single segment naming the caller's own tenant is accepted.
 func TestSelectorScope_NoTenantManagerAcceptsOwnTenantOnly(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
+	// Without a tenant manager a role of the root tenant cannot be shown to reach msp-a,
+	// so the question is asked by an account of msp-a.
+	askingKinds(t, f.server, "msp-a", "sel-ask-msp", 6000, "uptime")
+	mspAsker := askingAccount(t, f.server, "sel-asker-msp", "msp-a", "sel-ask-msp")
 	f.server.tenantManager = nil
+	fixtureAccount := f.accountID
 	for _, route := range selAllRoutes {
 		t.Run(route, func(t *testing.T) {
+			f.accountID = fixtureAccount
+			if route == "osquery" {
+				f.accountID = mspAsker.ID
+			}
 			f.requireMatched(t, route, selCall{tenant: "msp-a", selector: "msp-a/all"}, selMSP)
 			for _, selector := range []string{
 				"client-1/all", "msp-a/client-1/all", "root/msp-a/all", "msp-b/all", "msp-a//all",
@@ -812,13 +808,21 @@ func TestSelectorScope_NoTenantManagerAcceptsOwnTenantOnly(t *testing.T) {
 // TestSelectorScope_ExactTenantLockRefusesDescendant proves that a request locked to one
 // tenant cannot name a tenant below it.
 func TestSelectorScope_ExactTenantLockRefusesDescendant(t *testing.T) {
-	t.Parallel()
 	f := newSelFixture(t)
 	locked := func(ctx context.Context) context.Context { return ctxkeys.WithExactTenantLock(ctx, "msp-a") }
 	for _, route := range selAllRoutes {
 		t.Run(route, func(t *testing.T) {
 			for _, selector := range []string{"client-1/all", "msp-a/client-1/all"} {
-				f.requireRefused(t, route, selCall{tenant: "msp-a", selector: selector, ctx: locked})
+				c := selCall{tenant: "msp-a", selector: selector, ctx: locked}
+				if route == "osquery" {
+					// The lock marks a script, which cannot ask about the fleet at all.
+					out := f.call(t, route, c)
+					require.Equal(t, http.StatusForbidden, out.status, "%v", out.body)
+					assert.Equal(t, "SCRIPT_CANNOT_ASK", out.code())
+					assert.Empty(t, out.targets)
+					continue
+				}
+				f.requireRefused(t, route, c)
 			}
 		})
 	}
@@ -827,7 +831,6 @@ func TestSelectorScope_ExactTenantLockRefusesDescendant(t *testing.T) {
 // TestSelectorScope_NoHandlerAssignsAParsedTenantPath proves from the package source that
 // the string comparison is gone and no parsed tenant path becomes a TenantSubtree.
 func TestSelectorScope_NoHandlerAssignsAParsedTenantPath(t *testing.T) {
-	t.Parallel()
 	entries, err := os.ReadDir(".")
 	require.NoError(t, err)
 	fset := token.NewFileSet()

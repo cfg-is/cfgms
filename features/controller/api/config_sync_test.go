@@ -85,7 +85,6 @@ func TestHandleUpdateStewardConfig_PublishesUnderRecordID(t *testing.T) {
 // clock, so a coarse clock can never collide on the command_records primary key
 // and drop a sync.
 func TestSyncStewardConfig_SameStewardBackToBackIDsUnique(t *testing.T) {
-	t.Parallel()
 	const (
 		stewardID = "steward-b2b"
 		syncs     = 200

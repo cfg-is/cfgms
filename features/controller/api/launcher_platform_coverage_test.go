@@ -70,7 +70,6 @@ func (f *launcherRolloutFixture) requireRefusedNotApproved(rec *httptest.Respons
 }
 
 func TestLauncherRollout_TenantDeclarationNeedsEveryPlatformInTheTenant(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.registerSteward("pc-linux", approveTestTenant, "linux", "amd64")
 	f.registerSteward("pc-win", approveTestTenant, "windows", "amd64")
@@ -86,7 +85,6 @@ func TestLauncherRollout_TenantDeclarationNeedsEveryPlatformInTheTenant(t *testi
 }
 
 func TestLauncherRollout_TenantDeclarationRefusesAnUncoveredArch(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.registerSteward("pc-amd", approveTestTenant, "linux", "amd64")
 	f.registerSteward("pc-arm", approveTestTenant, "linux", "arm64")
@@ -95,7 +93,6 @@ func TestLauncherRollout_TenantDeclarationRefusesAnUncoveredArch(t *testing.T) {
 }
 
 func TestLauncherRollout_SubtreeStewardsCountAndOutsideStewardsDoNot(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.withTenantTree()
 	f.registerSteward("pc-linux", approveTestTenant, "linux", "amd64")
@@ -127,7 +124,6 @@ func TestLauncherRollout_StewardDeclarationNeedsOnlyThatStewardsPlatform(t *test
 }
 
 func TestLauncherRollout_TenantNamespaceApprovalCoversItsStewards(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.withTenantTree()
 	f.registerSteward("pc-linux", approveTestTenant, "linux", "amd64")
@@ -149,7 +145,6 @@ func TestLauncherRollout_TenantNamespaceApprovalCoversItsStewards(t *testing.T) 
 }
 
 func TestLauncherRollout_RollbackNeedsTheSameCoverage(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.registerSteward("pc-linux", approveTestTenant, "linux", "amd64")
 	f.registerSteward("pc-win", approveTestTenant, "windows", "amd64")
@@ -173,7 +168,6 @@ func TestLauncherRollout_RollbackNeedsTheSameCoverage(t *testing.T) {
 }
 
 func TestLauncherRollout_StewardWithoutReportedPlatformIsSkipped(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.registerSteward("pc-linux", approveTestTenant, "linux", "amd64")
 	f.registerSteward("pc-unknown", approveTestTenant, "", "")
@@ -198,7 +192,6 @@ func TestLauncherRollout_NoKnownPlatformKeepsTheApprovedAnywhereRule(t *testing.
 }
 
 func TestLauncherRollout_UnavailableFleetQueryRefusesWith503(t *testing.T) {
-	t.Parallel()
 	for name, q := range map[string]func(*Server){
 		"not configured": func(s *Server) { s.fleetQuery = nil },
 		"failing":        func(s *Server) { s.fleetQuery = &failingFleetQuery{} },
@@ -225,7 +218,6 @@ func (unlistableRecords) ListStewards(context.Context) ([]*business.StewardRecor
 // The launchers that a steward needs depend on its tenant, so a declaration on a steward needs
 // the recorded tenants of the fleet list.
 func TestLauncherRollout_StewardTargetNeedsTheRecordedTenants(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherFor("default", lrVersion, "linux", "amd64")
 	f.srv.controllerService.SetStewardStore(unlistableRecords{newTestSQLiteStewardStore(t)})

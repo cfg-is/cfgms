@@ -132,7 +132,6 @@ func TestQuestionAlarm_ANewWindowRaisesAgain(t *testing.T) {
 // The alarm of the first window comes in its last minute, so the note that it was raised is
 // still there when the next window passes the line.
 func TestQuestionAlarm_LateInOneWindowAndEarlyInTheNext(t *testing.T) {
-	t.Parallel()
 	server := askerServer(t)
 	one := alarmAccount(t, server, "al-late", 1)
 	key := questionAlarmKey(measureQuestions, one.accountID)
@@ -187,7 +186,6 @@ func TestQuestionAlarm_ARefusedByLimitQuestionDoesNotCount(t *testing.T) {
 }
 
 func TestQuestionAlarm_ParallelQuestionsRaiseOne(t *testing.T) {
-	t.Parallel()
 	for name, counters := range map[string]business.RateCounterStore{
 		"shared": pkgtesting.SetupTestRateCounterStore(), "node": nil,
 	} {
@@ -213,7 +211,6 @@ func TestQuestionAlarm_ParallelQuestionsRaiseOne(t *testing.T) {
 }
 
 func TestQuestionAlarm_TwoNodesRaiseOneTogether(t *testing.T) {
-	t.Parallel()
 	nodeA := askerServer(t)
 	nodeB := secondNode(t, nodeA)
 	counters := pkgtesting.SetupTestRateCounterStore()
@@ -226,7 +223,6 @@ func TestQuestionAlarm_TwoNodesRaiseOneTogether(t *testing.T) {
 }
 
 func TestQuestionAlarm_TargetDevices(t *testing.T) {
-	t.Parallel()
 	server := askerServer(t)
 	fqStored(t, server, nil, nil)
 	server.rateCounterStore = pkgtesting.SetupTestRateCounterStore()
@@ -250,7 +246,6 @@ func TestQuestionAlarm_TargetDevices(t *testing.T) {
 }
 
 func TestQuestionAlarm_SendsOneMailAndAnswersTheQuestion(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t, fqDevice("secret-device", asMSPA, "linux"))
 	fqStored(t, server, nil, nil)
 	smtp := newEmailTestSMTPServer(t)
@@ -292,7 +287,6 @@ func TestQuestionAlarm_AQuestionRefusedLaterCounts(t *testing.T) {
 }
 
 func TestQuestionAlarm_NoContacts(t *testing.T) {
-	t.Parallel()
 	server := askerServer(t)
 	smtp := newEmailTestSMTPServer(t)
 	attachEmail(t, server, smtp)
@@ -310,7 +304,6 @@ func TestQuestionAlarm_NoContacts(t *testing.T) {
 }
 
 func TestQuestionAlarm_ACounterStoreThatFailsDoesNotStopTheQuestion(t *testing.T) {
-	t.Parallel()
 	closed := pkgtesting.SetupTestRateCounterStore()
 	require.NoError(t, closed.Close())
 	// One key only: the count of the query limit takes it, the alarm count finds it full.

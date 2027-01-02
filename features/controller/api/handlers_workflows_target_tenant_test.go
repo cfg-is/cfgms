@@ -234,7 +234,6 @@ func (f *manualRunFixture) unknownTenantBody(t *testing.T) string {
 // MSP's tenant, an unknown id, an empty or path-unsafe value — gets the same 404 body
 // an unknown tenant gets today, so the answer is no existence oracle.
 func TestManualRun_TargetRefusalMatrix(t *testing.T) {
-	t.Parallel()
 	f := newManualRunFixture(t)
 	want := f.unknownTenantBody(t)
 
@@ -461,7 +460,6 @@ func (f *manualRunFixture) waitTerminal(t *testing.T, engine *workflow.Engine, t
 // stored under the client tenant, records who ran it, on what authority, which version
 // and the owner tenant, and is readable with ?tenant= on the execution routes.
 func TestManualRun_MSPOperatorRunsMSPWorkflowInClientTenant(t *testing.T) {
-	t.Parallel()
 	for name, caller := range map[string]*Principal{
 		"person":  mrOperator("msp-operator", mrMSP),
 		"API key": mrAPIKey("msp-key", mrMSP),
@@ -535,7 +533,6 @@ func (f *manualRunFixture) ambiguous(t *testing.T, rec *httptest.ResponseRecorde
 // holders, and nothing starts; ?origin= picks the holder; an origin off the chain is
 // the 404 an unknown workflow gets. The list returns every holder's entry.
 func TestManualRun_AmbiguousNameNeedsOrigin(t *testing.T) {
-	t.Parallel()
 	f := newManualRunFixture(t)
 	f.store(t, mrMSP, "patch", "2.0.0")
 	f.store(t, mrClient1, "patch", "1.0.0")
@@ -622,7 +619,6 @@ func TestManualRun_AmbiguousNameNeedsOrigin(t *testing.T) {
 // A tenant holding only deprecated versions of a name is a holder: the name is
 // ambiguous, and naming that tenant resolves as its own store does.
 func TestManualRun_DeprecatedOnlyHolderIsAHolder(t *testing.T) {
-	t.Parallel()
 	f := newManualRunFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	require.NoError(t, workflow.NewWorkflowStore(f.cs, mrClient1).StoreWorkflow(context.Background(), &workflow.VersionedWorkflow{
@@ -683,7 +679,6 @@ func TestManualRun_NoPrincipalIsRefused(t *testing.T) {
 
 // Executions of a run in a client tenant are listed, read and cancelled with ?tenant=.
 func TestManualRun_ExecutionReadAndCancelWithTenant(t *testing.T) {
-	t.Parallel()
 	f := newManualRunFixture(t)
 	f.store(t, mrMSP, "slow", "1.0.0", delayStep("wait", 30*time.Second))
 	op := mrOperator("msp-operator", mrMSP)
@@ -822,7 +817,6 @@ func runPublishedInClient(t *testing.T, f *publishedRunFixture) (*httptest.Respo
 // the same version is refused, as in the own-tenant case, once the signer has lost
 // workflow:publish.
 func TestManualRun_PublishedVersionVerifiesAgainstOwnerTenant(t *testing.T) {
-	t.Parallel()
 	f := newPublishedRunFixtureIn(t, publishClientTenant)
 	ctx := context.Background()
 	require.NoError(t, ensureTestRootTenant(ctx, f.server.tenantManager))
@@ -859,7 +853,6 @@ func TestManualRun_PublishedVersionVerifiesAgainstOwnerTenant(t *testing.T) {
 // A grant run records the grant, the pinned version and the owner tenant of the
 // inherited version, and the grant's execution read returns the record.
 func TestAutomationWorkflowRun_RunRecordNamesTheGrant(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("only-step", time.Millisecond)))
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
@@ -983,7 +976,6 @@ func (f *manualRunFixture) withFailingTenantStore(t *testing.T, wrap *failingTen
 // tenant record cannot be read — and nothing is read or started. An MSP-scoped caller
 // naming its own tenant needs no lookup and still works.
 func TestManualRun_RootTenantCallerFailsClosedWhenRootLookupFails(t *testing.T) {
-	t.Parallel()
 	for name, wrap := range map[string]*failingTenantStore{
 		"tenant listing fails":       {failList: true},
 		"caller tenant lookup fails": {failGet: testRootTenantID},
@@ -1023,7 +1015,6 @@ func TestManualRun_RootTenantCallerFailsClosedWhenRootLookupFails(t *testing.T) 
 // for the request. The MSP operator keeps reading and cancelling its run in the client
 // tenant; the client keeps reading and cancelling runs of its own workflow.
 func TestManualRun_SameNameDoesNotRevealAnotherTenantsRun(t *testing.T) {
-	t.Parallel()
 	f := newManualRunFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0", delayStep("msp-wait", 30*time.Second))
 	msp := mrOperator("msp-operator", mrMSP)
@@ -1097,7 +1088,6 @@ func TestManualRun_PreSliceExecutionStaysReadable(t *testing.T) {
 // own scope tenant: a workflow held only by the target, or only by a tenant between
 // the target and the caller, answers 409 naming it until origin names it.
 func TestManualRun_HolderBelowCallerNeedsOrigin(t *testing.T) {
-	t.Parallel()
 	f := newManualRunFixture(t)
 	f.store(t, mrClient1, "client-only", "1.0.0")
 	op := mrOperator("msp-operator", mrMSP)

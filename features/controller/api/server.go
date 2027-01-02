@@ -313,8 +313,8 @@ func (s *Server) SetAbsentCapabilities(caps []interfaces.AbsentCapability) {
 }
 
 // SetOsqueryDispatcher wires the steward-side osquery dispatch interface (Issue #3569).
-// When nil (default), POST /api/v1/osquery/query returns 503. Call after New() and
-// before Start(). The dispatcher is implemented by *osquery.OsqueryHandler, which
+// When nil (default), a question that asks a device over POST /api/v1/query or
+// POST /api/v1/query/raw returns 503. Call after New() and before Start(). The dispatcher is implemented by *osquery.OsqueryHandler, which
 // registers connected steward streams via its HandleGRPC method.
 func (s *Server) SetOsqueryDispatcher(d stewardOsqueryDispatcher) {
 	s.mu.Lock()

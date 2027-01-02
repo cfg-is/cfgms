@@ -76,7 +76,6 @@ func expectedWorkflowBinding(t *testing.T, vw *workflow.VersionedWorkflow) workf
 }
 
 func TestWorkflowPublish_CallingVersionBindsEachCalledWorkflow(t *testing.T) {
-	t.Parallel()
 	f := newPublishFixture(t)
 	child := f.publishedChild(t, "1.0.0")
 	f.storeNamed(t, "child", "2.0.0") // newer, never published: not bound
@@ -153,7 +152,6 @@ func (f *publishFixture) publishedMiddle(t *testing.T) (grandchild, middle *work
 // finish, the stored publication and the audit event carry the same bindings, and the
 // publication verifies.
 func TestWorkflowPublish_BindingOfACallingVersionFixesItsBindings(t *testing.T) {
-	t.Parallel()
 	f := newPublishFixture(t)
 	grandchild, middle := f.publishedMiddle(t)
 	leaf := expectedWorkflowBinding(t, grandchild)
@@ -194,7 +192,6 @@ func TestWorkflowPublish_BindingOfACallingVersionFixesItsBindings(t *testing.T) 
 // begin and finish binding a newer grandchild, finish is refused 409 VERSION_CHANGED and
 // nothing is stored.
 func TestWorkflowPublish_CalledVersionsBindingsChangedBetweenBeginAndFinishRefused(t *testing.T) {
-	t.Parallel()
 	f := newPublishFixture(t)
 	f.publishedMiddle(t)
 	f.seedSteps(t, "1.0.0", publishCallStep("middle"))
@@ -211,7 +208,6 @@ func TestWorkflowPublish_CalledVersionsBindingsChangedBetweenBeginAndFinishRefus
 }
 
 func TestWorkflowPublish_NonCallingVersionReturnsEmptyWorkflowBindings(t *testing.T) {
-	t.Parallel()
 	f := newPublishFixture(t)
 	f.seed(t, "1.0.0")
 	rec := f.call(t, "begin", "1.0.0", "plain-calls-sess", publishTenant, nil)
@@ -225,7 +221,6 @@ func TestWorkflowPublish_NonCallingVersionReturnsEmptyWorkflowBindings(t *testin
 }
 
 func TestWorkflowPublish_UnresolvedCalledWorkflowRefused(t *testing.T) {
-	t.Parallel()
 	cases := map[string]struct {
 		setup   func(t *testing.T, f *publishFixture)
 		step    workflow.Step
@@ -287,7 +282,6 @@ func TestWorkflowPublish_UnresolvedCalledWorkflowRefused(t *testing.T) {
 }
 
 func TestWorkflowPublish_CalledWorkflowChangedBetweenBeginAndFinishRefused(t *testing.T) {
-	t.Parallel()
 	cases := map[string]struct {
 		change func(t *testing.T, f *publishFixture)
 		status int
@@ -357,7 +351,6 @@ func legacyPublishIn(t *testing.T, ws *workflow.WorkflowStore, p *sharePublisher
 // through the ceremony it binds its call and verifies. The same legacy publication of a
 // version that calls nothing still verifies: its signed bytes did not change.
 func TestWorkflowPublish_CallingVersionPublishedWithoutBindingsRefusesManualRun(t *testing.T) {
-	t.Parallel()
 	f := newShareFixture(t)
 	f.store(t, mrMSP, "child", "1.0.0", delayStep("child-step", time.Millisecond))
 	f.publish(t, mrMSP, "child", "1.0.0")

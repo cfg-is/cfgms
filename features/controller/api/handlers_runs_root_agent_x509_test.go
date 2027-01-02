@@ -153,7 +153,6 @@ func TestPostRunCommand_X509RootAgentProofAcceptedWhenSettingOn(t *testing.T) {
 // agent account is accepted exactly as before: a tenant account holding the grant, and a root
 // account that does not carry the software-authenticator flag.
 func TestPostRunCommand_X509ProofOfNonRootAgentAccountUnchanged(t *testing.T) {
-	t.Parallel()
 	t.Run("tenant account holding the grant", func(t *testing.T) {
 		stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "test-tenant"}}
 		server, _, queue := setupRunServer(t, stewards)

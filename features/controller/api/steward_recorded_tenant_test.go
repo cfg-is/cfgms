@@ -57,7 +57,6 @@ func putConfigAsTenant(t *testing.T, server *Server, tenantID, id string) int {
 // other server, which holds an entry for the steward and is not restarted, reads and
 // writes the steward under its new tenant.
 func TestMovedSteward_PeerServerUsesTheRecordedTenant(t *testing.T) {
-	t.Parallel()
 	const id = "s-moved"
 	ctx := ctxkeys.WithSystem(context.Background())
 	node, peer := setupTestServer(t), setupTestServer(t)

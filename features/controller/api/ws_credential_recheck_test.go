@@ -108,7 +108,6 @@ func TestTelemetryWS_ClosesWhenAPIKeyRevoked(t *testing.T) {
 // healthy stream: with the key intact the socket must still be open after several
 // re-check intervals.
 func TestTelemetryWS_StaysOpenWhileCredentialValid(t *testing.T) {
-	t.Parallel()
 	const stewardID = "telemetry-valid-steward"
 	srv := setupTestServer(t)
 	srv.setWatchKeepalive(2*time.Second, 50*time.Millisecond)
@@ -128,7 +127,6 @@ func TestTelemetryWS_StaysOpenWhileCredentialValid(t *testing.T) {
 // TestAdminCertRecheck_FollowsRevocation proves the credential recorded for an admin
 // mTLS request flips to invalid once the certificate is revoked.
 func TestAdminCertRecheck_FollowsRevocation(t *testing.T) {
-	t.Parallel()
 	certManager := newSharedTestCertManager(t)
 	srv := setupTestServerWithCertMgr(t, certManager)
 	req, serial := issueCertAndBuildRequest(t, http.MethodGet, "/api/v1/test", certManager)

@@ -81,7 +81,6 @@ func readbackPeerContext(t *testing.T, stewardID string) context.Context {
 // over the REST API without the test ever calling Flush. The handler flushes
 // before reading, so every entry the stream handler accepted is visible.
 func TestGetStewardLogs_ReadsBackEntryWrittenByLogStreamHandler(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:read-logs"})
 	stewardID := registerTestSteward(t, server.controllerService, map[string]string{

@@ -72,7 +72,6 @@ func rwAPIKeyTech() *Principal {
 }
 
 func TestScriptRunPick_TechSeesOnlyWhatARunNeeds(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	for _, p := range []*Principal{f.tech, rwAPIKeyTech()} {
 		for name, items := range map[string][]map[string]interface{}{
@@ -113,7 +112,6 @@ func TestScriptRunPick_TechSeesOnlyWhatARunNeeds(t *testing.T) {
 }
 
 func TestScriptRunPick_ParameterFieldsAreKept(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	in := rwPublishInputOf("pick-enum", "1.0.0", "#!/bin/bash\necho x\n")
 	in.Metadata.Parameters = []script.ScriptParameter{{Name: "level", Type: "string", Description: "How loud",
@@ -136,7 +134,6 @@ func TestScriptRunPick_ParameterFieldsAreKept(t *testing.T) {
 }
 
 func TestScriptRunPick_AdminAnswerIsUnchanged(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	for _, p := range []*Principal{f.person, wfEditor("rw-admin-only", publishTenant, "script:admin")} {
 		list := rwFields(t, f.getLibrary(t, p))
@@ -155,7 +152,6 @@ func TestScriptRunPick_AdminAnswerIsUnchanged(t *testing.T) {
 }
 
 func TestScriptRunPick_NeitherPermissionIsRefused(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	none := &Principal{ID: "rw-none", Channel: AuthChannelWebCookie, Assurance: session.AssuranceStrong, TenantID: publishTenant,
 		Permissions: []string{"workflow:read", "workflow:list", "script:publish", "steward:read"}}
@@ -164,7 +160,6 @@ func TestScriptRunPick_NeitherPermissionIsRefused(t *testing.T) {
 }
 
 func TestScriptRunPick_OtherTenantsLibraryIsNotVisible(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	f.receiveScript(t, rwChildTenant, "child-only", "1.0.0", "#!/bin/bash\necho child\n")
 	f.receiveScript(t, publishTenant, "parent-only", "1.0.0", "#!/bin/bash\necho parent\n")
@@ -229,7 +224,6 @@ func rwErrorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 // A tech who holds only workflow:execute reads the library pick view and the run state,
 // then runs the published version now: one POST, with the tap the execute needs.
 func TestScriptRunPick_TechPicksAndRunsAPublishedVersionNow(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	require.Equal(t, []string{"workflow:execute"}, f.tech.Permissions, "the tech holds workflow:execute and nothing else")
 
@@ -255,7 +249,6 @@ func TestScriptRunPick_TechPicksAndRunsAPublishedVersionNow(t *testing.T) {
 
 // An unpublished version is read as unpublished by a tech and is refused when run.
 func TestScriptRunPick_UnpublishedVersionIsNotRunnable(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	f.receive(t, publishTenant, "2.0.0", "#!/bin/bash\necho received\n")
 	assert.Equal(t, runWorkflowUnpublished, rwStateView(t, f.getState(t, f.tech, "2.0.0")).State)
@@ -265,7 +258,6 @@ func TestScriptRunPick_UnpublishedVersionIsNotRunnable(t *testing.T) {
 // A stored version whose metadata is missing has nothing a run-pick view can be shaped
 // from: the pick view answers 404, never an empty entry.
 func TestScriptRunPick_ScriptWithoutMetadataIsNotFound(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	f.receiveScript(t, publishTenant, "no-meta", "1.0.0", "#!/bin/bash\necho x\n")
 	ctx := context.Background()
@@ -295,7 +287,6 @@ func TestScriptRunPick_ScriptWithoutMetadataIsNotFound(t *testing.T) {
 // real API key (authentication, assurance and tenant middleware included), and as a person
 // on a router that registerScriptRoutes builds.
 func TestScriptRunPick_RegisteredRoutesAdmitExecuteOnlyToThePickAndNothingElse(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	key, err := f.srv.generateEphemeralKey("rw-execute-only", []string{"workflow:execute"}, time.Hour, publishTenant)
 	require.NoError(t, err)

@@ -218,7 +218,6 @@ func TestRelayHandler_NoGrant_Returns403(t *testing.T) {
 
 // TestRelayHandler_ConsumedGrant_Returns403 verifies AC2: after EndGrant, relay returns 403.
 func TestRelayHandler_ConsumedGrant_Returns403(t *testing.T) {
-	t.Parallel()
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 	live, origin := relayLiveOrigin(t, "tenant-1")
@@ -258,7 +257,6 @@ func TestRelayHandler_ConsumedGrant_Returns403(t *testing.T) {
 // TestRelayHandler_WrongDevice_Returns403 verifies AC3: relay request from device A
 // for an executionID whose grant was issued to device B returns 403.
 func TestRelayHandler_WrongDevice_Returns403(t *testing.T) {
-	t.Parallel()
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 	live, origin := relayLiveOrigin(t, "tenant-1")
@@ -297,7 +295,6 @@ func TestRelayHandler_WrongDevice_Returns403(t *testing.T) {
 // TestRelayHandler_ScopeEnforcement_Returns403 verifies AC4: relay request to an
 // endpoint requiring a permission NOT in the grant scope returns 403.
 func TestRelayHandler_ScopeEnforcement_Returns403(t *testing.T) {
-	t.Parallel()
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 	live, origin := relayLiveOrigin(t, "tenant-1")
@@ -337,7 +334,6 @@ func TestRelayHandler_ScopeEnforcement_Returns403(t *testing.T) {
 // TestRelayHandler_ValidGrant_RoutesRequest verifies that a valid grant results
 // in the request being routed with the correct scoped Principal.
 func TestRelayHandler_ValidGrant_RoutesRequest(t *testing.T) {
-	t.Parallel()
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 	live, origin := relayLiveOrigin(t, "tenant-1")
@@ -382,7 +378,6 @@ func TestRelayHandler_ValidGrant_RoutesRequest(t *testing.T) {
 // TestRelayHandler_AdminPrincipal_NeverConstructed verifies that the relay handler
 // always constructs non-admin principals regardless of grant scope.
 func TestRelayHandler_AdminPrincipal_NeverConstructed(t *testing.T) {
-	t.Parallel()
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 	live, origin := relayLiveOrigin(t, "tenant-1")
@@ -424,7 +419,6 @@ func TestRelayHandler_AdminPrincipal_NeverConstructed(t *testing.T) {
 
 // TestRelayHandler_ExpiredGrant_Returns403 verifies that an expired grant returns 403.
 func TestRelayHandler_ExpiredGrant_Returns403(t *testing.T) {
-	t.Parallel()
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 	live, origin := relayLiveOrigin(t, "tenant-1")
@@ -463,7 +457,6 @@ func TestRelayHandler_ExpiredGrant_Returns403(t *testing.T) {
 // by the relay handler bypasses authenticationMiddleware, and that requirePermission
 // still enforces scope (regression guard for the middleware bypass path).
 func TestRelayHandler_AuthMiddlewareBypass(t *testing.T) {
-	t.Parallel()
 	// Build a minimal server with auth middleware wrapping the test handler.
 	inner := newRelayTestHandler()
 	// Wrap inner with a middleware that checks for the relay principal bypass.
@@ -511,7 +504,6 @@ func TestRelayHandler_AuthMiddlewareBypass(t *testing.T) {
 // TestRelayHandler_IgnoresNonRelayEvents ensures the handler ignores events of
 // other types without sending a response.
 func TestRelayHandler_IgnoresNonRelayEvents(t *testing.T) {
-	t.Parallel()
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
@@ -612,7 +604,6 @@ var _ *httptest.ResponseRecorder = (*httptest.ResponseRecorder)(nil)
 // TestRelayHandler_ResponseSignedOverV2 proves the relay response is signed through
 // the shared signing path over the term-covering payload, for any steward (#5285).
 func TestRelayHandler_ResponseSignedOverV2(t *testing.T) {
-	t.Parallel()
 	ca, err := cert.NewCA(&cert.CAConfig{Organization: "Relay Test", Country: "US", ValidityDays: 1, KeySize: 2048})
 	require.NoError(t, err)
 	require.NoError(t, ca.Initialize(nil))
@@ -713,7 +704,6 @@ func (relayNopSender) SendMsg(interface{}) error { return nil }
 // to a floor-profile steward is signed over v1 and verifies the v0.10.5 way, while a
 // steward that declared v2 stays on v2.
 func TestRelayHandler_ResponseVersionFollowsTheStewardConnection(t *testing.T) {
-	t.Parallel()
 	ca, err := cert.NewCA(&cert.CAConfig{Organization: "Relay Test", Country: "US", ValidityDays: 1, KeySize: 2048})
 	require.NoError(t, err)
 	require.NoError(t, ca.Initialize(nil))

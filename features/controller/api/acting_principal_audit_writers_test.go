@@ -143,30 +143,25 @@ func TestHandleApproveModuleBundle_NoActor_Returns401(t *testing.T) {
 	requireAuditedAs(t, server, "module.bundle.approved", principal.ID)
 }
 
-// emitOsqueryAudit.
-func TestHandleOsqueryQuery_NoActor_Returns401(t *testing.T) {
-	disp := &stubOsqueryDispatcher{rows: []map[string]string{{"hostname": "h"}}}
-	server := setupTestServer(t)
+// auditFleetQuestion.
+func TestHandleFleetQuery_NoActor_Returns401(t *testing.T) {
+	disp := &stubOsqueryDispatcher{rows: []map[string]string{{"days": "1"}}}
+	server, person := fqServer(t, fqDevice("steward-1", asMSPA, "linux"))
 	server.SetOsqueryDispatcher(disp)
-	server.fleetQuery = fleetWithStewardIDs("steward-1")
-	body := osqueryQueryRequest{CatalogID: "host_info", Selector: "all"}
+	body := uptimeOfAll()
 
 	for _, tc := range noActorCases("") {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := callAs(server.handleOsqueryQuery, tc.principal, http.MethodPost, "/api/v1/osquery/query", nil, body)
+			rec := callAs(server.handleFleetQuery, tc.principal, http.MethodPost, "/api/v1/query", nil, body)
 			assertAuthenticationRequired(t, rec)
 			assert.Empty(t, dispatchedStewardIDs(disp), "no steward may be queried")
-			assert.Empty(t, auditEntriesByAction(t, server, "osquery.query.dispatch"))
+			assert.Empty(t, auditEntriesByAction(t, server, fleetQuestionAction))
 		})
 	}
 
-	principal := osqueryStrongPrincipal()
-	req := makeOsqueryRequest(t, server, body, principal)
-	rec := httptest.NewRecorder()
-	server.requirePermission("osquery", "execute")(http.HandlerFunc(server.handleOsqueryQuery)).ServeHTTP(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	answered(t, postFleetQuery(t, server, person, body))
 	assert.True(t, dispatchedStewardIDs(disp)["steward-1"])
-	requireAuditedAs(t, server, "osquery.query.dispatch", principal.ID)
+	requireAuditedAs(t, server, fleetQuestionAction, person.ID)
 }
 
 // emitRegistrationManagementAudit.
@@ -255,7 +250,6 @@ func TestHandlePutTenantM365Connection_NoActor_Returns401(t *testing.T) {
 
 // emitIdentityOperatorAudit.
 func TestHandleRotateCredentials_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-rot-na", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	serials := env.issueClientCerts(t, "steward-rot-na", 1)
@@ -310,7 +304,6 @@ func TestHandleRestoreTamperedSteward_Refused_NoActor_Returns401(t *testing.T) {
 // handleBanTamperedSteward calls emitIdentityOperatorAudit after changing the status
 // and revoking serials, so the 401 has to come first.
 func TestHandleBanTamperedSteward_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-na-ban", cloneTenant, cloneDeviceA, time.Minute)
 	env.issueClientCerts(t, "s-na-ban", 1)
@@ -334,7 +327,6 @@ func TestHandleBanTamperedSteward_NoActor_Returns401(t *testing.T) {
 
 // handleRepairTamperedSteward feeds ApprovedBy and two audit entries from the actor.
 func TestHandleRepairTamperedSteward_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	env := newRepairEnv(t)
 	env.addTampered(t, "s-na-repair", cloneTenant, cloneDeviceA, time.Second)
 	vars := map[string]string{"id": "s-na-repair"}

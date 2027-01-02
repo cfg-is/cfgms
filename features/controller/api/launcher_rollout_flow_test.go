@@ -62,10 +62,11 @@ import (
 	"github.com/cfgis/cfgms/pkg/modules/trust"
 	"github.com/cfgis/cfgms/pkg/registration"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/version"
 )
 
 const (
-	flowRunningLauncher    = controllerapi.TestLauncherVersion
+	flowRunningLauncher    = "v1.0.0"
 	flowDeclaredLauncher   = "v1.5.0"
 	flowUnapprovedLauncher = "v1.6.0"
 )
@@ -85,12 +86,6 @@ type flowController struct {
 // the operating system picks.
 const flowAnyHTTPPort = "127.0.0.1:0"
 
-// flowControllerRuns is held while a flow controller runs. The gRPC data plane provider
-// is one object for the process (dataplane interfaces.GetProvider), so a second flow
-// controller does not start until the first has stopped. A test that calls
-// startFlowControllerLogged twice waits for itself.
-var flowControllerRuns sync.Mutex
-
 // startFlowController starts a controller the way controller --init and the service do,
 // with auto-approved registration and the transport on a loopback port, logging
 // nowhere.
@@ -104,13 +99,18 @@ func startFlowController(t *testing.T) *flowController {
 // the configuration before controller --init. With a concrete port the controller's
 // external URL carries it: the controller builds the steward binary download URL of a
 // steward upgrade from its external URL, and the steward downloads from exactly that URL.
-//
-//duplication:justified cmd/cfg/cmd/approved_key_journey_linux_test.go -- startJourneyController is a _test.go helper of another package, which cannot be imported; this one adds the transport and registration settings a connected steward needs
 func startFlowControllerLogged(t *testing.T, logger logging.Logger, httpAddr string, adjust ...func(*controllerConfig.Config)) *flowController {
 	t.Helper()
-	flowControllerRuns.Lock()
-	t.Cleanup(flowControllerRuns.Unlock)
+	return startFlowControllerSigned(t, logger, httpAddr, provisionFlowSigningCertificate, adjust...)
+}
 
+// startFlowControllerSigned is startFlowControllerLogged with provision, which may put a
+// config-signing certificate into the certificate directory it gets, between controller
+// --init and server.New.
+//
+//duplication:justified cmd/cfg/cmd/approved_key_journey_linux_test.go -- startJourneyController is a _test.go helper of another package, which cannot be imported; this one adds the transport and registration settings a connected steward needs
+func startFlowControllerSigned(t *testing.T, logger logging.Logger, httpAddr string, provision func(t *testing.T, certPath string), adjust ...func(*controllerConfig.Config)) *flowController {
+	t.Helper()
 	externalURL := "https://127.0.0.1"
 	if _, port, err := net.SplitHostPort(httpAddr); err == nil && port != "0" {
 		externalURL = "https://" + httpAddr
@@ -172,6 +172,7 @@ func startFlowControllerLogged(t *testing.T, logger logging.Logger, httpAddr str
 
 	_, err = initialization.Run(cfg, logger)
 	require.NoError(t, err, "controller --init")
+	provision(t, certPath)
 	ctrl, err := server.New(cfg, logger)
 	require.NoError(t, err, "controller server.New")
 	ctrl.GetAPIServer().SetMetricsListener(metrics)
@@ -188,6 +189,20 @@ func startFlowControllerLogged(t *testing.T, logger logging.Logger, httpAddr str
 	_, httpPort, err := net.SplitHostPort(ctrl.GetHTTPListenAddr())
 	require.NoError(t, err)
 	return &flowController{ctrl: ctrl, base: "https://127.0.0.1:" + httpPort}
+}
+
+// provisionFlowSigningCertificate gives the initialized controller below certPath a
+// config-signing certificate over an RSA-2048 key, issued by its own CA. server.New
+// adopts a certificate that is there (cert.Manager.AdoptLocalSigningIdentity) and makes
+// one over an RSA-4096 key when there is none.
+func provisionFlowSigningCertificate(t *testing.T, certPath string) {
+	t.Helper()
+	certs, err := cert.NewManager(&cert.ManagerConfig{StoragePath: certPath, LoadExistingCA: true})
+	require.NoError(t, err)
+	_, err = certs.GenerateSigningCertificate(&cert.SigningCertConfig{
+		CommonName: "cfgms-config-signer", ValidityDays: 1095, KeySize: 2048,
+	})
+	require.NoError(t, err)
 }
 
 // freeLoopbackUDPAddr reserves a loopback UDP port for the QUIC transport. The
@@ -340,6 +355,9 @@ func connectFlowSteward(t *testing.T, base string, reg *stewardregistration.Regi
 // returned. adjust changes the client's configuration before it is built.
 func connectFlowStewardVia(t *testing.T, base, transportAddr string, reg *stewardregistration.RegistrationResponse, publisher trust.TrustStore, adjust ...func(*client.TransportConfig)) *flowSteward {
 	t.Helper()
+	t.Setenv(version.EnvStewardLauncherManaged, "1")
+	t.Setenv(version.EnvLauncherVersion, flowRunningLauncher)
+
 	dir := t.TempDir()
 	s := &flowSteward{
 		id: reg.StewardID,
@@ -447,7 +465,6 @@ func (s *flowSteward) assertNothingPlaced(t *testing.T) {
 }
 
 func TestLauncherRolloutFlow_DeclarationReachesPlacement(t *testing.T) {
-	t.Parallel()
 	ctrl := startFlowController(t)
 	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)
 	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
@@ -657,7 +674,6 @@ func (s *lostFlowSteward) abandonDeadConnection(t *testing.T) {
 // A tenant-level launcher write made while a steward is lost reaches the steward when its
 // stream reconnects in the same process, and the steward is then no longer lost.
 func TestLauncherRolloutFlow_TenantRolloutReachesLostSteward(t *testing.T) {
-	t.Parallel()
 	_, steward := connectLostFlowSteward(t)
 	sha := steward.publishApproved(t, flowDeclaredLauncher)
 
@@ -675,7 +691,6 @@ func TestLauncherRolloutFlow_TenantRolloutReachesLostSteward(t *testing.T) {
 // send on it succeeds and arrives nowhere. The delivery then stays pending and is sent
 // when the steward reconnects.
 func TestLauncherRolloutFlow_TenantRolloutIntoDeadConnectionReachesLostSteward(t *testing.T) {
-	t.Parallel()
 	_, steward := connectLostFlowSteward(t)
 	sha := steward.publishApproved(t, flowDeclaredLauncher)
 
@@ -693,7 +708,6 @@ func TestLauncherRolloutFlow_TenantRolloutIntoDeadConnectionReachesLostSteward(t
 }
 
 func TestLauncherRolloutFlow_TenantRollbackReachesLostSteward(t *testing.T) {
-	t.Parallel()
 	_, steward := connectLostFlowSteward(t)
 	declareUnplaceableForTenant(t, steward)
 	sha := steward.publishApproved(t, flowOlderLauncher)
@@ -709,7 +723,6 @@ func TestLauncherRolloutFlow_TenantRollbackReachesLostSteward(t *testing.T) {
 }
 
 func TestLauncherRolloutFlow_TenantHaltReachesLostSteward(t *testing.T) {
-	t.Parallel()
 	ctrl, steward := connectLostFlowSteward(t)
 	declareUnplaceableForTenant(t, steward)
 
@@ -727,7 +740,6 @@ func TestLauncherRolloutFlow_TenantHaltReachesLostSteward(t *testing.T) {
 // A steward whose connection just went silent is not lost yet. A write made then reaches
 // it all the same when it reconnects, whatever the write is.
 func TestLauncherRolloutFlow_StewardRolloutIntoSilentConnection(t *testing.T) {
-	t.Parallel()
 	_, steward := connectLostFlowSteward(t)
 	sha := steward.publishApproved(t, flowDeclaredLauncher)
 	delivery := steward.writeIntoDeadConnection(t, func() *httptest.ResponseRecorder {
@@ -738,7 +750,6 @@ func TestLauncherRolloutFlow_StewardRolloutIntoSilentConnection(t *testing.T) {
 }
 
 func TestLauncherRolloutFlow_StewardRollbackIntoSilentConnection(t *testing.T) {
-	t.Parallel()
 	ctrl, steward := connectLostFlowSteward(t)
 	declareUnplaceable(t, ctrl, steward.driver, steward.flowSteward)
 	sha := steward.publishApproved(t, flowOlderLauncher)
@@ -750,7 +761,6 @@ func TestLauncherRolloutFlow_StewardRollbackIntoSilentConnection(t *testing.T) {
 }
 
 func TestLauncherRolloutFlow_StewardHaltIntoSilentConnection(t *testing.T) {
-	t.Parallel()
 	ctrl, steward := connectLostFlowSteward(t)
 	declareUnplaceable(t, ctrl, steward.driver, steward.flowSteward)
 	delivery := steward.writeIntoDeadConnection(t, func() *httptest.ResponseRecorder {
@@ -763,7 +773,6 @@ func TestLauncherRolloutFlow_StewardHaltIntoSilentConnection(t *testing.T) {
 }
 
 func TestLauncherRolloutFlow_TenantRolloutIntoSilentConnection(t *testing.T) {
-	t.Parallel()
 	_, steward := connectLostFlowSteward(t)
 	sha := steward.publishApproved(t, flowDeclaredLauncher)
 	delivery := steward.writeIntoDeadConnection(t, func() *httptest.ResponseRecorder {
@@ -774,7 +783,6 @@ func TestLauncherRolloutFlow_TenantRolloutIntoSilentConnection(t *testing.T) {
 }
 
 func TestConfigFlow_UploadIntoSilentConnection(t *testing.T) {
-	t.Parallel()
 	_, steward := connectLostFlowSteward(t)
 	dir := t.TempDir()
 	path := filepath.ToSlash(filepath.Join(dir, "managed.txt"))
@@ -789,7 +797,6 @@ func TestConfigFlow_UploadIntoSilentConnection(t *testing.T) {
 // When the delivery records of a tenant write cannot be committed together, each steward
 // still gets its config sync, whether the failed batch was written or not.
 func TestLauncherRolloutFlow_TenantWriteWithFailedBatchIsStillDelivered(t *testing.T) {
-	t.Parallel()
 	_, steward := connectLostFlowSteward(t)
 
 	steward.driver.FailBatchRecords(false)

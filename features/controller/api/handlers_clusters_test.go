@@ -446,7 +446,6 @@ func reconciledStatus(t *testing.T, server *Server, tenantID string) clusterregi
 // node, so its record decides here. The record is up to the write interval behind, which
 // does not make a live owner dead; a lost owner is dead at once.
 func TestHandleClusterReconciliation_OwnerServedByAPeer(t *testing.T) {
-	t.Parallel()
 	p := newPeerServedSteward(t, true)
 	hostFacts, err := sdna.NewFragment("host:os", "gatherer", sdna.MapState{"hostname": "CFG-70-02"})
 	require.NoError(t, err)
@@ -478,7 +477,6 @@ func TestHandleClusterReconciliation_OwnerServedByAPeer(t *testing.T) {
 // TestOwnerLiveness_AfterRestart: a node that served a steward and restarted has only the
 // record's heartbeat, so the write interval is allowed for although no peer exists.
 func TestOwnerLiveness_AfterRestart(t *testing.T) {
-	t.Parallel()
 	p := newPeerServedSteward(t, false)
 	before := service.NewControllerService(logging.NewNoopLogger())
 	before.SetStewardStore(p.store)
@@ -679,7 +677,6 @@ func TestStewardsInTenantScope_DuplicateHostnameClaim(t *testing.T) {
 // since ListFleetStewards reads durable storage directly on every call. Pre-story code
 // read GetAllStewards() and could never see it.
 func TestStewardsInTenantScope_PeerAttachedSteward(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 
 	// Durable fleet DNA storage shared by every controller node in a real cluster.
@@ -741,7 +738,6 @@ func TestStewardsInTenantScope_PeerAttachedSteward(t *testing.T) {
 // TestHandleClusters_RoutedViaAPIKey exercises the full router path with API keys
 // to verify the route registration and permission gates are wired correctly.
 func TestHandleClusters_RoutedViaAPIKey(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 
 	listKey := NewTestKey(t, server, []string{"cluster:list"})

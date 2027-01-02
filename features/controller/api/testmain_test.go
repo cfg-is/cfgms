@@ -9,21 +9,20 @@ package api
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"testing"
+	"time"
 
+	"github.com/cfgis/cfgms/pkg/security"
 	pkgtestutil "github.com/cfgis/cfgms/pkg/testutil"
-	"github.com/cfgis/cfgms/pkg/version"
 )
 
 // testDataDirName is the default data directory of the controller configuration,
 // relative to the package directory. It exists after the run when a test built a
 // server without a data directory of its own.
 const testDataDirName = "data"
-
-// TestLauncherVersion is the version of the launcher that every steward client in
-// the test process runs below.
-const TestLauncherVersion = "v1.0.0"
 
 // machineProgramData is ProgramData as the test process started with it.
 var machineProgramData, machineHasProgramData = os.LookupEnv("ProgramData")
@@ -33,51 +32,49 @@ var machineProgramData, machineHasProgramData = os.LookupEnv("ProgramData")
 func MachineProgramData() (string, bool) { return machineProgramData, machineHasProgramData }
 
 func TestMain(m *testing.M) {
-	// Each test builds and drops a whole server over a live heap of a few ten megabytes,
-	// so at the default rate the collector runs many times a second.
+	// Each test builds and drops a whole server. At the default rate 14 % of the CPU time
+	// of a run went to the collector (profile in Issue #7714).
 	debug.SetGCPercent(400)
 
+	os.Exit(runTests(m))
+}
+
+// runTests sets the process up, runs the tests and returns the exit code.
+func runTests(m *testing.M) int {
+	fail := func(what string, err error) int {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", what, err)
+		return 1
+	}
 	if _, err := os.Lstat(testDataDirName); !os.IsNotExist(err) {
 		fmt.Fprintf(os.Stderr, "the directory %q exists in the package directory (%v): remove it and run the tests again\n", testDataDirName, err)
-		os.Exit(1)
+		return 1
 	}
+
+	removeTemp, err := useRunnerTemp()
+	if err != nil {
+		return fail("provision api test temp directory", err)
+	}
+	defer removeTemp()
 
 	cleanup, err := pkgtestutil.ProvisionSecretsEnv("cfgms-api-test-secrets-")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "provision api test secrets: %v\n", err)
-		os.Exit(1)
+		return fail("provision api test secrets", err)
 	}
+	defer cleanup()
 
 	// Each server keeps its secrets below its own data directory.
 	if err := os.Unsetenv("CFGMS_SECRETS_REPO_PATH"); err != nil {
-		fmt.Fprintf(os.Stderr, "unset test secrets path: %v\n", err)
-		cleanup()
-		os.Exit(1)
+		return fail("unset test secrets path", err)
 	}
 
 	// The controller base directory is %ProgramData%\cfgms (initialization.ControllerBaseDir).
 	programData, err := os.MkdirTemp("", "cfgms-api-test-programdata-")
-	if err == nil {
-		err = os.Setenv("ProgramData", programData)
-	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "provision api test ProgramData: %v\n", err)
-		cleanup()
-		os.Exit(1)
+		return fail("provision api test ProgramData", err)
 	}
-
-	// A steward client reads its launcher's version from the environment. The launcher
-	// rollout flows run their stewards below a launcher of this version.
-	for name, value := range map[string]string{
-		version.EnvStewardLauncherManaged: "1",
-		version.EnvLauncherVersion:        TestLauncherVersion,
-	} {
-		if err := os.Setenv(name, value); err != nil {
-			fmt.Fprintf(os.Stderr, "set %s: %v\n", name, err)
-			_ = os.RemoveAll(programData)
-			cleanup()
-			os.Exit(1)
-		}
+	defer func() { _ = os.RemoveAll(programData) }()
+	if err := os.Setenv("ProgramData", programData); err != nil {
+		return fail("provision api test ProgramData", err)
 	}
 
 	// A synthetic frontend build: without one setupRouter does not route "/" and logs
@@ -86,16 +83,11 @@ func TestMain(m *testing.M) {
 
 	caCleanup, err := buildSharedTestCA()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "build shared test CA: %v\n", err)
-		_ = os.RemoveAll(programData)
-		cleanup()
-		os.Exit(1)
+		return fail("build shared test CA", err)
 	}
+	defer caCleanup()
 
 	code := m.Run()
-	caCleanup()
-	_ = os.RemoveAll(programData)
-	cleanup()
 
 	if _, err := os.Lstat(testDataDirName); !os.IsNotExist(err) {
 		fmt.Fprintf(os.Stderr, "a test built a server with the default data directory %q, which is relative to the package directory. "+
@@ -107,5 +99,29 @@ func TestMain(m *testing.M) {
 			code = 1
 		}
 	}
-	os.Exit(code)
+	return code
+}
+
+// useRunnerTemp makes a directory below RUNNER_TEMP the temp directory of this process
+// on a GitHub Actions Windows runner, and returns the function that removes it. There
+// the default temp directory is on the system drive and RUNNER_TEMP is on the drive of
+// the workspace, where the many small synchronous writes of a test server take less
+// time. The directory has the access rights of a controller data directory (SYSTEM and
+// Administrators), whatever the drive grants. Elsewhere nothing changes.
+func useRunnerTemp() (func(), error) {
+	base := os.Getenv("RUNNER_TEMP")
+	if runtime.GOOS != "windows" || base == "" {
+		return func() {}, nil
+	}
+	dir := filepath.Join(base, fmt.Sprintf("cfgms-api-test-%d-%d", os.Getpid(), time.Now().UnixNano()))
+	if err := security.EnsureAdminOnlyDir(dir); err != nil {
+		return nil, err
+	}
+	for _, name := range []string{"TMP", "TEMP"} {
+		if err := os.Setenv(name, dir); err != nil {
+			_ = os.RemoveAll(dir)
+			return nil, err
+		}
+	}
+	return func() { _ = os.RemoveAll(dir) }, nil
 }

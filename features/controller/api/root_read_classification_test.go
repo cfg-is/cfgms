@@ -135,7 +135,6 @@ var rootReadClassification = map[string]rootReadEntry{
 	"/api/v1/monitoring/components/{component}/health":               {rootReadPlatform, "controller component health (Decision 4: system and platform logs and metrics)"},
 	"/api/v1/monitoring/config":                                      {rootReadPlatform, "controller monitoring configuration (Decision 4: system and platform logs and metrics)"},
 	"/api/v1/monitoring/health":                                      {rootReadPlatform, "controller system health (Decision 4: system and platform logs and metrics)"},
-	"/api/v1/osquery/catalog":                                        {rootReadSharedReference, "the osquery catalog is compiled into the module bundle with no owning tenant"},
 	"/api/v1/notifications/email":                                    {rootReadSharedReference, "email delivery is one controller-wide capability with no owning tenant"},
 	"/api/v1/query/kinds":                                            {rootReadOwnScope, "what the roles of the caller's own account let it ask in its own tenant"},
 	"/api/v1/rbac/permissions":                                       {rootReadSharedReference, "permission definitions are shared reference data with no owning tenant"},
@@ -312,7 +311,6 @@ func getRoutePaths(t *testing.T) []string {
 // no one classified cannot reach root unnoticed, and an entry for a route that no
 // longer exists is removed.
 func TestEveryGETRouteHasRootReadClassification(t *testing.T) {
-	t.Parallel()
 	paths := getRoutePaths(t)
 	require.NotEmpty(t, paths)
 

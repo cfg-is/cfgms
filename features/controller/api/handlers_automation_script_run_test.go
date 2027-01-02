@@ -172,7 +172,6 @@ func (f *scriptRunFixture) scriptAudit(t *testing.T, action string) []*business.
 // POST on the run's script route is not served and nothing is created or queued; a
 // script runs only as a step of a workflow run.
 func TestAutomationScripts_PostIsNotServed(t *testing.T) {
-	t.Parallel()
 	f := newScriptRunFixture(t)
 	f.setMode(t, runMSP, ApprovalModeComment)
 	f.publish(t, runMSP, "s1", requestedBody, nil)
@@ -186,7 +185,6 @@ func TestAutomationScripts_PostIsNotServed(t *testing.T) {
 }
 
 func TestAutomationScripts_HumanRoutesRefuseGrant(t *testing.T) {
-	t.Parallel()
 	f := newScriptRunFixture(t)
 	f.setMode(t, runMSP, ApprovalModeComment)
 	f.publish(t, runMSP, "s1", requestedBody, nil)
@@ -218,7 +216,6 @@ func TestAutomationScripts_HumanRoutesRefuseGrant(t *testing.T) {
 
 // A run that is not open and another grant's run never reach the script list.
 func TestAutomationScripts_ListRequiresAnOpenRunOfTheGrant(t *testing.T) {
-	t.Parallel()
 	f := newScriptRunFixture(t)
 	f.setMode(t, runMSP, ApprovalModeComment)
 	f.publish(t, runMSP, "s1", requestedBody, nil)
@@ -241,7 +238,6 @@ func TestAutomationScripts_ListRequiresAnOpenRunOfTheGrant(t *testing.T) {
 // A grant tenant above the owner is a ceiling: a script held only above the grant
 // tenant is not listed for the run.
 func TestAutomationScripts_GrantTenantIsTheLibraryCeiling(t *testing.T) {
-	t.Parallel()
 	f := newScriptRunFixture(t)
 	f.setMode(t, testRootTenantID, ApprovalModeComment)
 	f.publish(t, testRootTenantID, "rootonly", requestedBody, nil)
@@ -260,7 +256,6 @@ func TestAutomationScripts_GrantTenantIsTheLibraryCeiling(t *testing.T) {
 
 // An unwired script library answers 503.
 func TestAutomationScripts_UnwiredLibraryAnswers503(t *testing.T) {
-	t.Parallel()
 	f := newScriptRunFixture(t)
 	f.setMode(t, runMSP, ApprovalModeComment)
 	f.publish(t, runMSP, "s1", requestedBody, nil)
@@ -273,7 +268,6 @@ func TestAutomationScripts_UnwiredLibraryAnswers503(t *testing.T) {
 // The list route returns the scripts of the library chain with each script's owner and
 // evaluator state, nearest copy first, and audits the call.
 func TestAutomationScripts_ListShowsOwnerAndState(t *testing.T) {
-	t.Parallel()
 	f := newScriptRunFixture(t)
 	f.setMode(t, runMSP, ApprovalModeApprove)
 	f.setMode(t, runClient1, ApprovalModeApprove)
@@ -309,7 +303,6 @@ func TestAutomationScripts_ListShowsOwnerAndState(t *testing.T) {
 // misspelled header directive, whose parse error quotes the header) to the generic one,
 // so the grant client never reads the library's header text or state (Epic #6900).
 func TestAutomationScripts_ListShowsOnlyCallerReasons(t *testing.T) {
-	t.Parallel()
 	f := newScriptRunFixture(t)
 	f.setMode(t, runMSP, ApprovalModeComment)
 	const typoBody = "#!/bin/bash\n# cfgms-preaproved: automation\necho hello\n"

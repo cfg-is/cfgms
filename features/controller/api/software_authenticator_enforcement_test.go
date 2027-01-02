@@ -92,7 +92,8 @@ func newEnfFixture(t *testing.T, withSoft, withHardware bool) *enfFixture {
 	t.Cleanup(cliStore.Close)
 	server.SetSessionManager(session.NewManager(cliCfg, cliStore, time.Now))
 
-	h, configStore := newTestWorkflowHandler(t)
+	configStore := storageOf(t, server).GetConfigStore()
+	h := newWorkflowHandlerOn(configStore)
 	server.workflowHandler = h
 
 	const username = "enforce-user"
@@ -513,7 +514,6 @@ func enfCeremonies() []ceremony {
 // after the policy turns off the same call is refused (or the credential is absent from
 // the roster), and a credential with another AAGUID on the same account is unaffected.
 func TestSoftwareAuthenticatorEnforcement_CeremoniesRefuseTheCredentialOnceThePolicyIsOff(t *testing.T) {
-	t.Parallel()
 	for _, c := range enfCeremonies() {
 		for _, mode := range enfCeremonyModes {
 			t.Run(c.name+"/"+mode.name, func(t *testing.T) {
@@ -533,7 +533,6 @@ func TestSoftwareAuthenticatorEnforcement_CeremoniesRefuseTheCredentialOnceThePo
 // [REQUIRED TEST] Unresolved root tenant: the software credential is refused in every
 // ceremony, other credentials are unaffected.
 func TestSoftwareAuthenticatorEnforcement_UnresolvedRootFailsClosed(t *testing.T) {
-	t.Parallel()
 	for _, c := range enfCeremonies() {
 		t.Run(c.name, func(t *testing.T) {
 			f := newEnfFixture(t, true, true)
@@ -549,7 +548,6 @@ func TestSoftwareAuthenticatorEnforcement_UnresolvedRootFailsClosed(t *testing.T
 // session that rest on the software credential end; sessions resting on another
 // credential of the same account do not.
 func TestSoftwareAuthenticatorEnforcement_UnresolvedRootEndsSoftwareSessions(t *testing.T) {
-	t.Parallel()
 	f := newEnfFixture(t, true, true)
 	ctx := context.Background()
 	acct := f.storedAccount(t)
@@ -588,7 +586,6 @@ func TestSoftwareAuthenticatorEnforcement_SoftwareOnlyAccountRefusedAtBegin(t *t
 // CLI-login Bearer session approved with one, each end on their next request after the
 // policy turns false. A web session proved with another credential survives.
 func TestSoftwareAuthenticatorEnforcement_SessionsEndWhenThePolicyTurnsOff(t *testing.T) {
-	t.Parallel()
 	for _, mode := range enfSessionModes {
 		t.Run("web session/"+mode.name, func(t *testing.T) {
 			f := newEnfFixture(t, true, true)
@@ -642,7 +639,6 @@ func TestSoftwareAuthenticatorEnforcement_SessionsEndWhenThePolicyTurnsOff(t *te
 // credential through the zero-authenticator exemption and keeps an authenticator count
 // of 0, which confines a cookie session to the routes the confinement exempts.
 func TestSoftwareAuthenticatorEnforcement_SoftwareOnlyAccountDoesNotOpenTheZeroAuthenticatorPath(t *testing.T) {
-	t.Parallel()
 	f := newEnfFixture(t, true, false)
 	enfFlagCleared.off(t, f)
 
@@ -703,7 +699,6 @@ func (f *enfFixture) storedAccount(t *testing.T) *account {
 // [REQUIRED TEST] A stored workflow publication signed by a software credential stops
 // verifying when the policy is off, and verifies again when it is back on.
 func TestSoftwareAuthenticatorEnforcement_StoredPublicationFollowsThePolicy(t *testing.T) {
-	t.Parallel()
 	for _, mode := range []enfMode{enfTenantRemoved, enfFlagCleared, enfRootScope, enfRootTenant} {
 		t.Run(mode.name, func(t *testing.T) {
 			f := newEnfFixture(t, true, true)
@@ -732,7 +727,6 @@ func TestSoftwareAuthenticatorEnforcement_StoredPublicationFollowsThePolicy(t *t
 // against it; one signed by another credential of the same account keeps verifying. With
 // the policy off the first one does not verify and nothing was unavailable.
 func TestSoftwareAuthenticatorEnforcement_PublicationWhileTheRootIsUnresolved(t *testing.T) {
-	t.Parallel()
 	f := newEnfFixture(t, true, true)
 	soft, ok := f.publish(t, true, "1.0.0")
 	require.True(t, ok)
@@ -776,7 +770,6 @@ func TestSoftwareAuthenticatorEnforcement_PublicationWhileTheRootIsUnresolved(t 
 // and is then changed to a shape the policy never permits loses use of it at once and
 // its sessions end.
 func TestSoftwareAuthenticatorEnforcement_AccountShapeChangeEndsUse(t *testing.T) {
-	t.Parallel()
 	for _, mode := range []enfMode{enfRootScope, enfEmptyTenant, enfRootTenant} {
 		t.Run(mode.name, func(t *testing.T) {
 			f := newEnfFixture(t, true, false)
@@ -819,7 +812,6 @@ func TestSoftwareAuthenticatorEnforcement_StillListedAndRevocableWhilePolicyIsOf
 // The stored credential is never deleted by a refusal: a use that is refused, and a use
 // by another credential that persists the sign count, both leave it on the account.
 func TestSoftwareAuthenticatorEnforcement_RefusalAndPersistKeepTheStoredCredential(t *testing.T) {
-	t.Parallel()
 	f := newEnfFixture(t, true, true)
 	enfFlagCleared.off(t, f)
 
@@ -852,7 +844,6 @@ func TestSoftwareAuthenticatorEnforcement_RefusalAndPersistKeepTheStoredCredenti
 }
 
 func TestPermittedAccountView(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 	f := newEnfFixture(t, true, true)
 	acct := f.storedAccount(t)
@@ -1030,7 +1021,6 @@ func (f *enfFixture) agentTappedRequest(t *testing.T, token, method, path, body,
 // receives a presence token; a presence-gated request without the token gets the 401
 // presence challenge.
 func TestRootAgentEnforcement_LoginPresenceAndGatedRoute(t *testing.T) {
-	t.Parallel()
 	f := newAgentFixture(t)
 
 	login := f.passkeyLogin(t, true)
@@ -1066,7 +1056,6 @@ func TestRootAgentEnforcement_LoginPresenceAndGatedRoute(t *testing.T) {
 // refuses the next login and presence attempt, audited as denied with the policy
 // reason; the stored credential stays.
 func TestRootAgentEnforcement_RevocationRefusesNextUse(t *testing.T) {
-	t.Parallel()
 	modes := []enfMode{
 		{"setting switched off",
 			func(_ *testing.T, f *enfFixture) { f.server.SetSoftwareAuthenticatorRootAgentAccounts(false) },
@@ -1115,7 +1104,6 @@ func TestRootAgentEnforcement_RevocationRefusesNextUse(t *testing.T) {
 
 // With the setting turned off and on again the same credential works again.
 func TestRootAgentEnforcement_SettingBackOnRestoresUse(t *testing.T) {
-	t.Parallel()
 	f := newAgentFixture(t)
 	f.server.SetSoftwareAuthenticatorRootAgentAccounts(false)
 	assert.NotEqual(t, http.StatusOK, f.passkeyLogin(t, true).Code)
@@ -1126,7 +1114,6 @@ func TestRootAgentEnforcement_SettingBackOnRestoresUse(t *testing.T) {
 // A tenant-scoped software account follows the tenant list and the flag only: the
 // root-agent setting is not consulted in either direction.
 func TestRootAgentEnforcement_TenantSoftwareAccountIsUnaffectedByTheSetting(t *testing.T) {
-	t.Parallel()
 	for _, setting := range []bool{true, false} {
 		t.Run(fmt.Sprintf("root agent setting %v", setting), func(t *testing.T) {
 			f := newEnfFixture(t, true, false)
@@ -1146,7 +1133,6 @@ func TestRootAgentEnforcement_TenantSoftwareAccountIsUnaffectedByTheSetting(t *t
 // (403, audited with the software-authenticator marker, root_scope and a reason) on the
 // routes outside the allowlist and succeeds on an allowlisted one.
 func TestRootAgentEnforcement_RouterRefusesOutsideTheAllowlist(t *testing.T) {
-	t.Parallel()
 	f := newAgentFixture(t)
 	bearer := f.agentBearer(t)
 
@@ -1225,7 +1211,6 @@ func TestRootAgentEnforcement_HumanRootAccountOnTheSameRoutesIsNotLimited(t *tes
 // tenant-scoped account where it needs no crossing, and a tenant below root still gets
 // the tenant-crossing challenge (the allowlist does not skip crossing).
 func TestRootAgentEnforcement_AccountCreateThroughTheRouter(t *testing.T) {
-	t.Parallel()
 	f := newAgentFixture(t)
 	bearer := f.agentBearer(t)
 
@@ -1254,7 +1239,6 @@ func TestRootAgentEnforcement_AccountCreateThroughTheRouter(t *testing.T) {
 // A successful use of the agent's software credential is marked and carries
 // root_scope: true, so root agent use is told from tenant use in the audit trail.
 func TestRootAgentEnforcement_SuccessfulUseIsMarkedRootScope(t *testing.T) {
-	t.Parallel()
 	f := newAgentFixture(t)
 	require.Equal(t, http.StatusOK, f.passkeyLogin(t, true).Code)
 	require.Equal(t, http.StatusOK, f.presenceFinish(t, agentModuleApproveAction, true).Code)
@@ -1307,7 +1291,6 @@ func newAttestationFixture(t *testing.T) *enfFixture {
 // the steward roster), whatever its AAGUID; a TPM-attested credential on the same account
 // works in every one of them.
 func TestRootAgentTPMEnforcement_UnattestedCredentialIsRefusedEverywhere(t *testing.T) {
-	t.Parallel()
 	for _, c := range enfCeremonies() {
 		t.Run(c.name, func(t *testing.T) {
 			f := newAttestationFixture(t)
@@ -1320,7 +1303,6 @@ func TestRootAgentTPMEnforcement_UnattestedCredentialIsRefusedEverywhere(t *test
 // The trigger is the account, not the AAGUID: a credential that claims any other AAGUID is
 // refused just the same on a root agent account.
 func TestRootAgentTPMEnforcement_AAGUIDDoesNotMatter(t *testing.T) {
-	t.Parallel()
 	for _, c := range enfCeremonies() {
 		t.Run(c.name, func(t *testing.T) {
 			f := newEnfFixture(t, false, true) // one credential with the zero AAGUID
@@ -1340,7 +1322,6 @@ func TestRootAgentTPMEnforcement_AAGUIDDoesNotMatter(t *testing.T) {
 // Turning the root-agent setting off must not relax the requirement: the account flag is
 // the trigger, so an unattested credential stays refused (the policy refuses it too).
 func TestRootAgentTPMEnforcement_SettingOffDoesNotRelaxIt(t *testing.T) {
-	t.Parallel()
 	f := newAttestationFixture(t)
 	f.server.SetSoftwareAuthenticatorRootAgentAccounts(false)
 	assert.NotEqual(t, http.StatusOK, f.passkeyLogin(t, false).Code)
@@ -1428,7 +1409,6 @@ func TestRootAgentTPMEnforcement_AuthenticatorCount(t *testing.T) {
 }
 
 func TestRootAgentTPMEnforcement_PermittedAccountView(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 	f := newAttestationFixture(t)
 	acct := f.storedAccount(t)
@@ -1465,7 +1445,6 @@ func TestRootAgentTPMEnforcement_PermittedAccountView(t *testing.T) {
 // unchanged: they register with attestation none and log in, and their begin options do
 // not request direct attestation and carry no cfgmsTpm member.
 func TestRootAgentTPMEnforcement_OtherAccountsAreUnchanged(t *testing.T) {
-	t.Parallel()
 	notDirect := func(t *testing.T, begin *httptest.ResponseRecorder) {
 		t.Helper()
 		require.Equal(t, http.StatusOK, begin.Code, begin.Body.String())

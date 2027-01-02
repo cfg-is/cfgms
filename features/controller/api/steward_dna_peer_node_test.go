@@ -84,7 +84,6 @@ func requireErrorCode(t *testing.T, rec *httptest.ResponseRecorder, status int, 
 }
 
 func TestStewardDNA_EveryNodeGivesTheSameData(t *testing.T) {
-	t.Parallel()
 	nodeA, nodeB, store, _ := setupDNAPeerNodes(t)
 	const id = "steward-dna-peer"
 	require.NoError(t, nodeA.controllerService.RegisterSteward(id, "client-1", "", "active"))
@@ -101,7 +100,6 @@ func TestStewardDNA_EveryNodeGivesTheSameData(t *testing.T) {
 // heartbeated through the first only. Both give the same data, also the launcher
 // values, which come from the heartbeats.
 func TestStewardDNA_NodeWithAnOlderEntryGivesTheSameData(t *testing.T) {
-	t.Parallel()
 	nodeA, nodeB, store, _ := setupDNAPeerNodes(t)
 	const id = "steward-dna-older-entry"
 	require.NoError(t, nodeA.controllerService.RegisterSteward(id, "client-1", "", "active"))
@@ -125,7 +123,6 @@ func TestStewardDNA_NodeWithAnOlderEntryGivesTheSameData(t *testing.T) {
 }
 
 func TestStewardDNA_NodeWithoutAnEntryTellsTheCasesApart(t *testing.T) {
-	t.Parallel()
 	nodeA, nodeB, store, _ := setupDNAPeerNodes(t)
 	seedSteward(t, store, &business.StewardRecord{ID: "steward-no-dna", TenantID: "client-1", Status: business.StewardStatusRegistered})
 	const withDNA = "steward-dna-tenant"
@@ -143,7 +140,6 @@ func TestStewardDNA_NodeWithoutAnEntryTellsTheCasesApart(t *testing.T) {
 // A node that loaded the steward before a move through another node serves the DNA
 // under the recorded tenant: to the new tenant only.
 func TestStewardDNA_NodeWithAnOlderEntryServesTheRecordedTenant(t *testing.T) {
-	t.Parallel()
 	nodeA, nodeB, store, _ := setupDNAPeerNodes(t)
 	const id = "steward-dna-moved"
 	require.NoError(t, nodeA.controllerService.RegisterSteward(id, "msp-a", "", "active"))
@@ -170,7 +166,6 @@ func TestStewardDNA_NodeWithAnOlderEntryServesTheRecordedTenant(t *testing.T) {
 // Stored DNA that cannot be read is a 500 with a generic text on every node, also on
 // the one whose entry holds DNA.
 func TestStewardDNA_UnreadableStoreIsA500(t *testing.T) {
-	t.Parallel()
 	nodeA, nodeB, store, dnaStore := setupDNAPeerNodes(t)
 	const id = "steward-dna-unreadable"
 	require.NoError(t, nodeA.controllerService.RegisterSteward(id, "client-1", "", "active"))

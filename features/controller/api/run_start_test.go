@@ -39,7 +39,6 @@ func (f *triggerSetupFixture) loadVersion(t *testing.T, version string) *workflo
 // grant) and refused for content that is not the content it names (a hash mismatch, a
 // version whose publication does not verify, a version not approved for automation).
 func TestAuthorizeRunStart_Origins(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
 	f.publishVersion(t, delayVersion("3.0.0", "not-preapproved"))
@@ -155,7 +154,6 @@ func TestAuthorizeRunStart_Origins(t *testing.T) {
 // and the engine never sees the start. The route's own permission gate is open here, so
 // the refusal is the start check's.
 func TestRunStart_ManualRunPathCallsTheCheck(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	h := f.server.workflowHandler
@@ -237,7 +235,6 @@ func TestRunStart_ManualRunPathCallsTheCheck(t *testing.T) {
 // start and the trigger's last fire is untouched; a caller who may runs it, and the run's
 // origin stays the trigger. The owner's own run now needs nothing more.
 func TestRunStart_TriggerRunNowByAnotherPerson(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -314,7 +311,6 @@ func TestRunStart_TriggerRunNowByAnotherPerson(t *testing.T) {
 // passes the start check, which reads the grant fresh: a grant revoked after the route
 // admitted the call and before the start is refused there, and nothing starts.
 func TestRunStart_GrantRoutePathCallsTheCheck(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("s", time.Millisecond)))
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")

@@ -395,7 +395,6 @@ func TestEmailProviderConfig(t *testing.T) {
 // route addresses it, so no generic config path can replace the host while keeping
 // the stored password.
 func TestMSPEmailSenderNamespaceOnlyStoreWrites(t *testing.T) {
-	t.Parallel()
 	srv := setupTestServer(t)
 	var routes []string
 	require.NoError(t, srv.router.Walk(func(r *mux.Route, _ *mux.Router, _ []*mux.Route) error {

@@ -106,7 +106,6 @@ func newTicketX509Node(t *testing.T) *ticketNode {
 }
 
 func TestTerminalTicket_NoProofAndWrongShellRefused(t *testing.T) {
-	t.Parallel()
 	n := newTicketX509Node(t)
 	p := actionPrincipal("op-1")
 	exp := time.Now().Add(2 * time.Minute).UTC().Truncate(time.Second)
@@ -125,7 +124,6 @@ func TestTerminalTicket_NoProofAndWrongShellRefused(t *testing.T) {
 }
 
 func TestTerminalTicket_ProofFailuresAre403AndStoreNothing(t *testing.T) {
-	t.Parallel()
 	n := newTicketX509Node(t)
 	p := actionPrincipal("op-1")
 	cases := map[string]func() map[string]interface{}{
@@ -175,7 +173,6 @@ func TestTerminalTicket_ProofFailuresAre403AndStoreNothing(t *testing.T) {
 }
 
 func TestTerminalTicket_MalformedAndBadShell(t *testing.T) {
-	t.Parallel()
 	n := newTicketX509Node(t)
 	p := actionPrincipal("op-1")
 	rec := n.do("/terminal/tickets/"+ttSteward, p, []byte(`{not json`))
@@ -190,7 +187,6 @@ func TestTerminalTicket_MalformedAndBadShell(t *testing.T) {
 }
 
 func TestTerminalTicket_ProofForOtherStewardRefused(t *testing.T) {
-	t.Parallel()
 	n := newTicketX509Node(t)
 	require.NoError(t, n.server.controllerService.RegisterSteward("steward-2", saTenant, "addr", "active"))
 	body := n.signedTicketBody(ttSteward, "bash") // signed for steward A
@@ -201,7 +197,6 @@ func TestTerminalTicket_ProofForOtherStewardRefused(t *testing.T) {
 }
 
 func TestTerminalTicket_OtherTenantGets404(t *testing.T) {
-	t.Parallel()
 	n := newTicketX509Node(t)
 	foreign := actionPrincipal("op-b")
 	foreign.TenantID = "msp-b"
@@ -211,7 +206,6 @@ func TestTerminalTicket_OtherTenantGets404(t *testing.T) {
 }
 
 func TestTerminalTicket_X509MintsBoundTicketConsumedOnce(t *testing.T) {
-	t.Parallel()
 	n := newTicketX509Node(t)
 	p := actionPrincipal("op-1")
 	body := n.signedTicketBody(ttSteward, "bash")
@@ -241,7 +235,6 @@ func TestTerminalTicket_X509MintsBoundTicketConsumedOnce(t *testing.T) {
 }
 
 func TestTerminalTicket_WebAuthnMintsTicketWithManifest(t *testing.T) {
-	t.Parallel()
 	f := newWebAuthnActionFixture(t)
 	server := f.server
 	server.certManager = newTLSTestCertManager(t)
@@ -423,7 +416,6 @@ func TestTerminalPrepare(t *testing.T) {
 }
 
 func TestTerminalRoutes_UseTerminalCreatePermission(t *testing.T) {
-	t.Parallel()
 	n := newTicketX509Node(t)
 	p := actionPrincipal("op-1")
 	p.ImplicitAdmin = false
@@ -439,7 +431,6 @@ func TestTerminalRoutes_UseTerminalCreatePermission(t *testing.T) {
 // TestTerminalTicket_WebAuthnMintsTicketWithManifest). No proof at all is covered by
 // TestTerminalTicket_NoProofAndWrongShellRefused.
 func TestTerminalTicket_WebAuthnProofForOtherStewardOrShellRefused(t *testing.T) {
-	t.Parallel()
 	f := newWebAuthnActionFixture(t)
 	server := f.server
 	server.certManager = newTLSTestCertManager(t)
@@ -477,7 +468,6 @@ func TestTerminalTicket_WebAuthnProofForOtherStewardOrShellRefused(t *testing.T)
 // principal A is refused with the generic error and a denied audit record naming B and the
 // certificate serial; requested as A it is minted.
 func TestTerminalTicket_CertificateBoundToAnotherPrincipalRefused(t *testing.T) {
-	t.Parallel()
 	n := newTicketX509Node(t)
 	seedOperatorAccount(t, n.server, "op-b", true)
 	exp := time.Now().Add(2 * time.Minute).UTC().Truncate(time.Second)
@@ -516,7 +506,6 @@ func TestTerminalTicket_CertificateBoundToAnotherPrincipalRefused(t *testing.T) 
 // the body is read: no ticket is stored and no ticket request is audited. The same signed
 // request from a principal with an ID mints a ticket bound to that principal.
 func TestHandleTerminalTicket_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	n := newTicketX509Node(t)
 	body, err := json.Marshal(n.signedTicketBody(ttSteward, "bash"))
 	require.NoError(t, err)

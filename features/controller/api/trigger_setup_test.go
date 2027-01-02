@@ -23,7 +23,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // Tenant tree of the set-up tests: root > {ts-msp-a > {ts-client-1 > ts-site-1,
@@ -77,30 +76,21 @@ func newTriggerSetupFixture(t *testing.T) *triggerSetupFixture {
 	credID := []byte("ts-publish-cred")
 	injectSignCredential(t, server, publisher, credID, pubKey, 0)
 
-	h, configStore := newTestWorkflowHandler(t)
+	sm := storageOf(t, server)
+	configStore := sm.GetConfigStore()
+	h := newWorkflowHandlerOn(configStore)
 	pub := &publishFixture{server: server, handler: h, username: publisher, priv: priv, credID: credID,
 		store: workflow.NewWorkflowStore(configStore, tsMSPA)}
 
-	sm := pkgtesting.SetupTestStorage(t)
-	approvals, err := NewContentApprovalStore(sm.GetConfigStore())
+	approvals, err := NewContentApprovalStore(configStore)
 	require.NoError(t, err)
 	server.SetContentApprovalStore(approvals)
-	server.SetPrivilegeStore(sm.GetConfigStore())
-	grants, err := NewAutomationGrantStore(sm.GetConfigStore(), server.secretStore)
+	server.SetPrivilegeStore(configStore)
+	grants, err := NewAutomationGrantStore(configStore, server.secretStore)
 	require.NoError(t, err)
 	server.SetAutomationGrantStore(grants)
-	// The server's own Close cleanup was registered before this storage, so it would run
-	// after the storage's temp dir is removed. Close it here first (cleanups run last in,
-	// first out); Close is once-guarded, so the later cleanup is a no-op.
-	t.Cleanup(func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Close(closeCtx); err != nil {
-			t.Errorf("server.Close: %v", err)
-		}
-	})
 
-	ts := pkgtesting.SetupTestStorage(t).GetTriggerStore()
+	ts := sm.GetTriggerStore()
 	require.NotNil(t, ts)
 	mgr := trigger.NewControllerTriggerManager(nil, &recordingWorkflowTrigger{})
 	mgr.SetPersistence(ts, server.secretStore)
@@ -194,7 +184,6 @@ func (f *triggerSetupFixture) parkedWith(a *triggerSetupAuthorizer, ctx context.
 }
 
 func TestTriggerSetup_CallerRules(t *testing.T) {
-	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 
@@ -231,7 +220,6 @@ func TestTriggerSetup_CallerRules(t *testing.T) {
 }
 
 func TestTriggerSetup_VersionRules(t *testing.T) {
-	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	f.seedUnpublished(t, "1.1.0")
@@ -272,7 +260,6 @@ func TestTriggerSetup_VersionRules(t *testing.T) {
 // whose stored targets repeat a single-value term is refused at set-up and not stored;
 // the same trigger with the term given once is set up.
 func TestTriggerSetup_RepeatedTargetTermRefused(t *testing.T) {
-	t.Parallel()
 	f := newRWTriggers(t)
 	ctx := ctxFor(f.person, publishTenant)
 	withTargets := func(targets string) *trigger.Trigger {
@@ -297,7 +284,6 @@ func TestTriggerSetup_RepeatedTargetTermRefused(t *testing.T) {
 }
 
 func TestTriggerSetup_UpdateClaimAndRestart(t *testing.T) {
-	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -337,7 +323,6 @@ func TestTriggerSetup_UpdateClaimAndRestart(t *testing.T) {
 // TestTriggerSetup_ClaimOwnerlessResetsStoredScope: a claim does not inherit a stored
 // scope: the claimed trigger's scope is own unless the claim names one.
 func TestTriggerSetup_ClaimOwnerlessResetsStoredScope(t *testing.T) {
-	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	now := time.Now().UTC()
@@ -379,7 +364,6 @@ func (f *triggerSetupFixture) doTrigger(t *testing.T, p *Principal, method, path
 }
 
 func TestTriggerSetup_RESTStatusMapping(t *testing.T) {
-	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -439,7 +423,6 @@ func TestTriggerSetup_RESTStatusMapping(t *testing.T) {
 // with an invalid definition answer 400 with a code and the reason, and store nothing. A
 // taken id is not among them.
 func TestTriggerSetup_InvalidDefinitionSaysWhy(t *testing.T) {
-	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -513,7 +496,6 @@ func withoutTimestamp(t *testing.T, body string) string {
 }
 
 func TestTriggerSetup_AuditEvents(t *testing.T) {
-	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)

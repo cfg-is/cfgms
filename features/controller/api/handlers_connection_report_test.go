@@ -105,7 +105,6 @@ func assertReportedOnEveryRoute(t *testing.T, server *Server, st business.Stewar
 }
 
 func TestStewardConnectionReport_RecordedAndShown(t *testing.T) {
-	t.Parallel()
 	for name, attached := range map[string]bool{"registry entry": true, "peer node": false} {
 		t.Run(name, func(t *testing.T) {
 			f := newConnectionReportFixture(t)
@@ -128,7 +127,6 @@ func TestStewardConnectionReport_RecordedAndShown(t *testing.T) {
 }
 
 func TestStewardConnectionReport_SubjectIsTheCertificate(t *testing.T) {
-	t.Parallel()
 	f := newConnectionReportFixture(t)
 	seedRegisteredSteward(t, f.server, f.store, "cr-caller", "msp-a", true)
 	seedRegisteredSteward(t, f.server, f.store, "cr-victim", "msp-b", true)
@@ -142,7 +140,6 @@ func TestStewardConnectionReport_SubjectIsTheCertificate(t *testing.T) {
 }
 
 func TestStewardConnectionReport_CallerRefused(t *testing.T) {
-	t.Parallel()
 	f := newConnectionReportFixture(t)
 	const body = `{"code":"connection.no_answer"}`
 
@@ -177,7 +174,6 @@ func TestStewardConnectionReport_CallerRefused(t *testing.T) {
 }
 
 func TestStewardConnectionReport_Unavailable(t *testing.T) {
-	t.Parallel()
 	f := newConnectionReportFixture(t)
 	seedRegisteredSteward(t, f.server, f.store, "cr-unavailable", "msp-a", true)
 	peer, _ := clientCertificate(t, f.certMgr, "cr-unavailable")
@@ -193,7 +189,6 @@ func TestStewardConnectionReport_Unavailable(t *testing.T) {
 // A fault of the controller is not answered with 403, after which a steward sends no report
 // for an hour. The other routes with the same authentication refuse the steward as before.
 func TestStewardConnectionReport_ControllerFault(t *testing.T) {
-	t.Parallel()
 	for name, inject := range map[string]func(t *testing.T, f connectionReportFixture){
 		"unreadable revocation list": func(t *testing.T, f connectionReportFixture) {
 			// A directory in place of the file cannot be read on any platform.
@@ -229,7 +224,6 @@ func TestStewardConnectionReport_ControllerFault(t *testing.T) {
 }
 
 func TestStewardConnectionReport_InvalidBody(t *testing.T) {
-	t.Parallel()
 	f := newConnectionReportFixture(t)
 	seedRegisteredSteward(t, f.server, f.store, "cr-bad", "msp-a", true)
 	peer, _ := clientCertificate(t, f.certMgr, "cr-bad")
@@ -250,7 +244,6 @@ func TestStewardConnectionReport_InvalidBody(t *testing.T) {
 }
 
 func TestStewardConnectionReport_HostileInputNeverShown(t *testing.T) {
-	t.Parallel()
 	f := newConnectionReportFixture(t)
 	key := stewardReaderKey(t, f.server, "msp-a")
 	long := strings.Repeat("Z", 3000)
@@ -285,7 +278,6 @@ func TestStewardConnectionReport_HostileInputNeverShown(t *testing.T) {
 }
 
 func TestStewardConnectionReport_TooSoonOnEveryNode(t *testing.T) {
-	t.Parallel()
 	dataDir := t.TempDir()
 	certMgr := newTestCertManager(t)
 	storage := pkgtesting.SetupTestStorage(t)
@@ -316,7 +308,6 @@ func TestStewardConnectionReport_TooSoonOnEveryNode(t *testing.T) {
 }
 
 func TestStewardConnectionReport_ConnectedStewardUnchanged(t *testing.T) {
-	t.Parallel()
 	f := newConnectionReportFixture(t)
 	ctx := context.Background()
 	seedRegisteredSteward(t, f.server, f.store, "cr-heard", "msp-a", true)
@@ -334,7 +325,6 @@ func TestStewardConnectionReport_ConnectedStewardUnchanged(t *testing.T) {
 
 // A failure that is still stored after the steward connected is shown on no route.
 func TestStewardConnectionReport_HiddenAfterConnect(t *testing.T) {
-	t.Parallel()
 	for name, connect := range map[string]func(t *testing.T, f connectionReportFixture){
 		"heartbeat recorded": func(t *testing.T, f connectionReportFixture) {
 			require.NoError(t, f.store.UpdateHeartbeat(context.Background(), "cr-later", ""))
@@ -372,7 +362,6 @@ func TestStewardConnectionReport_HiddenAfterConnect(t *testing.T) {
 // Fleet health reads the record: it counts a reported failure only while the steward has
 // never connected.
 func TestStewardConnectionReport_FleetHealthCodes(t *testing.T) {
-	t.Parallel()
 	f := newConnectionReportFixture(t)
 	ctx := context.Background()
 	seedRegisteredSteward(t, f.server, f.store, "cr-count", "msp-a", true)

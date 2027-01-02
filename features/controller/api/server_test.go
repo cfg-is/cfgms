@@ -33,6 +33,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -180,25 +181,16 @@ func buildTestServerWithConfig(t *testing.T, seedRoot bool, mutate func(*config.
 		nil,      // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
-	closeServerWithTest(t, server)
-
-	return server
-}
-
-// closeServerWithTest closes server when t ends and then drops its route tables. The
-// testing package keeps the cleanup functions of a finished parallel test, and the
-// servers they refer to, until the whole run ends; the route tables are most of the
-// memory of a test server.
-func closeServerWithTest(t *testing.T, server *Server) {
-	t.Helper()
+	recordStorage(t, server, storageManager)
 	t.Cleanup(func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := server.Close(closeCtx); err != nil {
 			t.Errorf("server.Close: %v", err)
 		}
-		server.router, server.apiRouter, server.internalRouter, server.metricsRouter = nil, nil, nil, nil
 	})
+
+	return server
 }
 
 // setupRouteTestServer creates a lightweight test server for route-walking and
@@ -270,7 +262,14 @@ func setupRouteTestServer(t *testing.T) *Server {
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
-	closeServerWithTest(t, server)
+	recordStorage(t, server, storageManager)
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Close(closeCtx); err != nil {
+			t.Errorf("server.Close: %v", err)
+		}
+	})
 
 	return server
 }
@@ -936,7 +935,6 @@ func TestAPIKeyExpiration(t *testing.T) {
 }
 
 func TestEphemeralAPIKeys(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 
 	t.Run("create ephemeral key with TTL", func(t *testing.T) {
@@ -1099,7 +1097,14 @@ func setupTestServerWithLogger(t *testing.T, logger logging.Logger) *Server {
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
-	closeServerWithTest(t, server)
+	recordStorage(t, server, storageManager)
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Close(closeCtx); err != nil {
+			t.Errorf("server.Close: %v", err)
+		}
+	})
 
 	return server
 }
@@ -1282,7 +1287,6 @@ func TestTestEndpointAuthGate(t *testing.T) {
 // Issue #430: auth middleware used typed contextKey("tenant_id") while handlers used
 // plain string "tenant-id" — so context.Value() always returned nil before the fix.
 func TestTenantContextPropagation(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 
 	// Create an API key for a specific tenant (not the default "test-tenant").
@@ -2002,7 +2006,6 @@ func TestStartupScan_ContinuesOnListError(t *testing.T) {
 // emits a Warn entry containing key_id and overlapping_permissions when a stored API key
 // holds at least one strong-assurance permission (Issue #2226, updated Issue #2780).
 func TestStartupScan_WarnsOnPrivilegedAPIKey(t *testing.T) {
-	t.Parallel()
 	capLog := &auditCapturingLogger{}
 	server := setupTestServerWithLogger(t, capLog)
 
@@ -2385,6 +2388,28 @@ const testRootTenantID = "root"
 // testTenantStores maps a test server's tenant manager to the store behind it, so
 // a test can write a tenant shape the manager itself refuses.
 var testTenantStores sync.Map // *tenant.Manager -> tenant.Store
+
+// testServerStorages maps a test server to the storage manager behind it while the
+// server's test runs.
+var testServerStorages sync.Map // *Server -> *interfaces.StorageManager
+
+// recordStorage names storage as the storage manager behind server for storageOf.
+func recordStorage(t *testing.T, server *Server, storage *interfaces.StorageManager) {
+	t.Helper()
+	testServerStorages.Store(server, storage)
+	t.Cleanup(func() { testServerStorages.Delete(server) })
+}
+
+// storageOf returns the storage manager behind server, so that a fixture can give the
+// server one more store of it, as the composition root does. A server whose builder
+// does not call recordStorage gets a new storage.
+func storageOf(t *testing.T, server *Server) *interfaces.StorageManager {
+	t.Helper()
+	if storage, ok := testServerStorages.Load(server); ok {
+		return storage.(*interfaces.StorageManager)
+	}
+	return pkgtesting.SetupTestStorage(t)
+}
 
 // seedLegacyTopLevelTenant writes a second tenant with no parent straight to the
 // store, the shape of a deployment seeded before the single-root rule (Issue

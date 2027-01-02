@@ -41,7 +41,6 @@ func (f *runFixture) matchedTemplate(method, path string) (string, bool) {
 // the automation route table. The matrix is built by walking the router, so a route
 // added later is covered without editing this test.
 func TestAutomationAllowlist_RefusalMatrixOverEveryRegisteredTemplate(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 
 	type target struct{ method, template string }
@@ -87,7 +86,6 @@ func TestAutomationAllowlist_RefusalMatrixOverEveryRegisteredTemplate(t *testing
 // [REQUIRED TEST] The routes the story names are refused by name, with a valid open
 // run in hand, so the refusal is the route guard's and not a missing run.
 func TestAutomationAllowlist_NamedRoutesAreRefused(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 
@@ -126,7 +124,6 @@ func TestAutomationAllowlist_NamedRoutesAreRefused(t *testing.T) {
 // permission middleware refuses the grant principal on its own as well, since a grant
 // holds no permission and carries no presence tap.
 func TestAutomationAllowlist_EveryPresenceGatedPermissionIsRefused(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	f.beginOK(t, f.cred, runClient1, "ticket-1")
 

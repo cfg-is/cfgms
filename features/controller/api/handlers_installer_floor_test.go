@@ -80,7 +80,6 @@ func TestInstallerFloor_SurvivesDelete(t *testing.T) {
 }
 
 func TestInstallerFloor_EqualVersion(t *testing.T) {
-	t.Parallel()
 	server, store := setupTestServerWithBlobStore(t)
 	content := []byte("installer-v1")
 	require.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "v1.0.0", content).Code)
@@ -137,7 +136,6 @@ func TestInstallerFloor_ConcurrentDifferentInstallersSameVersion(t *testing.T) {
 }
 
 func TestInstallerUpload_VersionValidation(t *testing.T) {
-	t.Parallel()
 	content := []byte("installer")
 	cases := []struct{ name, version, code string }{
 		{"missing", "", "VERSION_REQUIRED"},
@@ -167,7 +165,6 @@ func TestInstallerUpload_VersionValidation(t *testing.T) {
 }
 
 func TestInstallerUpload_StoresCanonicalVersionLabel(t *testing.T) {
-	t.Parallel()
 	server, store := setupTestServerWithBlobStore(t)
 	require.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "1.4.0", []byte("x")).Code)
 	rc, meta, err := store.GetBlob(context.Background(), blob.BlobKey{TenantID: testRootTenantID, Namespace: "installers", Name: "linux-amd64"})

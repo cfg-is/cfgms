@@ -118,7 +118,6 @@ func TestHandleListStewardTags_Unauthenticated(t *testing.T) {
 }
 
 func TestHandleListStewardTags_CrossTenant(t *testing.T) {
-	t.Parallel()
 	server := setupTagServer(t)
 	// API key scoped to "other-tenant" tries to access a steward in "test-tenant".
 	// 404 (not 403), matching the not-found response, so a cross-tenant caller
@@ -134,7 +133,6 @@ func TestHandleListStewardTags_CrossTenant(t *testing.T) {
 // ---- handleAddStewardTags ----
 
 func TestHandleAddStewardTags_HappyPath(t *testing.T) {
-	t.Parallel()
 	server := setupTagServer(t)
 	apiKey := NewEphemeralTestKey(t, server, []string{"steward:tag:write"}, "test-tenant", 5*time.Minute)
 	addTagTestSteward(t, server, "s-add-ok", "test-tenant")
@@ -152,7 +150,6 @@ func TestHandleAddStewardTags_HappyPath(t *testing.T) {
 }
 
 func TestHandleAddStewardTags_Idempotent(t *testing.T) {
-	t.Parallel()
 	server := setupTagServer(t)
 	apiKey := NewEphemeralTestKey(t, server, []string{"steward:tag:write"}, "test-tenant", 5*time.Minute)
 	addTagTestSteward(t, server, "s-idem", "test-tenant")
@@ -228,7 +225,6 @@ func TestHandleAddStewardTags_TagStoreNil(t *testing.T) {
 // ---- handleDeleteStewardTags ----
 
 func TestHandleDeleteStewardTags_HappyPath(t *testing.T) {
-	t.Parallel()
 	server := setupTagServer(t)
 	apiKey := NewEphemeralTestKey(t, server, []string{"steward:tag:write", "steward:tag:read"}, "test-tenant", 5*time.Minute)
 	addTagTestSteward(t, server, "s-del-ok", "test-tenant")
@@ -288,7 +284,6 @@ func TestHandleDeleteStewardTags_UnknownSteward(t *testing.T) {
 // [REQUIRED TEST] Issue #4335: a caller authenticated to one tenant is refused (404,
 // same as not-found) when deleting tags on a steward owned by a different tenant.
 func TestHandleDeleteStewardTags_CrossTenant(t *testing.T) {
-	t.Parallel()
 	server := setupTagServer(t)
 	apiKey := NewEphemeralTestKey(t, server, []string{"steward:tag:write"}, "other-tenant", 5*time.Minute)
 	addTagTestSteward(t, server, "s-cross-del", "test-tenant")
@@ -301,7 +296,6 @@ func TestHandleDeleteStewardTags_CrossTenant(t *testing.T) {
 // ---- round-trip ----
 
 func TestStewardTagsRoundTrip(t *testing.T) {
-	t.Parallel()
 	server := setupTagServer(t)
 	apiKey := NewEphemeralTestKey(t, server, []string{"steward:tag:write", "steward:tag:read"}, "test-tenant", 5*time.Minute)
 	addTagTestSteward(t, server, "s-roundtrip", "test-tenant")
@@ -360,7 +354,6 @@ func TestHandleDeleteStewardTags_NilStore(t *testing.T) {
 // TestHandleAddStewardTags_SubtreeAccess verifies that a caller scoped to a parent tenant
 // can tag stewards in child tenants (subtree access).
 func TestHandleAddStewardTags_SubtreeAccess(t *testing.T) {
-	t.Parallel()
 	server := setupTagServer(t)
 	seedTenantTree(t, server)
 	// API key scoped to "msp-a" can tag stewards in its ParentID child "client-1".
@@ -449,7 +442,6 @@ func TestRemoveTags_EmptySource(t *testing.T) {
 // TestHandleAddStewardTags_Concurrent verifies that concurrent POST requests for the
 // same steward accumulate all tag additions — no update is silently overwritten.
 func TestHandleAddStewardTags_Concurrent(t *testing.T) {
-	t.Parallel()
 	server := setupTagServer(t)
 	apiKey := NewEphemeralTestKey(t, server, []string{"steward:tag:write", "steward:tag:read"}, "test-tenant", 5*time.Minute)
 	addTagTestSteward(t, server, "s-concurrent", "test-tenant")
@@ -512,7 +504,6 @@ func newSyncRecorder(t *testing.T, server *Server) (*syncedControlPlane, busines
 // sync_config, removing the tag publishes one more, and re-adding a tag already
 // present (or removing an absent one) publishes none.
 func TestTagChangeTriggersConfigSync(t *testing.T) {
-	t.Parallel()
 	server := setupTagServer(t)
 	cp, store := newSyncRecorder(t, server)
 	apiKey := NewEphemeralTestKey(t, server, []string{"steward:tag:write"}, "test-tenant", 5*time.Minute)
@@ -569,7 +560,6 @@ func requireTagRoutesWithoutTenant(t *testing.T, server *Server, id string, want
 
 // A node with a tag file of its own uses the tenant of its entry.
 func TestStewardTags_UnreadableRecordedTenantOnASingleNode(t *testing.T) {
-	t.Parallel()
 	requireTagRoutesWithoutTenant(t, setupTagServer(t), "s-unreadable-tenant", http.StatusOK, []string{"web"})
 }
 

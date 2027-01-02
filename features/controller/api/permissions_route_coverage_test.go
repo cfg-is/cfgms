@@ -119,7 +119,6 @@ func routePermissionIDs(t *testing.T) (ids map[string][]string, unresolved map[s
 // account principal holds and nothing can be granted (passkeyCeremonyPermissions). Without it a
 // route can require a permission no account can hold, so only an implicit-admin principal reaches it.
 func TestEveryRoutePermissionIsGrantableOrExempt(t *testing.T) {
-	t.Parallel()
 	ids, unresolved := routePermissionIDs(t)
 	require.NotEmpty(t, ids, "the AST walk must find the package's requirePermission call sites")
 

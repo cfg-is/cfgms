@@ -209,7 +209,6 @@ func TestHandleLodgeCliPresenceRequest_MissingActionFields_400(t *testing.T) {
 // set: requirePermission can only ever compare the binding against a real r.Method, and
 // the relay page renders this value as consent text.
 func TestHandleLodgeCliPresenceRequest_RejectsNonStandardMethod_400(t *testing.T) {
-	t.Parallel()
 	for _, method := range []string{"post", "TRACE", "POST /x", "GET\r\nX-Evil: 1", ""} {
 		t.Run(method, func(t *testing.T) {
 			server := setupTestServer(t)
@@ -227,7 +226,6 @@ func TestHandleLodgeCliPresenceRequest_RejectsNonStandardMethod_400(t *testing.T
 // able to carry control characters, spaces, bidi-override codepoints, or unbounded
 // length (the durable store write-amplification side of the same field).
 func TestHandleLodgeCliPresenceRequest_RejectsDeceptiveOrOversizedPath_400(t *testing.T) {
-	t.Parallel()
 	cases := map[string]string{
 		"relative": "api/v1/modules/approvals/x/approve",
 		"newline":  "/api/v1/modules/approvals/x/approve\nnot-really",
@@ -307,7 +305,6 @@ func decodeGetCliPresence(t *testing.T, rec *httptest.ResponseRecorder) GetCliPr
 
 // TestHandleLodgeCliPresenceRequest_StoresCanonicalEscapedPath pins the stored path to the form compared at use.
 func TestHandleLodgeCliPresenceRequest_StoresCanonicalEscapedPath(t *testing.T) {
-	t.Parallel()
 	const base = "/api/v1/test/presence-action/"
 	principal := testAdminPrincipal()
 
@@ -348,7 +345,6 @@ func TestHandleLodgeCliPresenceRequest_StoresCanonicalEscapedPath(t *testing.T) 
 
 // [REQUIRED TEST] Issue #6704: a handler drops the query pairs url.ParseQuery rejects, so consent text holding them would name a parameter with no effect.
 func TestHandleLodgeCliPresenceRequest_RejectsUnparseableQuery_400(t *testing.T) {
-	t.Parallel()
 	const target = "/api/v1/test/presence-action/x"
 	principal := testAdminPrincipal()
 

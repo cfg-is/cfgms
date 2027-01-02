@@ -202,7 +202,6 @@ func TestTamperAlert_OwningMSPSenderCarriesIt(t *testing.T) {
 }
 
 func TestTamperAlert_MSPWithoutSenderUsesPlatform(t *testing.T) {
-	t.Parallel()
 	f := newSenderFixture(t)
 
 	entry := f.alarm(t, "client-1")
@@ -214,7 +213,6 @@ func TestTamperAlert_MSPWithoutSenderUsesPlatform(t *testing.T) {
 }
 
 func TestTamperAlert_NoSenderAtAllAuditsNone(t *testing.T) {
-	t.Parallel()
 	f := newSenderFixture(t)
 	f.server.emailMu.Lock()
 	f.server.emailNotifier = nil
@@ -264,7 +262,6 @@ func TestTamperAlert_FailedMSPSendIsNotRetriedOnPlatform(t *testing.T) {
 // carries the redacted tenant id and a failure kind; the full tenant id stays on
 // the audit entry.
 func TestTamperAlert_FailedPlatformSendWarnsWithRedactedTenant(t *testing.T) {
-	t.Parallel()
 	const wrongPassword = "Wr0ng-platform-password-must-not-leak"
 	f := newSenderFixture(t)
 	n, err := notifif.CreateNotifierFromConfig("smtp", map[string]interface{}{

@@ -42,7 +42,6 @@ func (f *triggerSetupFixture) newGrant(t *testing.T, tenantID string, expires *t
 // TestTriggerGrant_SetupMatrix: who may bind a trigger to which grant; every unusable
 // grant gets the same answer.
 func TestTriggerGrant_SetupMatrix(t *testing.T) {
-	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	f.publish(t, "2.0.0", true)
@@ -116,7 +115,6 @@ func approvedVersion(version string) *workflow.VersionedWorkflow {
 // grant fresh: revoked stops, no grant store refuses without a stop, a target outside the
 // grant's reach is dropped, and the owner's workflow:execute is not what decides.
 func TestTriggerGrantFire_Checks(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
@@ -177,7 +175,6 @@ func (f *triggerFireFixture) openGrantRuns(t *testing.T, grantTenant, grantID st
 // opens two run bindings and starts two restricted runs recorded as trigger runs under
 // the grant, in one fan-out; each binding is ended when its run finishes.
 func TestTriggerGrantFire_RunsRestrictedGrantRuns(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	slow := approvedVersion("1.0.0")
 	slow.Steps[0].Delay.Duration = 500 * time.Millisecond
@@ -344,7 +341,6 @@ func assertGrantRunStaysOpen(t *testing.T, store *AutomationRunStore, grantID, m
 // goroutine is counted or started, so a run that finishes afterwards leaves its
 // binding open (it expires after MaxAutomationRunLifetime).
 func TestTriggerGrantFire_RunEndNotStartedAfterClose(t *testing.T) {
-	t.Parallel()
 	f, starter, store, run, grantID := newGrantRunEndFixture(t)
 	closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -360,7 +356,6 @@ func TestTriggerGrantFire_RunEndNotStartedAfterClose(t *testing.T) {
 // case; whichever it picks, the binding is not ended. The same call with no shutdown
 // ends it.
 func TestTriggerGrantFire_RunEndAndShutdownTogether(t *testing.T) {
-	t.Parallel()
 	_, starter, store, run, grantID := newGrantRunEndFixture(t)
 	exec := finishedExecution()
 	shutdown, cancel := context.WithCancel(context.Background())
@@ -381,7 +376,6 @@ func TestTriggerGrantFire_RunEndAndShutdownTogether(t *testing.T) {
 // the gate after shutdown has begun is not counted, even while Close has not yet
 // closed the gate.
 func TestTriggerGrantFire_RunEndCheckedAgainstShutdown(t *testing.T) {
-	t.Parallel()
 	f, _, _, _, _ := newGrantRunEndFixture(t)
 	require.NotNil(t, f.server.shutdownCancel)
 	f.server.shutdownCancel()
@@ -442,7 +436,6 @@ func newGrantFireFixture(t *testing.T, version *workflow.VersionedWorkflow) (*tr
 // refuses and stops only after five minutes; an unreadable grant refuses without a
 // stop; a withdrawn approval refuses; a disabled owner stops.
 func TestTriggerGrantFire_GrantStates(t *testing.T) {
-	t.Parallel()
 	t.Run("expired grant stops", func(t *testing.T) {
 		f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
 		g, err := f.grants.Get(context.Background(), tsMSPA, grantID)
@@ -513,7 +506,6 @@ func TestTriggerGrantFire_GrantStates(t *testing.T) {
 // authorizeRunStart), synchronously and before the engine is started; that read is
 // skipped, and the next one is the guard's for step 1.
 func TestTriggerGrantFire_RevokedMidRunStopsAtTheNextStep(t *testing.T) {
-	t.Parallel()
 	two := approvedVersion("1.0.0")
 	two.Steps = []workflow.Step{delayStep("first", time.Millisecond), delayStep("second", time.Millisecond)}
 	f, alice, grantID := newGrantFireFixture(t, two)
@@ -544,7 +536,6 @@ func TestTriggerGrantFire_RevokedMidRunStopsAtTheNextStep(t *testing.T) {
 // manager is re-created over the same store and fires as a grant run; the binding of the
 // finished run is ended.
 func TestTriggerGrantFire_SurvivesRestart(t *testing.T) {
-	t.Parallel()
 	f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
 	firer := &trigger.Firer{Authorizer: f.server, Engine: f.engine, Auditor: f.server, Fanouts: f.firer.Fanouts}
 	f.mgr = f.newFiringManager(firer)
@@ -578,7 +569,6 @@ func (f *triggerFireFixture) fireWithEventTenant(t *testing.T, caller *Principal
 // grant authority; a tenant outside the scope refuses and nothing runs; a payload
 // tenant_id changes nothing.
 func TestTriggerFire_EventTenant(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
@@ -605,7 +595,6 @@ func TestTriggerFire_EventTenant(t *testing.T) {
 // TestTriggerGrantFire_AuditUserIsTheGrant: a grant-authority fire is audited as the
 // grant, with grant_id, under the trigger's tenant and on the target's copy.
 func TestTriggerGrantFire_AuditUserIsTheGrant(t *testing.T) {
-	t.Parallel()
 	f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
 	reason, _ := f.fireScoped(t, alice, "g", nil)
 	require.Empty(t, reason)
@@ -652,7 +641,6 @@ func TestTriggerGrantFire_TriggerTimeoutApplies(t *testing.T) {
 // TestTriggerGrantFire_GrantTenantMismatchIsUnavailable: a stored binding whose grant
 // tenant is not where the grant lives is refused with grant_unavailable, not stopped.
 func TestTriggerGrantFire_GrantTenantMismatchIsUnavailable(t *testing.T) {
-	t.Parallel()
 	f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
 	f.storeRaw(t, "mm", fmt.Sprintf(`,"owner":%q,"workflow_version":"1.0.0","workflow_hash":%q,"scope":{"mode":"tenants","tenants":[%q]},"authority":{"kind":"grant","grant_id":%q,"grant_tenant":%q}`,
 		alice.ID, f.pinnedHash(t, "1.0.0"), scClient1, grantID, tsMSPB))
@@ -678,7 +666,6 @@ func (f *triggerFireFixture) withNotifyEngine(t *testing.T, rcv *notifyReceiver)
 // its version's permission list like any other trigger: a version whose list holds
 // workflow:notify delivers its notify step, whatever the tenant's channel registry holds.
 func TestTriggerGrantFire_NotifyFollowsTheVersionList(t *testing.T) {
-	t.Parallel()
 	rcv := newNotifyReceiver(t)
 	f := newTriggerFireFixture(t)
 	f.withNotifyEngine(t, rcv)
@@ -770,7 +757,6 @@ func (f *scriptTriggerFixture) fire(t *testing.T) *workflow.WorkflowExecution {
 // a script whose approval is missing is refused by the script approver at the step (the
 // run starts, its script step fails) and nothing is queued.
 func TestTriggerGrantFire_ScriptStepNeedsItsApproval(t *testing.T) {
-	t.Parallel()
 	t.Run("approved script is queued for the target", func(t *testing.T) {
 		f := newScriptTriggerFixture(t)
 		f.approve(t, runMSP, f.script)

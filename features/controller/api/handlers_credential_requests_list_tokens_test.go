@@ -83,7 +83,6 @@ func TestListEnrolmentTokens_TenantScoped(t *testing.T) {
 
 // [REQUIRED TEST]
 func TestListEnrolmentTokens_RequiresPermission(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	mintTestEnrolmentToken(t, server, "test-tenant")
 
@@ -94,7 +93,6 @@ func TestListEnrolmentTokens_RequiresPermission(t *testing.T) {
 
 // [REQUIRED TEST]
 func TestListEnrolmentTokens_StatusDerivation(t *testing.T) {
-	t.Parallel()
 	now := time.Now()
 	past := now.Add(-time.Minute)
 	future := now.Add(time.Hour)

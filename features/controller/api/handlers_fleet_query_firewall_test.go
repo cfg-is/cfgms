@@ -18,7 +18,6 @@ import (
 )
 
 func TestFleetQuery_FirewallStateOfWindowsIsStored(t *testing.T) {
-	t.Parallel()
 	fragment := func(domain, private, public string) *common.Fragment {
 		built, err := pkgdna.NewFragment(pkgdna.FirewallFragmentKind, "gatherer",
 			pkgdna.NewFirewallProfiles(domain, private, public).State())

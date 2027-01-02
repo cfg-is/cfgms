@@ -576,7 +576,12 @@ describe('QueryView greater and less', () => {
         name: 'os',
         description: 'Operating system.',
         source: 'stored',
-        columns: [column('name'), column('version', 'version'), column('cores', 'number')],
+        columns: [
+          column('name'),
+          column('version', 'version'),
+          column('kernel_version', 'release'),
+          column('cores', 'number'),
+        ],
       },
       { name: 'uptime', description: 'Time since start.', source: 'live', columns: [column('version')] },
     ],
@@ -629,13 +634,16 @@ describe('QueryView greater and less', () => {
     expect(screen.queryByText(hint)).toBeNull()
     set('Filter 1 operator', 'greater')
     expect(screen.getByLabelText('Filter 1 value')).toHaveAccessibleDescription(hint)
+    set('Filter 1 column', 'kernel_version')
+    expect(screen.getByLabelText('Filter 1 operator')).toHaveValue('greater')
+    expect(screen.getByLabelText('Filter 1 value')).toHaveAccessibleDescription(hint)
     set('Filter 1 column', 'cores')
     expect(screen.queryByText(hint)).toBeNull()
   })
 })
 
 describe('QueryView rows not compared', () => {
-  const unordered = 'their version or number has no order that is known'
+  const unordered = 'version or number has no order that is known'
 
   it('gives the sum, and the count of each device', async () => {
     serve(() =>
@@ -653,7 +661,7 @@ describe('QueryView rows not compared', () => {
     renderView()
     await ask()
     expect(
-      await screen.findByText(`18 rows could not be compared: ${unordered}. They are not shown.`),
+      await screen.findByText(`18 rows could not be compared: their ${unordered}. They are not shown.`),
     ).toBeInTheDocument()
     expect(screen.getByRole('table', { name: 'Rows' })).toHaveTextContent('3 rows could not be compared')
     const none = group('Answered, no matching rows')
@@ -671,7 +679,7 @@ describe('QueryView rows not compared', () => {
     renderView()
     await ask()
     expect(
-      await screen.findByText(`1 row could not be compared: ${unordered}. It is not shown.`),
+      await screen.findByText(`1 row could not be compared: its ${unordered}. It is not shown.`),
     ).toBeInTheDocument()
     expect(group('Answered, no matching rows')).toHaveTextContent('no matching rows; 1 row could not be compared')
   })

@@ -96,7 +96,6 @@ func newActionX509Server(t *testing.T) *Server {
 }
 
 func TestVerifyOperatorActionEnvelope_X509_ReturnsSerial(t *testing.T) {
-	t.Parallel()
 	server := newActionX509Server(t)
 	exp := time.Now().Add(3 * time.Minute)
 	env := actionEnvelope(t, testAction(), []string{actionTestSteward}, "nonce-1", exp)
@@ -108,7 +107,6 @@ func TestVerifyOperatorActionEnvelope_X509_ReturnsSerial(t *testing.T) {
 }
 
 func TestVerifyOperatorActionEnvelope_X509_ChangedActionRefused(t *testing.T) {
-	t.Parallel()
 	server := newActionX509Server(t)
 	exp := time.Now().Add(3 * time.Minute)
 	env := actionEnvelope(t, testAction(), []string{actionTestSteward}, "nonce-1", exp)
@@ -121,7 +119,6 @@ func TestVerifyOperatorActionEnvelope_X509_ChangedActionRefused(t *testing.T) {
 }
 
 func TestVerifyOperatorActionEnvelope_AdmissionWindowAndTargets(t *testing.T) {
-	t.Parallel()
 	server := newActionX509Server(t)
 	tests := []struct {
 		name    string
@@ -146,7 +143,6 @@ func TestVerifyOperatorActionEnvelope_AdmissionWindowAndTargets(t *testing.T) {
 }
 
 func TestVerifyOperatorActionEnvelope_X509_RevokedAndNonSigningCertRefused(t *testing.T) {
-	t.Parallel()
 	server := newActionX509Server(t)
 	exp := time.Now().Add(time.Minute)
 	env := actionEnvelope(t, testAction(), []string{actionTestSteward}, "nonce-1", exp)
@@ -167,7 +163,6 @@ func TestVerifyOperatorActionEnvelope_X509_RevokedAndNonSigningCertRefused(t *te
 }
 
 func TestVerifyOperatorActionEnvelope_ProofMustCarryExactlyOneCredential(t *testing.T) {
-	t.Parallel()
 	server := newActionX509Server(t)
 	exp := time.Now().Add(time.Minute)
 	env := actionEnvelope(t, testAction(), []string{actionTestSteward}, "nonce-1", exp)
@@ -246,7 +241,6 @@ func TestVerifyOperatorActionEnvelope_WebAuthn_ValidAssertion(t *testing.T) {
 }
 
 func TestVerifyOperatorActionEnvelope_WebAuthn_RefusalCases(t *testing.T) {
-	t.Parallel()
 	exp := time.Now().Add(3 * time.Minute)
 	targets := []string{actionTestSteward}
 
@@ -345,7 +339,6 @@ func TestVerifyOperatorActionEnvelope_WebAuthn_AfterSignCeremony(t *testing.T) {
 // --- manifest ---
 
 func TestBuildWebAuthnManifestForSteward_CarriesRosterAndSignature(t *testing.T) {
-	t.Parallel()
 	f := newWebAuthnActionFixture(t)
 	f.server.certManager = newTLSTestCertManager(t)
 	ensureSharedSigningCertificate(t, f.server.certManager)
@@ -379,7 +372,6 @@ func TestBuildWebAuthnManifestForSteward_UnknownStewardRefused(t *testing.T) {
 // --- X.509 binding to the authenticated principal ---
 
 func TestVerifyOperatorActionEnvelope_X509_BoundToTheAuthenticatedPrincipal(t *testing.T) {
-	t.Parallel()
 	server := newActionX509Server(t)
 	exp := time.Now().Add(3 * time.Minute)
 	env := actionEnvelope(t, testAction(), []string{actionTestSteward}, "nonce-1", exp)
@@ -428,7 +420,6 @@ func TestVerifyOperatorActionEnvelope_X509_BoundToTheAuthenticatedPrincipal(t *t
 }
 
 func TestVerifyOperatorActionEnvelope_X509_OwnerAuthorityIsRecheckedPerRequest(t *testing.T) {
-	t.Parallel()
 	exp := time.Now().Add(3 * time.Minute)
 	env := actionEnvelope(t, testAction(), []string{actionTestSteward}, "nonce-1", exp)
 
@@ -468,7 +459,6 @@ func TestVerifyOperatorActionEnvelope_X509_OwnerAuthorityIsRecheckedPerRequest(t
 }
 
 func TestVerifyOperatorActionEnvelope_X509_CertificateWithoutBindingRefused(t *testing.T) {
-	t.Parallel()
 	server := newActionX509Server(t)
 	seedOperatorAccount(t, server, "acct-a", true)
 	exp := time.Now().Add(3 * time.Minute)

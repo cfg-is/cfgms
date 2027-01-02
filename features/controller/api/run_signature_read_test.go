@@ -84,7 +84,6 @@ func assertSignedRead(t *testing.T, got runReadFields, signer, kind string) {
 }
 
 func TestRunSignature_RunReadsNameTheSignerAndTheKind(t *testing.T) {
-	t.Parallel()
 	for name, tc := range map[string]struct {
 		sign func(f *runSigFixture, t *testing.T) *RunSignatureRequest
 		kind string
@@ -109,7 +108,6 @@ func TestRunSignature_RunReadsNameTheSignerAndTheKind(t *testing.T) {
 // A run that carries no person's signature (an API key's run now) reads with
 // neither field.
 func TestRunSignature_UnsignedRunReadsNeitherField(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	key, err := f.srv.generateEphemeralKey("rsig-read-key", []string{"workflow:execute"}, time.Hour, publishTenant)
 	require.NoError(t, err)
@@ -144,7 +142,6 @@ func (f *runSigFixture) signerNameFor(t *testing.T, p *Principal, runID string) 
 // the signer, and a caller GET /accounts/{username} answers for that account. Every other
 // reader of the same run gets the account ID alone.
 func TestRunSignature_RunReadNamesTheSignerOnlyToWhoMayReadTheAccount(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	sig := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
 	runID := runIDOf(t, f.finished(t, f.runNow(t, f.tech, "1.0.0", "eu", sig)))
@@ -187,7 +184,6 @@ func TestRunSignature_RunReadNamesTheSignerOnlyToWhoMayReadTheAccount(t *testing
 
 // A deleted account is not named, and the run read still answers.
 func TestRunSignature_RunReadOfADeletedSignerHasTheIDOnly(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	sig := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
 	runID := runIDOf(t, f.finished(t, f.runNow(t, f.tech, "1.0.0", "eu", sig)))
@@ -231,7 +227,6 @@ func TestAccountReadableBy_RootCallerNeedsACrossing(t *testing.T) {
 
 // A tenant that raised the assurance of the account read raises it for the name too.
 func TestMayReadAccountsNow_FollowsTheAccountReadsGate(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	r := func(p *Principal) *http.Request {
 		return withPrincipal(httptest.NewRequest(http.MethodGet, "/api/v1/runs/x", nil), p)

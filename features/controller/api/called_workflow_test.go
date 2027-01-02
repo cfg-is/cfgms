@@ -106,7 +106,6 @@ func (f *triggerSetupFixture) storedTrigger(t *testing.T, caller *Principal, id 
 // changed. A draft calling version is refused the same way. A claim that pins a version
 // calling none is allowed.
 func TestCalledWorkflow_TriggerSetupRefusesAnUnboundCallingVersion(t *testing.T) {
-	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", true)
 	f.publishTriggerChild(t, "1.0.0", "child-step")
@@ -183,7 +182,6 @@ func (f *triggerSetupFixture) auditsOf(t *testing.T, tenantID, action string) []
 // not stopped and nothing of either workflow runs. An unpublished edit of the called
 // workflow changes nothing.
 func TestCalledWorkflow_TriggerPinnedToAnUnboundCallingVersionRefusesEachFire(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
 	f.publishTriggerChild(t, "1.0.0", "child-step")
@@ -228,7 +226,6 @@ func TestCalledWorkflow_TriggerPinnedToAnUnboundCallingVersionRefusesEachFire(t 
 // binds none of its calls is refused calls_other_workflows: the refusal is its last fire
 // and is audited, no grant run opens and nothing runs in the target.
 func TestCalledWorkflow_TriggerUnderGrantRefusesAnUnboundCallingVersion(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
 	f.publishTriggerChild(t, "1.0.0", "child-step")
@@ -276,7 +273,6 @@ func grantCallingFixture(t *testing.T) *workflowRunFixture {
 // Publication) 409 WORKFLOW_CALLS_OTHER_WORKFLOWS, audited denied with the reason;
 // nothing of either workflow runs.
 func TestCalledWorkflow_GrantRouteRefusesACallingVersion(t *testing.T) {
-	t.Parallel()
 	f := grantCallingFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 
@@ -298,7 +294,6 @@ func TestCalledWorkflow_GrantRouteRefusesACallingVersion(t *testing.T) {
 // as refused with the reason, and nothing runs. A person's run asking
 // the same start keeps the person rule.
 func TestCalledWorkflow_RelayStartUnderGrantRefusesACallingVersion(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	composeAsTheController(f.engine, f.srv, f.srv.workflowHandler)
 	require.NoError(t, f.approvals.SetMode(context.Background(), runClient1, LibraryKindWorkflow, ApprovalModeApprove, "admin"))
@@ -336,7 +331,6 @@ func TestCalledWorkflow_RelayStartUnderGrantRefusesACallingVersion(t *testing.T)
 // well as by the run route (409 WORKFLOW_NOT_SHAREABLE); a fan-out runs only the caller's
 // own library, so it never reaches the shared version.
 func TestCalledWorkflow_SharedRunRefusesAnUnboundCallingVersion(t *testing.T) {
-	t.Parallel()
 	f := newShareFixture(t)
 	f.store(t, mrMSP, "child", "1.0.0", delayStep("child-step", time.Millisecond))
 	f.publish(t, mrMSP, "child", "1.0.0")
@@ -417,7 +411,6 @@ func calledChildBreaks() map[string]func(t *testing.T, f *shareFixture) {
 // run and the run fails. A later unpublished version of the child runs, as a direct start
 // of it would.
 func TestCalledWorkflow_PersonsOwnRunChecksEachCalledVersion(t *testing.T) {
-	t.Parallel()
 	for breakName, breakIt := range calledChildBreaks() {
 		for runName, rc := range manualRunCases() {
 			t.Run(breakName+"/"+runName, func(t *testing.T) {
@@ -456,7 +449,6 @@ func TestCalledWorkflow_PersonsOwnRunChecksEachCalledVersion(t *testing.T) {
 // whose publisher's set-up was revoked is refused when it loads: no child runs and each
 // target's run fails.
 func TestCalledWorkflow_PersonsOwnFanoutChecksEachCalledVersion(t *testing.T) {
-	t.Parallel()
 	f := newShareFixture(t)
 	f.callingReport(t)
 	revokeSetUpOf(t, f.srv, f.publisher(t, mrMSP).username)

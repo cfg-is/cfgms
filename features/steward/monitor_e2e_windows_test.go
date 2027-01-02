@@ -547,8 +547,8 @@ func testAC2OutOfBandCorrection(t *testing.T, vmName string) {
 	// invokes on a ChangeEvent. We first wait until the steward's ps-host Get
 	// actually observes the stopped state — the persistent PowerShell session has a
 	// variable VMMS state-propagation lag, and a reconcile whose Get runs before
-	// propagation reads the stale running state and no-ops (the single debounced
-	// reconcile then drops the correction; see the PR report finding). Once the
+	// propagation reads the stale running state and no-ops (a follow-up read then makes
+	// the correction, which is not what this test measures). Once the
 	// drift is visible to the steward, the reconcile reliably applies Start-VM.
 	// Measuring the correction from the moment drift becomes visible isolates the
 	// reconcile+Start-VM cost from the (transport-specific) propagation lag.

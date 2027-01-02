@@ -264,7 +264,6 @@ func TestDispatch_RequiresDurableStore(t *testing.T) {
 // TestDispatch_RejectsCrossTenantSelector verifies that dispatching with stewards
 // from a different tenant returns 403.
 func TestDispatch_RejectsCrossTenantSelector(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardData{
 		{ID: "steward-other-tenant", TenantID: "tenant-b", Status: "online"},
 	}
@@ -286,7 +285,6 @@ func TestDispatch_RejectsCrossTenantSelector(t *testing.T) {
 // The existing TestDispatch_RejectsCrossTenantSelector uses a prefix-less selector
 // and hits the len(stewards)==0 path instead, leaving this branch uncovered.
 func TestDispatch_ExplicitTenantPrefix_OutsideSubtreeRejected(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardData{
 		{ID: "steward-1", TenantID: "msp-a", Status: "online"},
 	}
@@ -305,7 +303,6 @@ func TestDispatch_ExplicitTenantPrefix_OutsideSubtreeRejected(t *testing.T) {
 // in-subtree tenant-path prefix narrows dispatch to stewards at or below the
 // named tenant, excluding sibling sub-tenants under the caller's tenant.
 func TestDispatch_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardData{
 		{ID: "steward-c1", TenantID: "client-1", Status: "online"},
 		{ID: "steward-c2", TenantID: "client-2", Status: "online"},
@@ -614,7 +611,6 @@ func TestUpgradeStatus_LeavesOutPreviousVersion(t *testing.T) {
 // from a genuinely unknown upgrade_id — rather than a 403 that would disclose the
 // record's existence across tenants (Issue #4091 AC4/AC5).
 func TestUpgradeStatus_CrossTenantReturns404(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardData{
 		{ID: "steward-1", TenantID: "tenant-a", Status: "online"},
 	}
@@ -641,7 +637,6 @@ func TestUpgradeStatus_CrossTenantReturns404(t *testing.T) {
 
 // TestUpgradeStatus_NotFoundReturns404 verifies 404 for unknown upgrade_id.
 func TestUpgradeStatus_NotFoundReturns404(t *testing.T) {
-	t.Parallel()
 	server, _ := setupUpgradeServer(t, "tenant-a", nil)
 
 	statusRec := doUpgradeStatus(server, "tenant-a", "no-such-upgrade")
@@ -660,7 +655,6 @@ func TestUpgradeStatus_NoDurableStoreReturns503(t *testing.T) {
 // TestUpgradeRollback_Returns202 verifies that a rollback dispatch returns 202
 // given an approved binary at the target version.
 func TestUpgradeRollback_Returns202(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardData{
 		{ID: "steward-1", TenantID: "tenant-a", Status: "online"},
 	}
@@ -769,7 +763,6 @@ func TestUpgradeRollback_WithoutVersionUsesPreviousVersion(t *testing.T) {
 // stewards that run different versions and rolls each back: every record holds the version
 // of its own steward.
 func TestUpgradeRecords_HoldTheVersionOfTheirOwnSteward(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 	running := map[string]string{"steward-1": "v0.5.9", "steward-2": "v0.5.10", "steward-3": "v0.5.11"}
 	var stewards []fleet.StewardData
@@ -797,7 +790,6 @@ func TestUpgradeRecords_HoldTheVersionOfTheirOwnSteward(t *testing.T) {
 // TestUpgradeRollback_NamedVersionWins verifies that a version in the request is used and
 // not the previous version of the record.
 func TestUpgradeRollback_NamedVersionWins(t *testing.T) {
-	t.Parallel()
 	server, store := setupUpgradeServer(t, "tenant-a", runningSteward("v0.5.11"))
 	for _, v := range []string{"v0.5.12", "v0.5.11", "v0.5.10"} {
 		publishApprovedBinary(t, server, "tenant-a", v, "linux", "amd64")
@@ -813,7 +805,6 @@ func TestUpgradeRollback_NamedVersionWins(t *testing.T) {
 // is refused when the record holds no version to go back to: the answer names the flag and
 // the field, no record is created and no command is sent.
 func TestUpgradeRollback_MissingVersionReturns400(t *testing.T) {
-	t.Parallel()
 	for _, tc := range []struct{ name, running string }{
 		{"the steward reported no version", ""},
 		{"the steward reported a version no binary can have", "0.5.0-dev"},
@@ -862,7 +853,6 @@ func TestUpgradeRollback_DerivedVersionNotApprovedReturns403(t *testing.T) {
 // TestUpgradeRollback_UnknownRunningVersionStillRollsBack verifies that a rollback goes
 // ahead, with an empty previous version, when the running version cannot be read.
 func TestUpgradeRollback_UnknownRunningVersionStillRollsBack(t *testing.T) {
-	t.Parallel()
 	for name, query := range map[string]fleet.FleetQuery{
 		"the fleet lookup fails":           &failingFleetQuery{},
 		"the fleet has no such steward":    fleet.NewMemoryQuery(&fleetTestStewardProvider{}),
@@ -962,7 +952,6 @@ func TestUpgradeRollback_MissingTenantReturns401(t *testing.T) {
 // indistinguishable from a genuinely unknown upgrade_id — rather than a 403 that
 // would disclose the record's existence across tenants (Issue #4091 AC4/AC5).
 func TestUpgradeRollback_CrossTenantReturns404(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardData{
 		{ID: "steward-1", TenantID: "tenant-a", Status: "online"},
 	}
@@ -998,7 +987,6 @@ func TestUpgradeRollback_CrossTenantReturns404(t *testing.T) {
 // TestUpgradeRollback_BinaryNotFoundReturns404 verifies 404 when the rollback
 // target binary is absent from the blob store.
 func TestUpgradeRollback_BinaryNotFoundReturns404(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardData{
 		{ID: "steward-1", TenantID: "tenant-a", Status: "online"},
 	}
@@ -1150,7 +1138,6 @@ func emptyScopedReq(req *http.Request) *http.Request { return withScopedPrincipa
 // (empty tenant) is NOT rejected with 401 on dispatch; it acts on every matched steward
 // regardless of tenant, using the global (empty-tenant) binary namespace (Issue #1999).
 func TestDispatch_AdminEmptyTenant_NotUnauthorized(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardData{
 		{ID: "steward-x", TenantID: "tenant-x", Status: "online"},
 	}
@@ -1274,7 +1261,6 @@ func TestUpgradeStatus_NonAdminCrossTenant_StillBlocked(t *testing.T) {
 //   - The rollback RECORD's TenantID inherits original.TenantID (effectiveTenantID) so
 //     per-tenant status/listing isolation stays consistent.
 func TestUpgradeRollback_AdminEmptyTenant_NotUnauthorized(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardData{
 		{ID: "steward-1", TenantID: "tenant-a", Status: "online"},
 	}
@@ -1312,7 +1298,6 @@ func TestUpgradeRollback_AdminEmptyTenant_NotUnauthorized(t *testing.T) {
 // tenant ("tenant-a") and is intentionally absent from "default", so the admin rollback must
 // return 404 — proving the fetch resolves against "default" (Issue #1999).
 func TestUpgradeRollback_AdminEmptyTenant_BinaryAbsentFromDefault404(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardData{
 		{ID: "steward-1", TenantID: "tenant-a", Status: "online"},
 	}
@@ -1649,7 +1634,6 @@ func TestHandleDispatchUpgrade_NoActor_Returns401(t *testing.T) {
 // TestDispatch_LeavesOutRetiredStewards: an upgrade is neither counted nor recorded
 // for a deregistered or revoked steward, and naming one matches nothing.
 func TestDispatch_LeavesOutRetiredStewards(t *testing.T) {
-	t.Parallel()
 	server, _ := setupTestServerWithBlobStore(t)
 	wireTestStewardBinaryApprovalStore(t, server)
 	_, store := newTestSQLiteJobAndUpgradeStores(t)

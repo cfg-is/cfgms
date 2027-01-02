@@ -476,7 +476,6 @@ func (f *runWorkflowFixture) runRoute(t *testing.T, p *Principal, method, templa
 // 1. A person publishes a script version with a tap; a tech who holds only
 // workflow:execute runs it now with targets and parameter values in one request.
 func TestRunWorkflow_PublishedScriptRunsNowInOneRequest(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	vs := f.libraryVersion(t, publishTenant, "1.0.0")
 	hash := derivedHash(t, vs)
@@ -545,7 +544,6 @@ func TestRunWorkflow_PublishedScriptRunsNowInOneRequest(t *testing.T) {
 
 // 2. A version received by git sync and never published in cfg does not run now.
 func TestRunWorkflow_ReceivedVersionDoesNotRunNow(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	f.receive(t, publishTenant, "1.1.0", "#!/bin/bash\necho received\n")
 
@@ -568,7 +566,6 @@ func TestRunWorkflow_ReceivedVersionDoesNotRunNow(t *testing.T) {
 // 3. A person's approval of the received version given with a tap makes it runnable;
 // an approval of any other method does not.
 func TestRunWorkflow_TappedApprovalMakesAReceivedVersionRunnable(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	f.receive(t, publishTenant, "1.1.0", "#!/bin/bash\necho received\n")
 	vs := f.libraryVersion(t, publishTenant, "1.1.0")
@@ -621,7 +618,6 @@ func TestRunWorkflow_TappedApprovalMakesAReceivedVersionRunnable(t *testing.T) {
 // runnable (Epic #6490: the person's account state is not read); a revocation of what
 // the publisher set up stops the next run.
 func TestRunWorkflow_PublisherAccessChangeKeepsTheVersionRunnableUntilRevoked(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	vw := mustBuild(t, f.libraryVersion(t, publishTenant, "1.0.0"))
 	_, err := f.srv.VerifyScriptRunWorkflow(context.Background(), publishTenant, vw)
@@ -657,7 +653,6 @@ func TestRunWorkflow_PublisherAccessChangeKeepsTheVersionRunnableUntilRevoked(t 
 // 5. A script version changed under the same id and version (a forged store write with
 // other content) has another approval hash: the publication record does not hold it.
 func TestRunWorkflow_ChangedScriptVersionIsRefused(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	before := f.state(t, "1.0.0").ContentHash
 	repo, err := f.f.library.ForTenant(publishTenant)
@@ -680,7 +675,6 @@ func TestRunWorkflow_ChangedScriptVersionIsRefused(t *testing.T) {
 // now in a child tenant: the child's tech starts it in the child, on the child's devices,
 // pinned to the ancestor's library.
 func TestRunWorkflow_InheritedScriptRunsNowInAChildTenant(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	rec := postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{
 		Username: "rw-child-tech", TenantID: rwChildTenant, Permissions: []string{"workflow:execute"},
@@ -725,7 +719,6 @@ func TestRunWorkflow_RelayScopeIsTheScriptList(t *testing.T) {
 // Stored script-run-* versions are ignored: a version planted in the workflow store,
 // Publication or not, neither runs nor changes what runs.
 func TestRunWorkflow_StoredScriptRunVersionsAreIgnored(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	planted := mustBuild(t, f.libraryVersion(t, publishTenant, "1.0.0"))
 	planted.Description = "planted"
@@ -793,7 +786,6 @@ func TestRunWorkflow_StoredScriptRunVersionsAreIgnored(t *testing.T) {
 
 // The version a run names is the exact script version; it need not be the latest.
 func TestRunWorkflow_AnyPublishedVersionRunsByItsExactVersion(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	f.publishScript(t, "1.1.0", "#!/bin/bash\necho newer\n")
 	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("all")))
@@ -802,7 +794,6 @@ func TestRunWorkflow_AnyPublishedVersionRunsByItsExactVersion(t *testing.T) {
 }
 
 func TestRunWorkflow_StartRefusals(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	for name, tc := range map[string]struct {
 		inputs map[string]interface{}
@@ -843,7 +834,6 @@ func TestRunWorkflow_StartRefusals(t *testing.T) {
 // Reading the state tells what the execute tells, so it takes the permission of the
 // execute and nothing else: workflow:read alone is refused, workflow:execute alone reads it.
 func TestRunWorkflow_StateNeedsOnlyTheExecutePermission(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	wfReadOnly := &Principal{ID: "rw-wf-read", Channel: AuthChannelWebCookie, Assurance: session.AssuranceStrong,
 		TenantID: publishTenant, Permissions: []string{"workflow:read", "script:admin"}}
@@ -856,7 +846,6 @@ func TestRunWorkflow_StateNeedsOnlyTheExecutePermission(t *testing.T) {
 // The state names the run tenant the same request runs in (Epic #6900): a
 // tenant-scoped caller's own tenant without ?tenant=, the named child with it.
 func TestRunWorkflow_StateNamesTheRunTenant(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	assert.Equal(t, publishTenant, rwStateView(t, f.getState(t, f.tech, "1.0.0")).RunTenant)
 	assert.Equal(t, rwChildTenant,
@@ -865,7 +854,6 @@ func TestRunWorkflow_StateNamesTheRunTenant(t *testing.T) {
 
 // run_id names the run a run step starts; a caller never supplies it.
 func TestRunWorkflow_RunIDIsReservedOnExecute(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	for name, body := range map[string]ExecuteWorkflowRequest{
 		"input":    {Version: "1.0.0", Inputs: map[string]interface{}{"targets": "all", "param_zone": "eu", "run_id": "forged"}},
@@ -895,7 +883,6 @@ func (f *runWorkflowFixture) create(t *testing.T, req CreateWorkflowRequest) *ht
 // 9. A workflow named with the script-run- prefix is never saved or published through
 // the generic routes, whatever its content.
 func TestRunWorkflow_ReservedNamePrefixOnGenericSaveAndPublish(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	built := mustBuild(t, f.libraryVersion(t, publishTenant, "1.0.0"))
 	exact := CreateWorkflowRequest{Name: built.Name, Description: built.Description, Version: built.Version,
@@ -922,7 +909,6 @@ func TestRunWorkflow_ReservedNamePrefixOnGenericSaveAndPublish(t *testing.T) {
 
 // A script step may read only declared inputs; the save is refused otherwise.
 func TestRunWorkflow_UndeclaredRunInputRefusedOnSave(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	rec := f.create(t, CreateWorkflowRequest{Name: "reads-a-variable", Version: "1.0.0", Steps: []workflow.Step{
 		{Name: "fetch", Type: workflow.StepTypeHTTP, HTTP: &workflow.HTTPConfig{URL: "https://api.example.com/x", Method: "GET"}},
@@ -936,7 +922,6 @@ func TestRunWorkflow_UndeclaredRunInputRefusedOnSave(t *testing.T) {
 // A publish records its publisher only after the audit event and the version store: a
 // publish refused before the store leaves no record.
 func TestRunWorkflow_RefusedPublishLeavesNoRecord(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	invalid := rwPublishInput("2.0.0", "")
 	body, err := json.Marshal(invalid)
@@ -985,7 +970,6 @@ func rwHolders(t *testing.T, rec *httptest.ResponseRecorder) []string {
 // picked silently: run now and the state answer WORKFLOW_NAME_AMBIGUOUS with both
 // holders until ?origin= names one, and then that library's version runs, or not.
 func TestRunWorkflow_ScriptHeldByTwoLibrariesNeedsOrigin(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	childTech := f.rwChildTech(t)
 	f.receive(t, rwChildTenant, "1.0.0", "#!/bin/bash\necho child copy\n")
@@ -1025,7 +1009,6 @@ func TestRunWorkflow_ScriptHeldByTwoLibrariesNeedsOrigin(t *testing.T) {
 // library below the caller's own tenant: a script only the target holds is named with
 // ?origin=. A script the caller's own tenant holds runs in the target as before.
 func TestRunWorkflow_TargetedRunNeverSilentlyPicksALibraryBelowTheCaller(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	exec := f.finishedIn(t, rwChildTenant, f.executeIn(t, f.tech, rwChildTenant, "1.0.0", rwInputs("all")))
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
@@ -1042,7 +1025,6 @@ func TestRunWorkflow_TargetedRunNeverSilentlyPicksALibraryBelowTheCaller(t *test
 
 // Execute takes the content hash the client read: other content refuses the run.
 func TestRunWorkflow_ExecuteRefusesAnotherContentHash(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	read := f.state(t, "1.0.0").ContentHash
 	stale := f.executeReq(t, f.tech, f.name, "", ExecuteWorkflowRequest{Version: "1.0.0", Inputs: rwInputs("all"),
@@ -1061,7 +1043,6 @@ func TestRunWorkflow_ExecuteRefusesAnotherContentHash(t *testing.T) {
 // disabled keeps its publish standing. Deleting the account ends it
 // (TestManualRunAndTriggerFire_DeletedPublisherRefusesThePublication).
 func TestRunWorkflow_PublisherAccountStateIsNotRead(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	ctx := context.Background()
 	rec := postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{Username: "rw-root-publisher", RootScope: true})

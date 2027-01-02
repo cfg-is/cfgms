@@ -171,7 +171,6 @@ func (s *contendedSetUpRevocationWrites) CompareAndSwapSecret(ctx context.Contex
 // workflow:publish, or moved out of the workflow's tenant, all at once, leaves a
 // published version verifying.
 func TestPublication_SignerAccessChangeKeepsVerifying(t *testing.T) {
-	t.Parallel()
 	cases := map[string]func(*account){
 		"disabled":                func(a *account) { a.Disabled = true },
 		"workflow:publish lost":   func(a *account) { a.Permissions = nil },
@@ -194,7 +193,6 @@ func TestPublication_SignerAccessChangeKeepsVerifying(t *testing.T) {
 // live signer and a revocation of what the signer set up each stop a publication. A
 // revocation does not reach a publication whose ceremony began after it.
 func TestPublication_RefusedAfterPasskeyRemovedOrSetUpRevoked(t *testing.T) {
-	t.Parallel()
 	t.Run("passkey removed", func(t *testing.T) {
 		f := newPublishFixture(t)
 		published := f.publishedVersion(t, "1.0.0")
@@ -219,7 +217,6 @@ func TestPublication_RefusedAfterPasskeyRemovedOrSetUpRevoked(t *testing.T) {
 // moves forward (an earlier revocation leaves the later one and who made it), is never
 // listed or looked up as an account, and stays when the account is deleted.
 func TestSetUpRevocationRecord_ForwardOnlyNeverAnAccountOutlivesTheAccount(t *testing.T) {
-	t.Parallel()
 	srv := setupTestServer(t)
 	ctx := context.Background()
 	rec := postAccount(t, srv, testAdminPrincipal(), AccountRequest{Username: "rev-user", TenantID: "tenant-a"})
@@ -284,7 +281,6 @@ func TestSetUpRevocationRecord_ForwardOnlyNeverAnAccountOutlivesTheAccount(t *te
 // stored by one controller is read, from the shared durable store, by another controller
 // after the first has closed.
 func TestSetUpRevocationRecord_ReadByAnotherControllerAfterTheFirstCloses(t *testing.T) {
-	t.Parallel()
 	nodeA, nodeB := setupTwoNodeSharedStoreServers(t)
 	rec := postAccount(t, nodeA, testAdminPrincipal(), AccountRequest{Username: "restart-user", TenantID: "tenant-a"})
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
@@ -307,7 +303,6 @@ func TestSetUpRevocationRecord_ReadByAnotherControllerAfterTheFirstCloses(t *tes
 // answers publications_revoked and audits it with the stored time; a route without the
 // revoke choice stores nothing.
 func TestRevokeSetUp_EveryRouteStoresTheRecordFirst(t *testing.T) {
-	t.Parallel()
 	routes := []struct {
 		name, action string
 		auditTenant  string
@@ -386,7 +381,6 @@ func TestRevokeSetUp_EveryRouteStoresTheRecordFirst(t *testing.T) {
 // still revoked, publications_revoked is false and the revocation is incomplete, in the
 // response and in the audit.
 func TestRevokeSetUp_RecordWriteFailure(t *testing.T) {
-	t.Parallel()
 	f := newSetUpFixture(t)
 	f.server.secretStore = &failSetUpRevocationWrites{SecretStore: f.server.secretStore}
 	admin := testAdminPrincipal()
@@ -416,7 +410,6 @@ func TestRevokeSetUp_RecordWriteFailure(t *testing.T) {
 // revocation of what the publisher set up refuses the next fire with
 // version_not_verified, without stopping the trigger (it is not the publisher's).
 func TestTriggerFire_PublisherAccessChangeKeepsTheVersionVerified(t *testing.T) {
-	t.Parallel()
 	routes := map[string]func(t *testing.T, f *triggerFireFixture){
 		"POST revoke-set-up": func(t *testing.T, f *triggerFireFixture) { revokeSetUpOf(t, f.server, f.pub.username) },
 		"PUT account": func(t *testing.T, f *triggerFireFixture) {
@@ -458,7 +451,6 @@ func TestTriggerFire_PublisherAccessChangeKeepsTheVersionVerified(t *testing.T) 
 // any step, and so does a set-up revocation record that cannot be read. The same person
 // publishing the version again after the skew allowance makes it runnable again.
 func TestScriptRunNow_PublisherAccessChangeKeepsTheVersionRunnable(t *testing.T) {
-	t.Parallel()
 	f := newRunWorkflowFixture(t)
 	ctx := context.Background()
 	publisherID := testAccountID(t, f.srv, f.f.username)
@@ -517,7 +509,6 @@ func TestScriptRunNow_PublisherAccessChangeKeepsTheVersionRunnable(t *testing.T)
 // publisher is disabled and without workflow:publish, and is refused after a revocation
 // of what the publisher set up; nothing more starts.
 func TestAutomationWorkflowRun_PublisherAccessChangeKeepsThePublication(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	wa, err := NewWebAuthnFromConfig(tvRPID, tvRPID, []string{tvOrigin})
 	require.NoError(t, err)
@@ -547,7 +538,6 @@ func TestAutomationWorkflowRun_PublisherAccessChangeKeepsThePublication(t *testi
 // revocation": the publication is refused, and the record is not overwritten. Only the
 // store's not-found answer means there is no record.
 func TestSetUpRevocationRecord_UnreadableRecordRefusesThePublication(t *testing.T) {
-	t.Parallel()
 	f := newPublishFixture(t)
 	published := f.publishedVersion(t, "1.0.0")
 	id := testAccountID(t, f.server, f.username)
@@ -570,7 +560,6 @@ func TestSetUpRevocationRecord_UnreadableRecordRefusesThePublication(t *testing.
 // that names another account or is not a set-up revocation, refuses the publication;
 // a new revocation replaces a record whose time does not parse.
 func TestSetUpRevocationRecord_DamagedRecords(t *testing.T) {
-	t.Parallel()
 	f := newPublishFixture(t)
 	published := f.publishedVersion(t, "1.0.0")
 	id := testAccountID(t, f.server, f.username)
@@ -666,7 +655,6 @@ func TestPublication_PublishingAgainAfterTheRevocationVerifies(t *testing.T) {
 // TestRevokeSetUp_AuditCarriesTheStoredTime: when a later revocation is already stored,
 // a new one keeps it, and the response and audit carry the stored time.
 func TestRevokeSetUp_AuditCarriesTheStoredTime(t *testing.T) {
-	t.Parallel()
 	f := newSetUpFixture(t)
 	later := time.Now().UTC().Add(time.Hour).Truncate(time.Millisecond)
 	recordRevocation(t, f.server, f.alice.ID, "admin-later", later)
@@ -684,7 +672,6 @@ func TestRevokeSetUp_AuditCarriesTheStoredTime(t *testing.T) {
 // revoke_incomplete), the triggers are not revoked (the account was not deleted), and
 // the revocation is audited.
 func TestDeleteAccount_RevokeSetUpStoresTheRecordBeforeAnEarlyFailure(t *testing.T) {
-	t.Parallel()
 	failures := map[string]struct {
 		code string
 		fail func(t *testing.T, f *setUpFixture)
@@ -814,7 +801,6 @@ func (s *unreadableDeletedAccounts) GetSecret(ctx context.Context, ref string) (
 // an earlier release did), with the delete's revoke choice, or with a record that cannot
 // be read, it is refused.
 func TestPublication_DeletedSigner(t *testing.T) {
-	t.Parallel()
 	t.Run("deleted: keeps verifying", func(t *testing.T) {
 		f := newPublishFixture(t)
 		published := f.publishedVersion(t, "1.0.0")
@@ -889,7 +875,6 @@ func TestPublication_DeletedSigner(t *testing.T) {
 // deleted publisher set up, through POST /deleted-accounts/{id}/revoke-set-up, refuses
 // both. A publisher deleted with no deleted-account record leaves nothing that stands.
 func TestManualRunAndTriggerFire_DeletedPublisherKeepsThePublication(t *testing.T) {
-	t.Parallel()
 	t.Run("script run now", func(t *testing.T) {
 		f := newRunWorkflowFixture(t)
 		publisherID := testAccountID(t, f.srv, f.f.username)

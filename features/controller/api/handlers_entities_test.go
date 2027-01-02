@@ -84,7 +84,6 @@ func TestHandleQueryEntities_NoProvider_Returns503(t *testing.T) {
 }
 
 func TestHandleQueryEntities_EmptyResult(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:list"})
@@ -101,7 +100,6 @@ func TestHandleQueryEntities_EmptyResult(t *testing.T) {
 }
 
 func TestHandleQueryEntities_KindFilter(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:list"})
@@ -122,7 +120,6 @@ func TestHandleQueryEntities_KindFilter(t *testing.T) {
 }
 
 func TestHandleQueryEntities_RequiresAuth(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 
@@ -134,7 +131,6 @@ func TestHandleQueryEntities_RequiresAuth(t *testing.T) {
 }
 
 func TestHandleQueryEntities_InvalidPageSize(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:list"})
@@ -162,7 +158,6 @@ func TestHandleGetEntity_NoProvider_Returns503(t *testing.T) {
 }
 
 func TestHandleGetEntity_NotFound_Returns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -176,7 +171,6 @@ func TestHandleGetEntity_NotFound_Returns404(t *testing.T) {
 }
 
 func TestHandleGetEntity_Found_Returns200(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -202,7 +196,6 @@ func TestHandleGetEntity_Found_Returns200(t *testing.T) {
 // would serialize it as an empty object and callers could never learn which
 // entity a response describes.
 func TestHandleGetEntity_ResponseBody_EncodesEIDAsString(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -225,7 +218,6 @@ func TestHandleGetEntity_ResponseBody_EncodesEIDAsString(t *testing.T) {
 }
 
 func TestHandleGetEntity_InvalidEID_Returns400(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -243,7 +235,6 @@ func TestHandleGetEntity_InvalidEID_Returns400(t *testing.T) {
 // a request scoped to tenant-a for an entity owned by tenant-b must return 404,
 // not 403 (ADR-022 §7 non-disclosure requirement).
 func TestHandleGetEntity_CrossTenantReturns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 
@@ -278,7 +269,6 @@ func TestHandleGetEdges_NoProvider_Returns503(t *testing.T) {
 }
 
 func TestHandleGetEdges_ReturnsEmpty(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -337,7 +327,6 @@ func getEdgePage(t *testing.T, srv *Server, apiKey, from, query string) (*httpte
 }
 
 func TestHandleGetEdges_PagesThroughPageToken(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -370,7 +359,6 @@ func TestHandleGetEdges_PagesThroughPageToken(t *testing.T) {
 }
 
 func TestHandleGetEdges_DefaultPageSize(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -383,7 +371,6 @@ func TestHandleGetEdges_DefaultPageSize(t *testing.T) {
 }
 
 func TestHandleGetEdges_FullLastPageHasNoToken(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -404,7 +391,6 @@ func TestHandleGetEdges_FullLastPageHasNoToken(t *testing.T) {
 }
 
 func TestHandleGetEdges_BadParamsAre400(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -423,7 +409,6 @@ func TestHandleGetEdges_BadParamsAre400(t *testing.T) {
 // ---- /api/v1/entities/{eid}/neighborhood (GetNeighborhood) ----
 
 func TestHandleGetNeighborhood_InvalidDepth(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -437,7 +422,6 @@ func TestHandleGetNeighborhood_InvalidDepth(t *testing.T) {
 }
 
 func TestHandleGetNeighborhood_InvalidDirection(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -453,7 +437,6 @@ func TestHandleGetNeighborhood_InvalidDirection(t *testing.T) {
 // ---- /api/v1/entities/{eid}/history (GetHistory) ----
 
 func TestHandleGetHistory_MissingTimeRange(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -467,7 +450,6 @@ func TestHandleGetHistory_MissingTimeRange(t *testing.T) {
 }
 
 func TestHandleGetHistory_InvalidFromTime(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -481,7 +463,6 @@ func TestHandleGetHistory_InvalidFromTime(t *testing.T) {
 }
 
 func TestHandleGetHistory_ToBeforeFrom(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -496,7 +477,6 @@ func TestHandleGetHistory_ToBeforeFrom(t *testing.T) {
 }
 
 func TestHandleGetHistory_ValidRange_ReturnsEmpty(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -571,7 +551,6 @@ func getHistoryPage(t *testing.T, srv *Server, apiKey, eid, extra string) (*http
 }
 
 func TestHandleGetHistory_PagesThroughPageToken(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -606,7 +585,6 @@ func TestHandleGetHistory_PagesThroughPageToken(t *testing.T) {
 }
 
 func TestHandleGetHistory_DefaultPageSize(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -619,7 +597,6 @@ func TestHandleGetHistory_DefaultPageSize(t *testing.T) {
 }
 
 func TestHandleGetHistory_FullLastPageHasNoToken(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -632,7 +609,6 @@ func TestHandleGetHistory_FullLastPageHasNoToken(t *testing.T) {
 }
 
 func TestHandleGetHistory_BadParamsAre400AndLoadNothing(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	counting := &historyCountingProvider{egReadProvider: p}
 	srv := newEntityTestServer(t, counting)
@@ -652,7 +628,6 @@ func TestHandleGetHistory_BadParamsAre400AndLoadNothing(t *testing.T) {
 }
 
 func TestHandleGetHistory_PageTokenReplayedOnOtherEIDLeaksNothing(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -681,7 +656,6 @@ func TestHandleGetHistory_PageTokenReplayedOnOtherEIDLeaksNothing(t *testing.T) 
 }
 
 func TestHandleGetHistory_EntityNotFound_Returns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -696,7 +670,6 @@ func TestHandleGetHistory_EntityNotFound_Returns404(t *testing.T) {
 }
 
 func TestHandleGetHistory_CrossTenantReturns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 
@@ -728,7 +701,6 @@ func TestHandleGetNeighborhood_NoProvider_Returns503(t *testing.T) {
 }
 
 func TestHandleGetNeighborhood_EntityNotFound_Returns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -742,7 +714,6 @@ func TestHandleGetNeighborhood_EntityNotFound_Returns404(t *testing.T) {
 }
 
 func TestHandleGetNeighborhood_CrossTenantReturns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 
@@ -774,7 +745,6 @@ func TestHandleDiff_NoProvider_Returns503(t *testing.T) {
 }
 
 func TestHandleDiff_MissingTimeRange(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -788,7 +758,6 @@ func TestHandleDiff_MissingTimeRange(t *testing.T) {
 }
 
 func TestHandleDiff_EntityNotFound_Returns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -803,7 +772,6 @@ func TestHandleDiff_EntityNotFound_Returns404(t *testing.T) {
 }
 
 func TestHandleDiff_CrossTenantReturns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 
@@ -823,7 +791,6 @@ func TestHandleDiff_CrossTenantReturns404(t *testing.T) {
 // ---- /api/v1/entities/timeline (GetTimeline) ----
 
 func TestHandleGetTimeline_MissingEID(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:list"})
@@ -838,7 +805,6 @@ func TestHandleGetTimeline_MissingEID(t *testing.T) {
 }
 
 func TestHandleGetTimeline_InvalidEID(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:list"})
@@ -853,7 +819,6 @@ func TestHandleGetTimeline_InvalidEID(t *testing.T) {
 }
 
 func TestHandleGetTimeline_ValidRequest(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:list"})
@@ -873,7 +838,6 @@ func TestHandleGetTimeline_ValidRequest(t *testing.T) {
 }
 
 func TestHandleGetTimeline_CrossTenantReturns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 
@@ -897,7 +861,6 @@ func TestHandleGetTimeline_CrossTenantReturns404(t *testing.T) {
 // and a single unauthorized EID must fail the whole request without emitting any
 // events for the authorized ones.
 func TestHandleGetTimeline_MixedTenantEIDsReturns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 
@@ -923,7 +886,6 @@ func TestHandleGetTimeline_MixedTenantEIDsReturns404(t *testing.T) {
 // TestHandleGetTimeline_MultipleOwnedEIDsSucceeds proves the per-EID access check
 // does not break the legitimate multi-EID case it guards.
 func TestHandleGetTimeline_MultipleOwnedEIDsSucceeds(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	ctx := context.Background()
@@ -957,7 +919,6 @@ func TestHandleGetTimeline_MultipleOwnedEIDsSucceeds(t *testing.T) {
 // ---- /api/v1/entities/{eid}/drift (GetDriftState) ----
 
 func TestHandleGetDriftState_EntityNotFound_Returns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -971,7 +932,6 @@ func TestHandleGetDriftState_EntityNotFound_Returns404(t *testing.T) {
 }
 
 func TestHandleGetDriftState_NoDriftRecord_Returns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -988,7 +948,6 @@ func TestHandleGetDriftState_NoDriftRecord_Returns404(t *testing.T) {
 }
 
 func TestHandleGetDriftState_NoProvider_Returns503(t *testing.T) {
-	t.Parallel()
 	srv := setupTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
 
@@ -1001,7 +960,6 @@ func TestHandleGetDriftState_NoProvider_Returns503(t *testing.T) {
 }
 
 func TestHandleGetDriftState_CrossTenantReturns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 
@@ -1032,7 +990,6 @@ func TestHandleListDrifted_NoProvider_Returns503(t *testing.T) {
 }
 
 func TestHandleListDrifted_EmptyResult(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:list"})
@@ -1050,7 +1007,6 @@ func TestHandleListDrifted_EmptyResult(t *testing.T) {
 }
 
 func TestHandleListDrifted_LimitAndPageToken(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:list"})
@@ -1100,7 +1056,6 @@ func TestHandleListDrifted_LimitAndPageToken(t *testing.T) {
 }
 
 func TestHandleListDrifted_InvalidLifecycleStatus(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:list"})
@@ -1118,7 +1073,6 @@ func TestHandleListDrifted_InvalidLifecycleStatus(t *testing.T) {
 // TestHandleQueryEntities_TenantFiltering verifies that a scoped caller only sees
 // entities in their own tenant subtree (ADR-022 §7).
 func TestHandleQueryEntities_TenantFiltering(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 
@@ -1206,7 +1160,6 @@ func requireNoEntityRecord(t *testing.T, p *sqlite.SQLiteEntityGraphProvider, su
 }
 
 func TestHandleAssertEdge_NoWriteProvider_Returns503(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p) // write provider NOT set
 	apiKey := NewTestKey(t, srv, []string{"entity:write"})
@@ -1224,7 +1177,6 @@ func TestHandleAssertEdge_NoWriteProvider_Returns503(t *testing.T) {
 // TestHandleAssertEdge_HappyPath verifies that a valid POST asserts the edge and
 // makes it readable via GetEdges (AC-1).
 func TestHandleAssertEdge_HappyPath(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:write", "entity:read"})
@@ -1270,7 +1222,6 @@ func TestHandleAssertEdge_HappyPath(t *testing.T) {
 // field boundaries and names an endpoint subject that never passed the tenant
 // check.
 func TestHandleAssertEdge_RejectsDelimiterInEdgeType(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:write", "entity:read"})
@@ -1298,7 +1249,6 @@ func TestHandleAssertEdge_RejectsDelimiterInEdgeType(t *testing.T) {
 // subject parse as an EID, routing the observation to the entity projection where
 // the caller's payload becomes an entity index row.
 func TestHandleAssertEdge_RejectsUnknownEdgeType(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:write", "entity:read"})
@@ -1323,7 +1273,6 @@ func TestHandleAssertEdge_RejectsUnknownEdgeType(t *testing.T) {
 // TestHandleAssertEdge_AcceptsRelatedEscapeEdgeType verifies the open-subtype
 // escape of ADR-022 §2 still works through the taxonomy check.
 func TestHandleAssertEdge_AcceptsRelatedEscapeEdgeType(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:write", "entity:read"})
@@ -1343,7 +1292,6 @@ func TestHandleAssertEdge_AcceptsRelatedEscapeEdgeType(t *testing.T) {
 // authority name, so parsing alone does not make an EID safe to join into a
 // pipe-delimited subject.
 func TestHandleAssertEdge_RejectsDelimiterInEID(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:write", "entity:read"})
@@ -1371,7 +1319,6 @@ func TestHandleAssertEdge_RejectsDelimiterInEID(t *testing.T) {
 // attributes cannot carry the provider's trusted ingest metadata keys — tenant
 // provenance and the identity keys that drive entity collapse.
 func TestHandleAssertEdge_RejectsReservedAttributes(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 	apiKey := NewEphemeralTestKey(t, srv, []string{"entity:write", "entity:read"}, "tenant-a", 5*time.Minute)
@@ -1401,7 +1348,6 @@ func TestHandleAssertEdge_RejectsReservedAttributes(t *testing.T) {
 // TestHandleAssertEdge_AcceptsNonReservedAttributes verifies that ordinary edge
 // attributes still round-trip through the assertion path.
 func TestHandleAssertEdge_AcceptsNonReservedAttributes(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:write", "entity:read"})
@@ -1425,7 +1371,6 @@ func TestHandleAssertEdge_AcceptsNonReservedAttributes(t *testing.T) {
 
 // TestHandleAssertEdge_InvalidFromEID returns 400 with no partial write (AC-2).
 func TestHandleAssertEdge_InvalidFromEID_Returns400(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:write"})
@@ -1446,7 +1391,6 @@ func TestHandleAssertEdge_InvalidFromEID_Returns400(t *testing.T) {
 
 // TestHandleAssertEdge_InvalidToEID returns 400 with no partial write (AC-2).
 func TestHandleAssertEdge_InvalidToEID_Returns400(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:write"})
@@ -1470,7 +1414,6 @@ func TestHandleAssertEdge_InvalidToEID_Returns400(t *testing.T) {
 // TestHandleAssertEdge_FromEIDCrossTenantReturns404 verifies AC-3: cross-tenant
 // from_eid returns 404, not 403 (ADR-022 §7 non-disclosure requirement).
 func TestHandleAssertEdge_FromEIDCrossTenantReturns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 
@@ -1494,7 +1437,6 @@ func TestHandleAssertEdge_FromEIDCrossTenantReturns404(t *testing.T) {
 // TestHandleAssertEdge_ToEIDCrossTenantReturns404 verifies AC-3: cross-tenant
 // to_eid returns 404, not 403 (ADR-022 §7 non-disclosure requirement).
 func TestHandleAssertEdge_ToEIDCrossTenantReturns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 
@@ -1518,7 +1460,6 @@ func TestHandleAssertEdge_ToEIDCrossTenantReturns404(t *testing.T) {
 // TestHandleAssertEdge_RequiresPermission verifies AC-4: a key without entity:write
 // is rejected (AC-4).
 func TestHandleAssertEdge_RequiresPermission(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 
@@ -1567,7 +1508,6 @@ func TestHandleAssertEdge_RequiresAuth(t *testing.T) {
 // (Issue #3195) and cluster:drain-node et al. (Issue #3303). This test goes through
 // handleCreateAPIKey so that gap fails the suite.
 func TestHandleCreateAPIKey_AcceptsEntityWrite(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityRWTestServer(t, p)
 
@@ -1662,7 +1602,6 @@ func TestHandleGetDesiredState_NoProvider_Returns503(t *testing.T) {
 }
 
 func TestHandleGetDesiredState_EntityNotFound_Returns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -1676,7 +1615,6 @@ func TestHandleGetDesiredState_EntityNotFound_Returns404(t *testing.T) {
 }
 
 func TestHandleGetDesiredState_NoDesiredStateRecord_Returns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -1696,7 +1634,6 @@ func TestHandleGetDesiredState_NoDesiredStateRecord_Returns404(t *testing.T) {
 // a request scoped to tenant-a for an entity owned by tenant-b must return 404,
 // not 403 (ADR-022 §7 non-disclosure requirement).
 func TestHandleGetDesiredState_CrossTenantReturns404(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 
@@ -1718,7 +1655,6 @@ func TestHandleGetDesiredState_CrossTenantReturns404(t *testing.T) {
 }
 
 func TestHandleGetDesiredState_HappyPath_Returns200(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"})
@@ -1766,7 +1702,6 @@ func reportSameAsChain(t *testing.T, p *sqlite.SQLiteEntityGraphProvider, prefix
 }
 
 func TestHandleGetEntity_CollapseGroupTooLarge_Returns422(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	eids := reportSameAsChain(t, p, "cgtl", "test-tenant", eginterfaces.MaxCollapseGroupMembers+1)
@@ -1819,7 +1754,6 @@ func timelineCapURL(eids []string) string {
 }
 
 func TestHandleGetTimeline_EIDCountCap(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:list"})
@@ -1844,7 +1778,6 @@ func TestHandleGetTimeline_EIDCountCap(t *testing.T) {
 }
 
 func TestHandleGetTimeline_RowCapHeader(t *testing.T) {
-	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	srv := newEntityTestServer(t, p)
 	apiKey := NewTestKey(t, srv, []string{"entity:list"})
@@ -1889,7 +1822,6 @@ func TestHandleGetTimeline_RowCapHeader(t *testing.T) {
 // TestFilterReadableNeighborhood_KeepsTruncated: the filter builds a new
 // Neighborhood and must carry Truncated across for a boundary-subject caller.
 func TestFilterReadableNeighborhood_KeepsTruncated(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	rootEID, err := egtypes.ParseEID(rgRootEID)
 	require.NoError(t, err)
@@ -1909,7 +1841,6 @@ func TestFilterReadableNeighborhood_KeepsTruncated(t *testing.T) {
 // TestHandleAssertEdge_LimitsRejected asserts each bound on an operator edge
 // assertion returns 400 and stores nothing.
 func TestHandleAssertEdge_LimitsRejected(t *testing.T) {
-	t.Parallel()
 	nest := func(levels int) interface{} {
 		var v interface{} = "leaf"
 		for i := 0; i < levels; i++ {
@@ -1969,7 +1900,6 @@ func TestHandleAssertEdge_LimitsRejected(t *testing.T) {
 // TestFilterReadableTimelineEvents feeds the peer filter events shaped as the
 // sqlite and database providers emit them (edge_subject, from, to).
 func TestFilterReadableTimelineEvents(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	scope := f.server.tenantReadScope(asRootOperator(httptest.NewRequest(http.MethodGet, "/", nil), boundRootOperator("flt-op"), nil), "GET /api/v1/entities/timeline")
 	require.True(t, scope.boundarySubject())
@@ -2006,7 +1936,6 @@ func TestFilterReadableTimelineEvents(t *testing.T) {
 // TestHandleGetTimeline_PeerOwnerLookupErrorReturns500: an error resolving a
 // named peer's owner fails the request without returning the event.
 func TestHandleGetTimeline_PeerOwnerLookupErrorReturns500(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	closed := newTestEntityGraphProvider(t)
 	require.NoError(t, closed.Close())

@@ -151,7 +151,6 @@ func (s *accountPersistFailingSecretStore) CompareAndSwapSecret(ctx context.Cont
 // ---- cancel -------------------------------------------------------------------------
 
 func TestCancelCredentialRequest_Success(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	fx := lodgeAndApprove(t, server, "cancel-tenant", "cancel-owner", ApproveCredentialRequestBody{})
 
@@ -176,7 +175,6 @@ func TestCancelCredentialRequest_RefusesPending(t *testing.T) {
 }
 
 func TestCancelCredentialRequest_RefusesAlreadyCollected(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "cancel-collected-tenant", "cancel-collected-owner", ApproveCredentialRequestBody{})
 	collectRec := collectCredentialRequest(t, server, fx.requestID, fx.collectSecret)
@@ -217,7 +215,6 @@ func TestCancelCredentialRequest_OutOfTenantScope_NotFound(t *testing.T) {
 // cancelling an approved request, a subsequent collect call presenting the correct
 // collect secret is rejected and never mints a certificate.
 func TestCancelCredentialRequest_ThenCollectNeverMints(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "cancel-then-collect-tenant", "cancel-then-collect-owner", ApproveCredentialRequestBody{})
 
@@ -316,7 +313,6 @@ func TestRevokeOrphanedCredential_SucceedsOnNonAuthoritativeNode(t *testing.T) {
 // shape every OSS single-controller install runs) must still reach the same containment
 // logic unchanged.
 func TestCancelCredentialRequest_SucceedsOnAuthoritativeNode(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	server.haManager = newAuthoritativeHAManager(t)
 	fx := lodgeAndApprove(t, server, "cancel-auth-tenant", "cancel-auth-owner", ApproveCredentialRequestBody{})
@@ -351,7 +347,6 @@ func TestRevokeByEnrolmentToken_OutOfTenantScope_NotFound(t *testing.T) {
 // the API reports an empty result set (200, zero results) rather than an error — a
 // legitimate state at the API layer. Enforcing "zero-match fails fast" is the CLI's job.
 func TestRevokeByEnrolmentToken_NoLodgedRequests(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	tok := mintTestEnrolmentToken(t, server, "revoke-token-empty-tenant")
 
@@ -390,7 +385,6 @@ func TestRevokeByEnrolmentToken_BlocksPendingRequest(t *testing.T) {
 // branch: approval records a decision but mints nothing, so blocking it (not revoking a
 // certificate) is what makes containment complete.
 func TestRevokeByEnrolmentToken_BlocksApprovedRequest(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "revoke-token-approved-tenant", "revoke-token-approved-owner", ApproveCredentialRequestBody{})
 
@@ -419,7 +413,6 @@ func TestRevokeByEnrolmentToken_BlocksApprovedRequest(t *testing.T) {
 // TestRevokeByEnrolmentToken_RevokesCollectedCertificate covers the collected branch:
 // revoke the certificate, then remove the account binding.
 func TestRevokeByEnrolmentToken_RevokesCollectedCertificate(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "revoke-token-collected-tenant", "revoke-token-collected-owner", ApproveCredentialRequestBody{})
 	collectRec := collectCredentialRequest(t, server, fx.requestID, fx.collectSecret)
@@ -476,7 +469,6 @@ func TestRevokeByEnrolmentToken_AlreadyDeniedReportsAlreadyContained(t *testing.
 // certManager.IsRevoked(serial) true with the binding still present — never a live
 // unbound certificate.
 func TestRevokeByEnrolmentToken_RevokeThenUnbindOrdering(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "revoke-token-ordering-tenant", "revoke-token-ordering-owner", ApproveCredentialRequestBody{})
 	collectRec := collectCredentialRequest(t, server, fx.requestID, fx.collectSecret)
@@ -535,7 +527,6 @@ func TestRevokeByEnrolmentToken_RevokeThenUnbindOrdering(t *testing.T) {
 // flow — a bootstrap bundle certificate and a steward certificate must remain
 // unrevoked by a revoke-by-token run.
 func TestRevokeByEnrolmentToken_NeverTouchesCertsOutsideEnrolmentFlow(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	bootstrap := signTestCertificateOutsideEnrolmentFlow(t, server, "bootstrap-bundle-admin")
 	steward := signTestCertificateOutsideEnrolmentFlow(t, server, "steward-outside-flow-host")
@@ -565,7 +556,6 @@ func TestRevokeByEnrolmentToken_NeverTouchesCertsOutsideEnrolmentFlow(t *testing
 // ---- orphaned certificates ----------------------------------------------------------
 
 func TestListOrphanedCredentials_FindsOrphan(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := collectThenOrphan(t, server, "list-orphan-tenant", "list-orphan-owner", ApproveCredentialRequestBody{})
 
@@ -585,7 +575,6 @@ func TestListOrphanedCredentials_FindsOrphan(t *testing.T) {
 }
 
 func TestListOrphanedCredentials_ExcludesBoundCertificate(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "list-bound-tenant", "list-bound-owner", ApproveCredentialRequestBody{})
 	collectRec := collectCredentialRequest(t, server, fx.requestID, fx.collectSecret)
@@ -601,7 +590,6 @@ func TestListOrphanedCredentials_ExcludesBoundCertificate(t *testing.T) {
 }
 
 func TestListOrphanedCredentials_TenantScoped(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	collectThenOrphan(t, server, "list-scope-tenant-a", "list-scope-owner-a", ApproveCredentialRequestBody{})
 
@@ -615,7 +603,6 @@ func TestListOrphanedCredentials_TenantScoped(t *testing.T) {
 }
 
 func TestRevokeOrphanedCredential_Success(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := collectThenOrphan(t, server, "revoke-orphan-tenant", "revoke-orphan-owner", ApproveCredentialRequestBody{})
 	revokedBefore, err := server.certManager.IsRevoked(fx.serial)
@@ -639,7 +626,6 @@ func TestRevokeOrphanedCredential_Success(t *testing.T) {
 }
 
 func TestRevokeOrphanedCredential_RefusesBoundCertificate(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "revoke-orphan-bound-tenant", "revoke-orphan-bound-owner", ApproveCredentialRequestBody{})
 	collectRec := collectCredentialRequest(t, server, fx.requestID, fx.collectSecret)
@@ -661,7 +647,6 @@ func TestRevokeOrphanedCredential_UnknownSerial_NotFound(t *testing.T) {
 }
 
 func TestRevokeOrphanedCredential_AlreadyRevoked_Conflict(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := collectThenOrphan(t, server, "revoke-orphan-twice-tenant", "revoke-orphan-twice-owner", ApproveCredentialRequestBody{})
 
@@ -676,7 +661,6 @@ func TestRevokeOrphanedCredential_AlreadyRevoked_Conflict(t *testing.T) {
 // ---- audit ----------------------------------------------------------------------------
 
 func TestCancelCredentialRequest_EmitsAudit(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	fx := lodgeAndApprove(t, server, "cancel-audit-tenant", "cancel-audit-owner", ApproveCredentialRequestBody{})
 
@@ -691,7 +675,6 @@ func TestCancelCredentialRequest_EmitsAudit(t *testing.T) {
 }
 
 func TestRevokeOrphanedCredential_EmitsAudit(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := collectThenOrphan(t, server, "revoke-orphan-audit-tenant", "revoke-orphan-audit-owner", ApproveCredentialRequestBody{})
 

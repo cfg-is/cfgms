@@ -42,7 +42,8 @@ func newTestStewardBinaryApprovalStore(t *testing.T) (*StewardBinaryApprovalStor
 // wireTestStewardBinaryApprovalStore gives srv a durable approval store.
 func wireTestStewardBinaryApprovalStore(t *testing.T, srv *Server) *StewardBinaryApprovalStore {
 	t.Helper()
-	st, _ := newTestStewardBinaryApprovalStore(t)
+	st, err := NewStewardBinaryApprovalStore(storageOf(t, srv).GetConfigStore())
+	require.NoError(t, err)
 	srv.SetStewardBinaryApprovalStore(st)
 	return st
 }
@@ -194,7 +195,6 @@ func TestApprovalStoreFailsClosedWhenUnset(t *testing.T) {
 // approval namespace: steward_binary_approval_store.go is the only file that names
 // it, no registered route addresses it, and the store writes to it.
 func TestStewardBinaryApprovalNamespace_OnlyStoreWrites(t *testing.T) {
-	t.Parallel()
 	srv := setupTestServer(t)
 	var routes []string
 	require.NoError(t, srv.router.Walk(func(r *mux.Route, _ *mux.Router, _ []*mux.Route) error {

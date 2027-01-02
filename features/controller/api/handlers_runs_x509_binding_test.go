@@ -92,7 +92,6 @@ func dispatchAudits(t *testing.T, server *Server) []*business.AuditEntry {
 // principal A is refused with the generic error and a denied audit record naming B and the
 // certificate serial; the same request authenticated as A is accepted.
 func TestPostRunCommand_X509CertificateBoundToAnotherPrincipalRefused(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "test-tenant"}}
 	server, _, queue := setupRunServer(t, stewards)
 	principalA, principalB := bindingPrincipal("acct-a"), bindingPrincipal("acct-b")
@@ -145,7 +144,6 @@ func TestPostRunCommand_X509CertificateAcceptedFromAnotherSessionOfSameAccount(t
 // [REQUIRED TEST] the owning account was disabled, or lost operator-payload:sign, after
 // issuance: the certificate is refused on the next request.
 func TestPostRunCommand_X509OwnerDisabledOrLostGrantRefused(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "test-tenant"}}
 
 	for name, mutate := range map[string]func(*account){
@@ -180,7 +178,6 @@ func TestPostRunCommand_X509OwnerDisabledOrLostGrantRefused(t *testing.T) {
 // [REQUIRED TEST] a payload-signing certificate with no account binding is refused, and so is a
 // principal that is not account-bound even when it presents a certificate bound to its ID.
 func TestPostRunCommand_X509UnboundCertificateAndAccountlessPrincipalRefused(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "test-tenant"}}
 	server, _, queue := setupRunServer(t, stewards)
 	p := bindingPrincipal("acct-owner")
@@ -208,7 +205,6 @@ func TestPostRunCommand_X509UnboundCertificateAndAccountlessPrincipalRefused(t *
 // [REQUIRED TEST] an X.509 verification failure body carries no certificate, chain or
 // revocation detail, whatever the cause.
 func TestPostRunCommand_X509FailureBodyCarriesNoDetail(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "test-tenant"}}
 	server, _, _ := setupRunServer(t, stewards)
 	p := bindingPrincipal("acct-owner")
@@ -253,7 +249,6 @@ func TestPostRunCommand_X509FailureBodyCarriesNoDetail(t *testing.T) {
 
 // A successful dispatch records both the dispatching principal and the signing certificate serial.
 func TestPostRunCommand_X509SuccessAuditNamesPrincipalAndSerial(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "test-tenant"}}
 	server, _, _ := setupRunServer(t, stewards)
 	p := bindingPrincipal("acct-owner")

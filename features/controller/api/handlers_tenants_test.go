@@ -169,7 +169,6 @@ func TestHandleCreateTenant_ScopedStrongSession_ForeignParentDenied(t *testing.T
 // omitted parent_id (which would create a new root-level tenant), and the two positive
 // cases that must keep working — the caller's own tenant and a genuine descendant of it.
 func TestHandleCreateTenant_ScopeGuard(t *testing.T) {
-	t.Parallel()
 	createAs := func(t *testing.T, server *Server, principal *Principal, body map[string]string) *httptest.ResponseRecorder {
 		t.Helper()
 		raw, err := json.Marshal(body)
@@ -350,7 +349,6 @@ func TestHandleCreateTenant_ScopeGuard(t *testing.T) {
 // placing one inside an MSP subtree needs an active crossing, and an omitted parent_id
 // (a sibling of "root", outside its boundary entirely) is refused.
 func TestHandleCreateTenant_RootScopedCaller(t *testing.T) {
-	t.Parallel()
 	setup := func(t *testing.T) (*Server, context.Context) {
 		t.Helper()
 		server := setupCrossingTestServer(t)
@@ -403,7 +401,6 @@ func TestHandleCreateTenant_RootScopedCaller(t *testing.T) {
 }
 
 func TestHandleGetTenant_Exists(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 
 	// Use an unscoped admin request so the caller can read any tenant.
@@ -814,7 +811,6 @@ func TestHandleRestoreTenant_MissingTenantID(t *testing.T) {
 // handler's GetTenant has already succeeded, so the 500 is attributable to the
 // RestoreTenant call rather than to the lookup above it.
 func TestHandleRestoreTenant_RestoreFailure_Returns500(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	ctx := context.Background()
 
@@ -840,7 +836,6 @@ func TestHandleRestoreTenant_RestoreFailure_Returns500(t *testing.T) {
 // boundary check. Restoring a tenant lifts a containment, so — like suspend — it must
 // refuse a caller outside the target's subtree even on a path that skips the middleware.
 func TestHandleRestoreTenant_ScopeGuard(t *testing.T) {
-	t.Parallel()
 	restoreAs := func(t *testing.T, server *Server, principal *Principal, targetID string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/"+targetID+"/restore", nil)
@@ -1353,7 +1348,6 @@ func TestHandleListTenants_UnrelatedFlatTenant_NotVisible(t *testing.T) {
 // TestAuthorizeRootScopedCaller_DeniedRealDescendantWithoutCrossing in
 // handlers_tenant_crossing_test.go.
 func TestHandleListTenants_RootScopedCallerDeniedRealDescendantWithoutCrossing(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	ctx := context.Background()
 	err := ensureTestRootTenant(ctx, server.tenantManager)
@@ -1895,7 +1889,6 @@ func (s *echoingUpdateTenantStore) UpdateTenant(_ context.Context, td *business.
 // to the Error log. Without sanitization a request body carrying CR/LF forges whole log
 // lines in the controller log.
 func TestHandleUpdateTenant_BackendError_LogValueSanitized(t *testing.T) {
-	t.Parallel()
 	// The payload passes the request-validation middleware's safe_text charset — whose
 	// regexp allows \s, and therefore CR and LF — so this is reachable over the wire by
 	// any caller holding tenant:update, not a hypothetical.
@@ -1976,7 +1969,6 @@ func TestHandleUpdateTenant_BackendError_LogValueSanitized(t *testing.T) {
 // Manager.UpdateTenant explicitly skips ParentID updates ("ParentID cannot be changed
 // after creation to maintain hierarchy integrity"), so the handler inherits this contract.
 func TestHandleUpdateTenant_ParentIDIgnored(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 
 	ctx := context.Background()
@@ -2134,7 +2126,6 @@ func seedDeviceCountTenants(t *testing.T, server *Server) business.StewardStore 
 }
 
 func TestHandleListTenants_DeviceCount_CountingRule(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	st := seedDeviceCountTenants(t, server)
 

@@ -203,7 +203,6 @@ func TestHandleUpdateAccount_NoActor_Returns401(t *testing.T) {
 }
 
 func TestHandleDeleteAccount_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	const username = "b1-deleted"
 	require.Equal(t, http.StatusCreated, postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: username, TenantID: "tenant-a"}).Code)
@@ -269,7 +268,6 @@ func boundCertSerials(t *testing.T, server *Server, username string) []string {
 }
 
 func TestHandleBindCert_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	serial := provisionTestClientCert(t, certMgr, "alice-b1-bind")
@@ -292,7 +290,6 @@ func TestHandleBindCert_NoActor_Returns401(t *testing.T) {
 }
 
 func TestHandleRevokeCertBinding_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	serial := provisionTestClientCert(t, certMgr, "alice-b1-revoke")
@@ -319,7 +316,6 @@ func TestHandleRevokeCertBinding_NoActor_Returns401(t *testing.T) {
 }
 
 func TestHandleRotateCert_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	oldSerial := provisionTestClientCert(t, certMgr, "alice-b1-old")
@@ -393,7 +389,6 @@ func TestHandlePutLibraryMode_NoActor_Returns401(t *testing.T) {
 // ---- automation run begin -------------------------------------------------------------
 
 func TestHandleAutomationRunBegin_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	begin := func(tenantID string, p *Principal) *httptest.ResponseRecorder {
 		raw, err := json.Marshal(AutomationRunBeginRequest{TenantID: tenantID, EventRef: "evt-b1", EventSource: "psa-a"})
@@ -421,7 +416,6 @@ func TestHandleAutomationRunBegin_NoActor_Returns401(t *testing.T) {
 // ---- credential containment -----------------------------------------------------------
 
 func TestHandleRevokeCredentialsByEnrolmentToken_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	tok := mintTestEnrolmentToken(t, server, "b1-revoke-token-tenant")
 	lodgeRec := lodgeCredentialRequest(t, server, tok.Token, LodgeCredentialRequestBody{CSRPEM: generateTestCSR(t, "b1-revoke-token-device")})
@@ -451,7 +445,6 @@ func TestHandleRevokeCredentialsByEnrolmentToken_NoActor_Returns401(t *testing.T
 }
 
 func TestHandleCancelCredentialRequest_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	fx := lodgeAndApprove(t, server, "b1-cancel-tenant", "b1-cancel-owner", ApproveCredentialRequestBody{})
 	cancel := func(p *Principal) *httptest.ResponseRecorder {
@@ -478,7 +471,6 @@ func TestHandleCancelCredentialRequest_NoActor_Returns401(t *testing.T) {
 }
 
 func TestHandleRevokeOrphanedCredential_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := collectThenOrphan(t, server, "b1-orphan-tenant", "b1-orphan-owner", ApproveCredentialRequestBody{})
 	revoke := func(p *Principal) *httptest.ResponseRecorder {
@@ -523,7 +515,6 @@ func withPeerCertificate(req *http.Request, cert *x509.Certificate) *http.Reques
 // a missing principal or an empty ID is refused first, as AUTHENTICATION_REQUIRED, before
 // any lookup, because the renewed binding records the principal ID as its actor.
 func TestHandleRenewCredential_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "b1-renew-tenant", "b1-renew-owner", ApproveCredentialRequestBody{}, nil)
 	presented := withNotAfter(fx.oldCert, time.Now().UTC().Add(10*24*time.Hour))

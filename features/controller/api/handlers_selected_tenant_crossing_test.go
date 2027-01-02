@@ -502,7 +502,6 @@ func selectedTriggerRoute(t *testing.T) selectedTenantRoute {
 // row also sends the same request as a certificate root principal, which the route
 // admits, so a 404 cannot come from anything but the selected-tenant check.
 func TestSelectedTenant_UnmarkedRootPrincipal_Refused(t *testing.T) {
-	t.Parallel()
 	routes := []struct {
 		name string
 		make func(t *testing.T) selectedTenantRoute

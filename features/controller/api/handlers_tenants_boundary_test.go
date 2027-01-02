@@ -83,7 +83,6 @@ func sortedKeys(m map[string]any) []string {
 }
 
 func TestHandleListTenants_RootScoped_WalledOffMSPsAreBoundaryRows(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBoundaryTree(t, server)
 
@@ -115,7 +114,6 @@ func TestHandleListTenants_RootScoped_WalledOffMSPsAreBoundaryRows(t *testing.T)
 }
 
 func TestHandleListTenants_RootScoped_NoClientBytesLeak(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	label := seedBoundaryTree(t, server)
 	require.NotEmpty(t, label)
@@ -156,7 +154,6 @@ func assertNoClientBytes(t *testing.T, body, label string) {
 }
 
 func TestHandleListTenants_RootScoped_GrantYieldsOneFullRow(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBoundaryTree(t, server)
 	caller := rootScopedPrincipal("root-op-boundary-3")
@@ -179,7 +176,6 @@ func TestHandleListTenants_RootScoped_GrantYieldsOneFullRow(t *testing.T) {
 }
 
 func TestHandleListTenants_MSPAdmin_NoBoundaryRows(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBoundaryTree(t, server)
 
@@ -196,7 +192,6 @@ func TestHandleListTenants_MSPAdmin_NoBoundaryRows(t *testing.T) {
 }
 
 func TestHandleGetTenant_BoundaryRowMSP_StillReturnsChallenge(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBoundaryTree(t, server)
 	caller := rootScopedPrincipal("root-op-boundary-4")

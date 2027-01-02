@@ -160,7 +160,6 @@ func (s *otherNodeStore) GetRole(ctx context.Context, id string) (*common.Role, 
 }
 
 func TestRoleQuerySetChange_ComparesWithTheStore(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	createTestTenant(t, server, "tenant-a", "")
 	storage, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/rbac.db")
@@ -311,7 +310,6 @@ func TestQuerySetChanges_NeedAPerson(t *testing.T) {
 // The same through the real relay path, where a listed permission skips the assurance
 // floor and the tap.
 func TestRelayRun_CannotCreateAQuerySet(t *testing.T) {
-	t.Parallel()
 	env := newRelayScopeEnv(t)
 	env.grant(t, "dev-a", "msp-a", "exec-sets", []string{"rbac:create-query-set", "rbac:list-query-sets"})
 	root := &business.QuerySet{ID: "root-set", TenantID: testRootTenantID, Name: "of the root", Version: 1}
@@ -384,7 +382,6 @@ func assertGetMatchesList(t *testing.T, server *Server, as func(id string) *http
 }
 
 func TestGetQuerySet_ShowsWhatTheListShows(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	createTestTenant(t, server, "msp", "")
 	createTestTenant(t, server, "client", "msp")

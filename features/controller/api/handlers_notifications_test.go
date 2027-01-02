@@ -225,7 +225,6 @@ func TestEmail_NotConfigured_ReportsFalseAndNilAccessor(t *testing.T) {
 }
 
 func TestEmail_CredentialStoredOnlyInSecretStore_ThenTestSendDelivers(t *testing.T) {
-	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := newEmailTestServer(t, smtp)
 	require.Nil(t, server.platformEmailNotifier(), "no credential yet, so no notifier")
@@ -278,7 +277,6 @@ func TestEmail_CredentialStoredOnlyInSecretStore_ThenTestSendDelivers(t *testing
 }
 
 func TestEmail_TestSend_WrongPassword_SanitizedFailure(t *testing.T) {
-	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := newEmailTestServer(t, smtp)
 	const wrong = "Wrong-pw-Xk3-do-not-leak"
@@ -296,7 +294,6 @@ func TestEmail_TestSend_WrongPassword_SanitizedFailure(t *testing.T) {
 }
 
 func TestEmail_TestSend_RequestRecipientRejected(t *testing.T) {
-	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := newEmailTestServer(t, smtp)
 	rec := emailCall(t, server, emailStrongPrincipal(), ctxkeys.NewRootScope(), http.MethodPut, "/x", `{"password":"`+testSMTPPassword+`"}`, server.handlePutEmailCredential)
@@ -309,7 +306,6 @@ func TestEmail_TestSend_RequestRecipientRejected(t *testing.T) {
 }
 
 func TestEmail_TestSend_RequestSuppliedContentRejected(t *testing.T) {
-	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := newEmailTestServer(t, smtp)
 	rec := emailCall(t, server, emailStrongPrincipal(), ctxkeys.NewRootScope(), http.MethodPut, "/x", `{"password":"`+testSMTPPassword+`"}`, server.handlePutEmailCredential)
@@ -333,7 +329,6 @@ func TestEmail_TestSend_RequestSuppliedContentRejected(t *testing.T) {
 }
 
 func TestEmail_CredentialBodyBoundedAndRequired(t *testing.T) {
-	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := newEmailTestServer(t, smtp)
 	rec := emailCall(t, server, emailStrongPrincipal(), ctxkeys.NewRootScope(), http.MethodPut, "/x", `{"password":""}`, server.handlePutEmailCredential)
@@ -344,7 +339,6 @@ func TestEmail_CredentialBodyBoundedAndRequired(t *testing.T) {
 }
 
 func TestEmail_TenantScopedCallerRefusedOnAllEndpoints(t *testing.T) {
-	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := newEmailTestServer(t, smtp)
 	scope := ctxkeys.NewTenantScope("client-1")
@@ -355,7 +349,6 @@ func TestEmail_TenantScopedCallerRefusedOnAllEndpoints(t *testing.T) {
 }
 
 func TestEmail_RefusedWithoutPermissionOrBelowStrong(t *testing.T) {
-	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := newEmailTestServer(t, smtp)
 	routes := []struct{ method, path, body string }{
@@ -382,7 +375,6 @@ func TestEmail_RefusedWithoutPermissionOrBelowStrong(t *testing.T) {
 }
 
 func TestEmail_StartupBuildsNotifierWhenCredentialAlreadyStored(t *testing.T) {
-	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := newEmailTestServer(t, smtp)
 	rec := emailCall(t, server, emailStrongPrincipal(), ctxkeys.NewRootScope(), http.MethodPut, "/x", `{"password":"`+testSMTPPassword+`"}`, server.handlePutEmailCredential)
@@ -402,7 +394,6 @@ func TestEmail_StartupBuildsNotifierWhenCredentialAlreadyStored(t *testing.T) {
 // valid body): the same request from an authenticated principal stores the credential,
 // and the stored secret names that principal as its creator.
 func TestEmail_PutCredential_NoActor_Returns401AndStoresNothing(t *testing.T) {
-	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := newEmailTestServer(t, smtp)
 

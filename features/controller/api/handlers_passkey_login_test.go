@@ -247,7 +247,6 @@ func TestCSRFDurable_SecondNodeAcceptsOriginalToken(t *testing.T) {
 }
 
 func TestCSRFDurable_StoreHoldsOnlyTheHash(t *testing.T) {
-	t.Parallel()
 	n := setupCSRFDurableNodes(t)
 	sessionTok, csrfTok := n.login(t)
 
@@ -259,7 +258,6 @@ func TestCSRFDurable_StoreHoldsOnlyTheHash(t *testing.T) {
 }
 
 func TestCSRFDurable_SecondNodeRefusesWrongOrMissingToken(t *testing.T) {
-	t.Parallel()
 	n := setupCSRFDurableNodes(t)
 	sessionTok, csrfTok := n.login(t)
 
@@ -319,7 +317,6 @@ func TestCSRFDurable_LogoutOnSecondNodeRevokesSession(t *testing.T) {
 // TestCSRFDurable_RevocationInvalidatesTokenOnEveryNode covers each revocation path other than logout (see LogoutOnSecondNode):
 // the durable CSRF token hash goes with the row and validates on no node afterwards.
 func TestCSRFDurable_RevocationInvalidatesTokenOnEveryNode(t *testing.T) {
-	t.Parallel()
 	revokers := map[string]func(t *testing.T, n *csrfDurableNodes, sessionID string){
 		"revoke by id": func(t *testing.T, n *csrfDurableNodes, id string) {
 			require.NoError(t, n.nodeB.webSessionManager.Revoke(context.Background(), id))

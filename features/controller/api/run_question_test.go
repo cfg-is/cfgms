@@ -21,6 +21,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
@@ -86,7 +87,6 @@ func storeSet(t *testing.T, server *Server, tenantID, id string, kinds ...string
 }
 
 func TestRunQuestion_TheSameAnswerAsForAPerson(t *testing.T) {
-	t.Parallel()
 	streams := newOsqueryStreams(t)
 	server, person := fqServer(t, fqDevice("same-a", asMSPA, "linux"), fqDevice("same-off", asMSPA, "linux"))
 	server.SetOsqueryDispatcher(streams.handler)
@@ -111,7 +111,6 @@ func TestRunQuestion_TheSameAnswerAsForAPerson(t *testing.T) {
 // A device whose stored DNA cannot be read may match the selector: the answer says that it
 // is left out, also when no other device matches.
 func TestRunQuestion_SaysWhichDevicesTheSelectorCouldNotDecide(t *testing.T) {
-	t.Parallel()
 	node, peer, dataDir := setupSelectionPeerNodes(t)
 	server, _ := fqServer(t)
 	createTestTenant(t, server, "client-1", asMSPA)
@@ -133,7 +132,6 @@ func TestRunQuestion_SaysWhichDevicesTheSelectorCouldNotDecide(t *testing.T) {
 
 // A device whose tags cannot be read has a note of its own, which names the tags.
 func TestRunQuestion_SaysThatTheTagsOfADeviceCannotBeRead(t *testing.T) {
-	t.Parallel()
 	server, _ := fqServer(t)
 	createTestTenant(t, server, "client-1", asMSPA)
 	server.fleetQuery = setupUnreadTagsNode(t).fleetQuery
@@ -149,7 +147,6 @@ func TestRunQuestion_SaysThatTheTagsOfADeviceCannotBeRead(t *testing.T) {
 }
 
 func TestRunQuestion_EachShippedSetWorks(t *testing.T) {
-	t.Parallel()
 	server, _ := fqServer(t, fqDevice("ship-a", asMSPA, "linux"))
 	fqStored(t, server, map[string]map[string]string{"ship-a": {"os": "linux"}}, nil)
 	for _, set := range stewardosquery.ShippedQuerySets() {
@@ -202,7 +199,6 @@ func TestRunQuestion_WhatIsNotAQuestion(t *testing.T) {
 }
 
 func TestRunQuestion_TheSetMustBeOneARoleOfTheTenantCouldName(t *testing.T) {
-	t.Parallel()
 	server, _ := fqServer(t, fqDevice("set-own", asMSPA, "linux"), fqDevice("set-client", qaClient, "linux"))
 	fqStored(t, server, nil, nil)
 	storeSet(t, server, asMSPB, "run-set-sibling", "os")
@@ -221,7 +217,6 @@ func TestRunQuestion_TheSetMustBeOneARoleOfTheTenantCouldName(t *testing.T) {
 }
 
 func TestRunQuestion_ASetChangedOnAnotherNodeCountsAtOnce(t *testing.T) {
-	t.Parallel()
 	nodeA := askerServer(t)
 	nodeB := secondNode(t, nodeA)
 	nodeB.fleetQuery = seededFleetQuery(fqDevice("ha-a", asMSPA, "linux"))
@@ -241,7 +236,6 @@ func TestRunQuestion_ASetChangedOnAnotherNodeCountsAtOnce(t *testing.T) {
 }
 
 func TestRunQuestion_StaysInItsOneTenant(t *testing.T) {
-	t.Parallel()
 	server, _ := fqServer(t, fqDevice("one-own", asMSPA, "linux"), fqDevice("one-client", qaClient, "linux"),
 		fqDevice("one-sibling", asMSPB, "linux"), fqDevice("one-root", testRootTenantID, "linux"))
 	fqStored(t, server, nil, nil)
@@ -274,7 +268,6 @@ func TestRunQuestion_StaysInItsOneTenant(t *testing.T) {
 }
 
 func TestRunQuestion_TheLimitOfAWorkflow(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t)
 	fqStored(t, server, nil, nil)
 	counters := pkgtesting.SetupTestRateCounterStore()
@@ -305,7 +298,6 @@ func TestRunQuestion_TheLimitOfAWorkflow(t *testing.T) {
 }
 
 func TestRunQuestion_TheAlarmNamesAWorkflow(t *testing.T) {
-	t.Parallel()
 	server, _ := fqServer(t)
 	fqStored(t, server, nil, nil)
 	smtp := newEmailTestSMTPServer(t)
@@ -340,7 +332,6 @@ func TestRunQuestion_TheAlarmNamesAWorkflow(t *testing.T) {
 }
 
 func TestRunQuestion_TheAuditRecord(t *testing.T) {
-	t.Parallel()
 	server, _ := fqServer(t, fqDevice("aud-a", asMSPA, "linux"))
 	fqStored(t, server, nil, nil)
 	run := runOf("wf-audit", "os")
@@ -379,7 +370,6 @@ func TestRunQuestion_NothingIsAskedWithoutAPlaceOrTheAuditRecord(t *testing.T) {
 }
 
 func TestRunQuestion_ACancelledContextEndsTheQuestion(t *testing.T) {
-	t.Parallel()
 	streams := newOsqueryStreams(t)
 	server, _ := fqServer(t, fqDevice("cancel-a", asMSPA, "linux"))
 	asked := make(chan struct{})
@@ -449,20 +439,19 @@ func TestRunQuestion_NeedsAnActiveTenant(t *testing.T) {
 func TestTenantGrants_TheLogNamesTheAsker(t *testing.T) {
 	server, person := fqServer(t)
 	reach := askerOf(t, server, person).reach
-	// The running server reads its logger, so the log is read on one that is not running.
-	logger := pkgtesting.NewMockLogger(true)
-	idle := &Server{logger: logger, tenantManager: server.tenantManager}
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	for asker, want := range map[*queryAsker]string{
 		{accountID: "wf-log", tenantID: asMSPA, reach: reach, workflow: true}: "workflow",
 		{accountID: "account-log", tenantID: asMSPA, reach: reach}:            "account",
 	} {
-		logger.Reset()
+		// The running server reads its logger, so the log is read on one that is not running.
+		logger := logging.NewCapturingLogger()
+		idle := &Server{logger: logger, tenantManager: server.tenantManager}
 		grants := idle.tenantGrants(ended, asker, []fleet.StewardResult{{TenantID: qaClient}})
 		assert.Equal(t, stewardosquery.Grant{}, grants[qaClient])
-		warnings := logger.GetLogs("warn")
-		require.Len(t, warnings, 1, want)
-		assert.Equal(t, []any{"asker_type", want, "asker_id", asker.accountID}, warnings[0].Data[:4])
+		require.Len(t, logger.WarnEntries, 1, want)
+		assert.Equal(t, want, logger.WarnEntries[0]["asker_type"])
+		assert.Equal(t, asker.accountID, logger.WarnEntries[0]["asker_id"])
 	}
 }

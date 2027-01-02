@@ -162,14 +162,12 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/accounts/test-user/certs/bind", "cert-binding:bind"},
 	{"POST", "/api/v1/accounts/test-user/certs/revoke/testserial", "cert-binding:revoke"},
 	{"POST", "/api/v1/accounts/test-user/certs/rotate/testserial", "cert-binding:rotate"},
-	// OSquery ad-hoc fleet query dispatch (Issue #3569) — catalog queries may reach sensitive
-	// host state; RequireUserPresence mirrors module:approve/module:reject.
-	{"POST", "/api/v1/osquery/query", "osquery:execute"},
-	// A question about the fleet, and a raw query (Issue #6542).
+	// A question about the fleet, and a raw query (Issue #3569, #6542) — a query may reach
+	// sensitive host state; RequireUserPresence mirrors module:approve/module:reject.
 	{"POST", "/api/v1/query", "osquery:execute"},
 	{"POST", "/api/v1/query/raw", "osquery:execute"},
-	// osquery:list-catalog (Issue #5449) is intentionally absent: a read of catalog ids and
-	// parameter schemas, mirroring enrolment-token:list.
+	// osquery:list-catalog (Issue #5449) is intentionally absent: a read of the names of
+	// what may be asked, mirroring enrolment-token:list.
 	// Strong-credential floor for script execution (Issue #3687) - a compromised or
 	// stolen API key can no longer dispatch/cancel scripts or command runs.
 	{"POST", "/api/v1/runs/command", "steward:execute-scripts"},
@@ -302,7 +300,6 @@ func allStrongAssurancePermissions() []string {
 //	(e) Each route accepts a Strong-assurance caller and reaches the handler —
 //	    verifying the assurance gate does not over-block legitimate mTLS admins.
 func TestF2_AssuranceGate_ParityWithPermissionRegistry(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	// The workflow routes only exist once a workflow handler is wired (Issue #4610).
 	server.SetWorkflowHandler(NewWorkflowHandler(nil, nil, trigger.NewControllerTriggerManager(nil, nil), logging.NewNoopLogger()))
@@ -618,7 +615,6 @@ func TestAssuranceGate_RelayPrincipal_Gets403(t *testing.T) {
 // to strong-assurance routes did not accidentally elevate routes that should remain
 // accessible to Machine-assurance API-key principals (e.g. GET /api/v1/stewards).
 func TestNonStrongRoute_RemainsReachableByAPIKey(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:list"})
 

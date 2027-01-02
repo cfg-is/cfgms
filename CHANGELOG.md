@@ -83,18 +83,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Windows device reports the state in force of its domain, private and public firewall
   profiles as DNA, in a new fragment `host:firewall` (Epic #6542). Each is `on`, `off` or
   `unknown`, also when group policy sets the state.
-- Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
-  open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
-  /api/v1/osquery/query` shows the rows. Before, no steward
-  opened the stream and every steward was `not_connected`. A steward runs one query at a time and at
+- Live queries reach the stewards (Epic #6542). A steward keeps a query stream
+  open, checks each query itself, runs it with the installed osquery bundle and answers. Before, no
+  steward opened the stream and no steward answered a live query. A steward runs one query at a time and at
   most 30 in a minute, and ends its stream after 120 requests in a minute. An answer over 5000 rows or
   4 MiB is cut and has the new outcome `partial` with a `reason`, and the summary has a `partial`
   count. The rows of all devices of one question share 32 MiB, 8 MiB for one device; what does not
   fit is left out and those devices are `partial`. A controller node answers at most 8 live questions
-  at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. A device whose certificate is revoked
-  loses its query stream, and a device in report-only mode has none. The catalog names the platforms of
-  each query; `installed_packages` exists only for Linux. The path was run with the real osquery on
-  Linux; Windows and macOS are built and unit-tested only.
+  at a time and refuses one more with 503 `QUERY_BUSY`. A device whose certificate is revoked
+  loses its query stream, and a device in report-only mode has none. The path was run with the real
+  osquery on Linux, and live fact kinds also on a Windows Server host; macOS is built and unit-tested only.
 - Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
   whether it allows raw queries: with such a set a person and an agent account alike may write
   one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
@@ -123,7 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and checks it for each device with the tables of its tenant; the audit record holds its text.
   `GET /api/v1/query/kinds` lists what the caller may ask, with the tables for raw queries.
   People and agent accounts only. `cfg query raw` and the **Raw query** choice on `/query` send
-  raw queries. `POST /api/v1/osquery/query` does not use the sets or the limit. `cfg query` and
+  raw queries. `cfg query` and
   `cfg query kinds` take the place of `cfg osquery query` and `cfg osquery catalog`: one table of
   all rows, the devices without a whole answer listed by outcome, and `--within <answer>` to ask
   only the devices that had rows. The web page `/query` takes the place of `/osquery` and narrows
@@ -143,8 +141,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   audit record, writes a warning to its log and mails the administrator contacts of the
   account's tenant with the email settings of the controller. The questions are not stopped.
 - A live question reaches a device that is connected to another controller node of a cluster
-  (Epic #6542). This holds for `POST /api/v1/query` with a live kind, `POST /api/v1/query/raw`
-  and `POST /api/v1/osquery/query`. It needs `internal_delivery_listen_addr` on every node.
+  (Epic #6542). This holds for `POST /api/v1/query` with a live kind and for
+  `POST /api/v1/query/raw`. It needs `internal_delivery_listen_addr` on every node.
   When the other node cannot be asked, the device has the outcome `failed` with that reason.
   The reason text of `not_reached` is now "no connection of the device for live questions was
   found".
@@ -418,6 +416,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each of the two sets, so the log directory can hold twice as many files. `GET
   /api/v1/stewards/{id}/logs` still finds steward entries in the files written before. After a
   return to an older version it does not find those written since; the files stay.
+- A steward reports Windows 11 by its own name, and the version of Windows with its update revision
+  (Epic #6542). With a steward of this version the DNA value `windows_caption` of a device with Windows 11 is for
+  example `Windows 11 Pro`; before, it was `Windows 10 Pro`. The edition and the names of Windows 10 and
+  Windows Server stay. `windows_version` is for example `10.0.26200.6584`; before, it was `10.0.26200`. When the
+  revision cannot be read, the version ends in the build and the steward logs which value it could not read.
+  **Action before you upgrade the stewards:** a selector compares the whole value, so
+  `dna.windows_caption:"Windows 10 Pro"` stops matching the devices with Windows 11, and
+  `dna.windows_version:10.0.26200` stops matching the devices with a revision. A device that a role no longer
+  matches does not get what the role holds. For a role with the old name, add a role with the new name of
+  Windows and the same content, and keep the old one as long as a device needs it. Roles apply in the order
+  of their own names, so give the new one a name that sorts beside the old one. Replace a term on
+  `windows_version` by one on the build, `dna.windows_build_number:26200`: the upgrade does not change that
+  value. Look for the two values in the other places that hold a selector too, such as the steps of workflows
+  and scripts that call `cfg`, and in scripts that ask `cfg query os` with a filter on `name` or `version`.
 - `logging.config.max_file_size` of the controller counts (Epic #7443). As a number in YAML it was
   ignored and a log file grew to 100 MB. **Action:** check that the value is the number of bytes you
   want: `max_files` files of that size are kept. The example configurations have 10 MB.
@@ -532,6 +544,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A change that a module monitor reports is normally sent within seconds. These sends and the
   sends of scheduled runs are together at most one a minute and 20 an hour; a run whose last send is 30
   minutes old is not held back.
+  After an event of a Hyper-V virtual machine the steward reads the machine again 5, 20 and 45 seconds
+  later, so a state on the way, such as `starting`, normally does not stay stored until the next run.
   Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
   steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
   `cpu_count` is the number of processors of the system, no longer of the steward's process.
@@ -726,6 +740,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes that is read from PostgreSQL passes the integrity check. The address of an entry is stored
   in one spelling: that of RFC 5952, IPv4 for an IPv4-mapped address, and without a zone. A text that
   is no address, or has a zone, is in the details as `ip_address_text`.
+  A text that is no address or has another spelling is in the new PostgreSQL column
+  `audit_entries.ip_address_text`, so an entry that `cfg migrate --provider storage` copies there keeps
+  the address that its checksum covers.
 - A Windows device without `wmic` collects its logical drives under the names of a device with
   `wmic` (`logical_drive_<letter>_*`), with the drive type and `logical_drive_count` (Issue #7424).
   The names `ps_drive_<letter>_*`, which held the size as the file system, are gone. On a device with
@@ -756,6 +773,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the steward does not match, but matches every term that is not on tags, the response names it in the
   header `X-Stewards-Undecided-Tags`, `cfg` prints a warning, the web UI shows a notice, a workflow
   script step lists it in `undecided_devices`, and the answer to a question of a run has a note.
+  A script step with a parameter that takes its value from the DNA path `tags` is refused when one of
+  its devices has unread tags, and nothing is queued, unless the run gives the value. It does not run
+  with the default of the parameter or with the tags of the DNA alone.
 - A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
   A steward that the node of the edit knew only from its durable record, for example because it is
   attached to another node, got the change only when it next fetched its configuration. A deregistered
@@ -994,7 +1014,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `greater` and `less` in a question about the fleet compare versions part by part (Epic #6542): 1.10
   is greater than 1.9, and 159.0.4402.78 is less than 160. They take only columns of numbers or
   versions. The answer, `cfg query` and the web page say for each device how many rows could not be
-  compared, for example a package version with letters.
+  compared, for example a package version with letters. In the kind `os` they also compare a version
+  with more text after its numbers, when the numbers decide: `13 (trixie)` is greater than `12`, and the
+  kernel `6.1.0-18-amd64` is less than `6.6`. A Windows version without the update revision, such as
+  `10.0.26200`, is not compared with a revision of the same build.
 - The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
   the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
@@ -1076,6 +1099,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is `500`, never an older answer.
 
 ### Removed
+
+- **Breaking:** `POST /api/v1/osquery/query`, `GET /api/v1/osquery/catalog` and the query catalog
+  are removed (Issue #6542). They did not use the query sets and the query limits of roles. Both
+  routes answer `404`. Ask with `POST /api/v1/query` or `POST /api/v1/query/raw`, and list what may
+  be asked with `GET /api/v1/query/kinds`. These need an account with a role. A script on a device
+  that listed `osquery:execute` or `osquery:list-catalog` could use the old routes; the new ones
+  refuse it with `403 SCRIPT_CANNOT_ASK`. An API key with `osquery:list-catalog` could read the
+  catalog; `GET /api/v1/query/kinds` refuses it with `403 CALLER_CANNOT_ASK`. An API key could not
+  run a catalog query, and on both `POST` routes it gets `403 INSUFFICIENT_PERMISSIONS`.
+  The audit action `osquery.query.dispatch` is not written any more; a question is recorded as
+  `fleet.question`.
 
 - The catalog query `file_info` is removed from the osquery catalog, the web page and the
   documents (Epic #6542). It read a path that the caller chose, which the review of the osquery

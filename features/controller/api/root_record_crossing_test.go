@@ -131,7 +131,6 @@ func TestTenantAccessForScope_RootCrossingBoundary(t *testing.T) {
 // caller must still be challenged for a client tenant's record, and let through
 // once it holds a crossing.
 func TestRootRecordRoutes_CrossingBoundary(t *testing.T) {
-	t.Parallel()
 	server, tokenStore := setupTestServerWithTokenStore(t)
 	server = seedRootTenant(t, wireCrossingStore(t, server))
 	ctx := context.Background()
