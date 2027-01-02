@@ -43,9 +43,11 @@ func (f *triggerFireFixture) executionTenant(t *testing.T, tenantID, id string) 
 	return exec.TenantID
 }
 
-// addClient creates an active client tenant under parent.
+// addClient creates an active client tenant under parent. Its ID must have the form that
+// assertNamesNoOtherClient looks for.
 func (f *triggerSetupFixture) addClient(t *testing.T, id, parent string) {
 	t.Helper()
+	require.Equal(t, id, fixtureClientID.FindString(id), "the ID of a client tenant of the fixture")
 	if _, err := f.server.tenantManager.CreateTenant(context.Background(), &tenant.TenantRequest{ID: id, ParentID: parent}); err != nil && !errors.Is(err, tenant.ErrTenantExists) {
 		require.NoError(t, err)
 	}
