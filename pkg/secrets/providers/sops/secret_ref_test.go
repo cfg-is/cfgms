@@ -182,6 +182,108 @@ func TestListSecrets_SkipsUndecryptableRecord(t *testing.T) {
 	assert.Error(t, err, "a direct read must still fail closed")
 }
 
+// TestListSecrets_IncludeUnreadable verifies that a listing which asks for them names the records
+// this store cannot decrypt or parse, and no more than that.
+func TestListSecrets_IncludeUnreadable(t *testing.T) {
+	dataRoot := filepath.Join(t.TempDir(), "data")
+	store := newTestSOPSStore(t, dataRoot, writeTestKey(t, t.TempDir()))
+	other := newTestSOPSStore(t, dataRoot, writeTestKey(t, t.TempDir()))
+	ctx := context.Background()
+	request := func(key string) *secretsif.SecretRequest {
+		return &secretsif.SecretRequest{Key: key, Value: "v", TenantID: "tenant-a", CreatedBy: "me", Metadata: map[string]string{"kind": "a"}}
+	}
+	require.NoError(t, store.StoreSecret(ctx, request("x-mine")))
+	require.NoError(t, other.StoreSecret(ctx, request("x-other-key")))
+	require.NoError(t, other.StoreSecret(ctx, request("y-other-prefix")))
+	_, entry, err := store.buildSecretEntry(request("x-no-json"))
+	require.NoError(t, err)
+	entry.Data, err = store.encrypt([]byte("no json"), "tenant-a", "x-no-json")
+	require.NoError(t, err)
+	require.NoError(t, store.configStore.StoreConfig(ctx, entry))
+
+	filter := &secretsif.SecretFilter{TenantID: "tenant-a", KeyPrefix: "x-", CreatedBy: "me", Metadata: map[string]string{"kind": "a"}}
+	list, err := store.ListSecrets(ctx, filter)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.False(t, list[0].Unreadable)
+
+	filter.IncludeUnreadable = true
+	list, err = store.ListSecrets(ctx, filter)
+	require.NoError(t, err)
+	byKey := map[string]*secretsif.SecretMetadata{}
+	for _, meta := range list {
+		byKey[meta.Key] = meta
+	}
+	require.Len(t, byKey, 3)
+	assert.Equal(t, "a", byKey["x-mine"].Metadata["kind"])
+	for _, key := range []string{"x-other-key", "x-no-json"} {
+		assert.Equal(t, &secretsif.SecretMetadata{Key: key, TenantID: "tenant-a", Version: 1, Unreadable: true}, byKey[key])
+	}
+}
+
+// conditionalConfigStore adapts the real flatfile ConfigStore to a backend with a conditional write
+// of its own (as the PostgreSQL backend has). It serves one caller at a time.
+type conditionalConfigStore struct {
+	cfgconfig.ConfigStore
+}
+
+func (s conditionalConfigStore) CompareAndSwapConfig(ctx context.Context, entry *cfgconfig.ConfigEntry, expected int64) (int64, bool, error) {
+	current, err := s.GetConfig(ctx, entry.Key)
+	if err != nil || current.Version != expected {
+		return 0, false, err
+	}
+	return expected + 1, true, s.StoreConfig(ctx, entry)
+}
+
+// TestCompareAndSwapSecret_ReplaceUnreadable verifies that the request replaces a record this store
+// cannot decrypt at the version a listing gave, and never one that it can.
+func TestCompareAndSwapSecret_ReplaceUnreadable(t *testing.T) {
+	t.Run("file lock", func(t *testing.T) { testReplaceUnreadable(t, false) })
+	t.Run("conditional write", func(t *testing.T) { testReplaceUnreadable(t, true) })
+}
+
+func testReplaceUnreadable(t *testing.T, conditional bool) {
+	t.Helper()
+	dataRoot := filepath.Join(t.TempDir(), "data")
+	store := newTestSOPSStore(t, dataRoot, writeTestKey(t, t.TempDir()))
+	other := newTestSOPSStore(t, dataRoot, writeTestKey(t, t.TempDir()))
+	ctx := context.Background()
+	if conditional {
+		store.conditionalStore = conditionalConfigStore{store.configStore}
+	}
+	const ref = "tenant-a/k1"
+	request := func(value string, replace bool) *secretsif.SecretRequest {
+		return &secretsif.SecretRequest{Key: "k1", Value: value, TenantID: "tenant-a", ReplaceUnreadable: replace}
+	}
+	swap := func(version int, req *secretsif.SecretRequest) (int, bool) {
+		t.Helper()
+		next, ok, err := store.CompareAndSwapSecret(ctx, ref, version, req)
+		require.NoError(t, err)
+		return next, ok
+	}
+	for _, version := range []int{0, 1} {
+		_, ok := swap(version, request("absent", true))
+		assert.False(t, ok, "nothing to replace")
+	}
+
+	require.NoError(t, store.StoreSecret(ctx, request("mine", true)))
+	_, ok := swap(1, request("no", true))
+	assert.False(t, ok, "a record that can be read stays")
+
+	require.NoError(t, other.StoreSecret(ctx, request("other", false)))
+	_, _, err := store.CompareAndSwapSecret(ctx, ref, 2, request("no", false))
+	require.Error(t, err, "without ReplaceUnreadable the record is not replaced")
+	_, ok = swap(1, request("no", true))
+	assert.False(t, ok, "another version")
+
+	next, ok := swap(2, request("new", true))
+	require.True(t, ok)
+	assert.Equal(t, 3, next)
+	got, err := store.GetSecret(ctx, ref)
+	require.NoError(t, err)
+	assert.Equal(t, "new", got.Value)
+}
+
 // TestListSecrets_KeyPrefixFiltersByName verifies a KeyPrefix listing, filtered by
 // record name before any decrypt, returns only the matching record across tenants.
 func TestListSecrets_KeyPrefixFiltersByName(t *testing.T) {

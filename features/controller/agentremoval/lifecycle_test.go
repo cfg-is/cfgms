@@ -20,7 +20,7 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
-const signAgain = "the device is not connected: sign the removal again when it is"
+const signAgain = "the command did not reach the device: sign the removal again while it is connected"
 
 func (f *fixture) actorsSeen() []agentremoval.Actor {
 	f.mu.Lock()

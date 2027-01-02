@@ -130,7 +130,7 @@ func (g *genericConfigState) AsMap() map[string]interface{} {
 }
 
 func (g *genericConfigState) ToYAML() ([]byte, error) {
-	return yaml.Marshal(g.data)
+	return modules.MarshalConfigYAML(g.data)
 }
 
 func (g *genericConfigState) FromYAML(data []byte) error {

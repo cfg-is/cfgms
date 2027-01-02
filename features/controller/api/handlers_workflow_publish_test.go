@@ -57,7 +57,8 @@ func newPublishFixture(t *testing.T) *publishFixture {
 	credID := []byte("publish-cred")
 	injectSignCredential(t, server, username, credID, pubKey, 0)
 
-	h, configStore := newTestWorkflowHandler(t)
+	configStore := storageOf(t, server).GetConfigStore()
+	h := newWorkflowHandlerOn(configStore)
 	server.workflowHandler = h
 	h.SetRunStartCheck(server.authorizeRunStart)
 	library, err := script.NewTenantScriptRepository(configStore)

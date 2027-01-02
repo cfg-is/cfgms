@@ -18,7 +18,8 @@ type StewardRemovalState string
 
 // The known states.
 const (
-	// StewardRemovalPending means the removal waits for the steward to connect.
+	// StewardRemovalPending means no command is known to have reached the steward. Reason
+	// says why, when that is known.
 	StewardRemovalPending StewardRemovalState = "pending"
 	// StewardRemovalSigning means the steward is locked: a person has to sign.
 	StewardRemovalSigning   StewardRemovalState = "waiting_signature"

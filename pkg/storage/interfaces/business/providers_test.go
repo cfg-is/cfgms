@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -828,6 +829,14 @@ func TestStewardStoreContract_LastRun(t *testing.T) {
 	t.Run("database", func(t *testing.T) { assertStewardRunRoundTrip(t, newContractDatabaseStewardStoreOrSkip(t)) })
 }
 
+var suffixCount atomic.Int64
+
+// uniqueSuffix returns a text that no other call returns. The clock alone is not enough:
+// two calls within one tick of it read the same time.
+func uniqueSuffix() string {
+	return fmt.Sprintf("%d-%d", time.Now().UnixNano(), suffixCount.Add(1))
+}
+
 // removalRequest returns a valid pending removal with every text field set.
 func removalRequest(id string) business.StewardRemoval {
 	at := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
@@ -841,7 +850,7 @@ func removalRequest(id string) business.StewardRemoval {
 func assertStewardRemovalRoundTrip(t *testing.T, store business.StewardStore) {
 	t.Helper()
 	ctx := context.Background()
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := uniqueSuffix()
 	tenant, id, device := "tenant-rm-"+suffix, "steward-rm-"+suffix, "dev-rm-"+suffix
 	require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, tenant, device)))
 	before, err := store.GetSteward(ctx, id)
@@ -940,7 +949,7 @@ func assertRemovalListed(t *testing.T, store business.StewardStore, id, device, 
 func assertStewardRemovalOneWriterWins(t *testing.T, store business.StewardStore) {
 	t.Helper()
 	ctx := context.Background()
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := uniqueSuffix()
 	id := "steward-rm-race-" + suffix
 	require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, "tenant-"+suffix, "dev-race-"+suffix)))
 
@@ -1014,7 +1023,7 @@ func assertStewardRemovalMove(t *testing.T, store business.StewardStore) {
 func storedRemoval(t *testing.T, store business.StewardStore, state business.StewardRemovalState, sent bool) (string, string, business.StewardRemoval) {
 	t.Helper()
 	ctx := context.Background()
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := uniqueSuffix()
 	id, tenant := "steward-rm-st-"+suffix, "tenant-from-"+suffix
 	record := contractStewardRec(id, tenant, "dev-st-"+suffix)
 	record.IdentityKeyPub = []byte("key-" + suffix)
@@ -1103,7 +1112,7 @@ func assertStewardRemovalRebind(t *testing.T, store business.StewardStore) {
 func assertStewardRemovalRegistration(t *testing.T, store business.StewardStore) {
 	t.Helper()
 	ctx := context.Background()
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := uniqueSuffix()
 	tenant, id, device := "tenant-rm-reg-"+suffix, "steward-rm-reg-"+suffix, "dev-rm-reg-"+suffix
 	imported := contractStewardRec(id, tenant, device)
 	removal := removalRequest("exec-imported")

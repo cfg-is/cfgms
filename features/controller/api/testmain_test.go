@@ -9,6 +9,7 @@ package api
 import (
 	"fmt"
 	"os"
+	"runtime/debug"
 	"testing"
 
 	pkgtestutil "github.com/cfgis/cfgms/pkg/testutil"
@@ -27,6 +28,10 @@ var machineProgramData, machineHasProgramData = os.LookupEnv("ProgramData")
 func MachineProgramData() (string, bool) { return machineProgramData, machineHasProgramData }
 
 func TestMain(m *testing.M) {
+	// Each test builds and drops a whole server. At the default rate 14 % of the CPU time
+	// of a run went to the collector (profile in Issue #7714).
+	debug.SetGCPercent(400)
+
 	if _, err := os.Lstat(testDataDirName); !os.IsNotExist(err) {
 		fmt.Fprintf(os.Stderr, "the directory %q exists in the package directory (%v): remove it and run the tests again\n", testDataDirName, err)
 		os.Exit(1)

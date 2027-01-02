@@ -1183,7 +1183,15 @@ Rotate, move, link, ban and the completion of a repair revoke in the same way, a
 | `previously_revoked_serials` | The serials that were revoked before this request |
 | `current_certificate` | `serials` of the steward's current certificate, and `state`: `revoked_now` when this request revoked at least one of them, `revoked_before` when all of them were revoked already. It has two serials when a newer certificate was issued than the one the steward last connected with |
 
-`409` `STEWARD_CERTIFICATES_NOT_FOUND` means that no certificate of the steward is known to be its current one. The certificates that are known have been revoked, and the message says how many. Repeat the request after the steward has come back online, or decommission the device when it is gone for good. A repair is completed by the steward, which gets a `500` instead; the steward stays locked.
+`409` `STEWARD_CERTIFICATES_NOT_FOUND` means that no certificate of the steward is known to be its current one. The certificates that are known have been revoked, and the message says how many. A node learns the current certificate when it issues one to the steward or accepts a connection from it. What to do next depends on the action:
+
+- **Rotate:** repeat the request after the steward has come back online, or got a new certificate through a refresh, which can wait for an approval; or decommission the device when it is gone for good.
+- **Move:** do not repeat it. The identity is moved; call `credentials/rotate` when the previous machine has connected again ([Move](#post-apiv1stewardsididentitymove)).
+- **Link of a locked copy:** the message names the step that failed. Repeat the request after the steward whose certificate is not known has connected once: the steward `{id}`, or the copy at the step that retires it. When that steward can never connect again, the link cannot be completed; ban the copy when it is still locked.
+- **Ban:** nothing. The ban is in force, and a second ban is refused because the steward is not locked any more.
+- **Repair:** the steward completes a repair and gets a `500` instead. It stays locked; request another repair after it has connected again.
+
+A record on the steward's certificates that the controller cannot decrypt or parse fails the revocation, like a store that does not answer: no action that finds one answers success. Unless the store fails as well, the certificates that are known are revoked all the same and the record is replaced, so that the next request does not meet it again; the exceptions are in [Records of steward certificates](../architecture/controller-operating-model.md#records-of-steward-certificates). Then repeat a rotate, a ban or a link, request another repair, and after a move call `credentials/rotate`.
 
 `503` `SERVICE_UNAVAILABLE` from rotate, move, link and ban also means that the node has started and is still recording the certificates of its own directory. Nothing has been changed; retry.
 
@@ -1498,7 +1506,8 @@ Response `202`: `{"data": <removal>}`
 #### The `removal` object
 
 `id`, `state`, `requested_at`, `requested_by`, `updated_at`, `sent_at`, `started_at`,
-`ended_at`, `reason` and `left` (what stays on the device). Unset fields are omitted.
+`ended_at`, `reason` and `left` (what stays on the device). Of these, unset ones are omitted,
+except `id`, `state`, `requested_at` and `updated_at`.
 
 | `state` | Meaning |
 |---------|---------|
@@ -1543,7 +1552,8 @@ a command older than the last one sent changes nothing.
 A change of state that a request, a send, an answer or a report makes writes one audit event: `steward.removal_requested`, `_waiting_signature`,
 `_sent`, `_started`, `_finished`, `_failed` or `_cancelled`. `_sent` is written only after a
 command went out or may have gone out; a send that leaves the state as it was writes nothing, and
-a send that did not happen writes no `_sent` event. The actor is the person who asked, or whose decommission, ban, rotation or move ended the removal;
+a send that did not happen writes no `_sent` event. The actor of `_requested` is the person who asked; of an event that a
+person's decommission, ban, rotation, move or link of a locked copy caused, that person;
 the steward for its answer or report; and the controller (`system`) otherwise. The event of a
 removal that a tenant move ended is in the source tenant. A `finished` removal that a change of the
 identity drops writes none. Each accepted request is also audited as
@@ -1561,15 +1571,16 @@ notes of at most 300 bytes each). Text is UTF-8 without control characters and w
 format characters (Unicode category `Cf`, among them those that change the text direction).
 
 For `finished` the controller deregisters the steward when its status still admits a connection,
-expires its open refresh requests, closes its connection and writes `steward.decommissioned` under
-the person who asked for the removal. A banned or already retired steward keeps its status.
+expires its open refresh requests, closes the connection that the answering node holds and writes
+`steward.decommissioned` under the person who asked for the removal (`system` when a tenant move
+cleared that name). A banned or already retired steward keeps its status.
 
 Sending the same report again is of use after a `5xx` or `429` answer, and for a short time after a
 `401`, `403` or `404`, which a rollout or a proxy can cause. It changes no other `4xx` except `408` and `425`.
 
 | Status | Code | Meaning |
 |--------|------|---------|
-| 204 | | The outcome is recorded, or the removal is `finished` already and a `failed` report changes nothing |
+| 204 | | The outcome is recorded, or the removal is `finished` already: it stays so after a `failed` report, and the steward is retired when it was not yet |
 | 400 | `INVALID_REPORT` | The body breaks the rules above |
 | 401 | `AUTHENTICATION_REQUIRED` | No client certificate |
 | 403 | `FORBIDDEN` | The certificate is revoked, or names no steward that may connect |

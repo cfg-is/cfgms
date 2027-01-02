@@ -42,7 +42,7 @@ const (
 	reasonSignature    = "the steward is locked: a person has to sign the removal"
 	reasonNotConfirmed = "the device did not confirm the removal"
 	reasonRetired      = "the steward may not connect"
-	reasonSignAgain    = "the device is not connected: sign the removal again when it is"
+	reasonSignAgain    = "the command did not reach the device: sign the removal again while it is connected"
 )
 
 // step is what is to be done with a removal.
@@ -355,8 +355,9 @@ func (s *Service) support(ctx context.Context, record *business.StewardRecord) (
 	return slices.Contains(caps.Features, controlplaneTypes.FeatureRemoteRemoval), true, nil
 }
 
-// hold leaves a removal that was not sent waiting, and says why: the steward must
-// be upgraded, or a locked one's signature must be made again while it is connected.
+// hold leaves a removal that was not sent waiting. Its reason says that the steward must
+// be upgraded, or that a locked one's signature must be made again while it is connected.
+// It is empty when neither is known.
 func (s *Service) hold(ctx context.Context, stewardID string, a attempt, known bool) error {
 	actor := Controller()
 	_, _, err := s.change(ctx, stewardID, &actor, func(record *business.StewardRecord) (*business.StewardRemoval, error) {

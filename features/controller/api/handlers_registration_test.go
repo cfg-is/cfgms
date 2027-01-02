@@ -173,6 +173,7 @@ func newHandleRegisterServer(t *testing.T, tokenStore registration.Store, certMg
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
+	recordStorage(t, server, storageManager)
 	server.SetPendingStore(storageManager.GetPendingRegistrationStore())
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2242,7 +2243,7 @@ func TestHandleRegister_ApprovePath_TransportAddressError(t *testing.T) {
 func newHandleRegisterServerWithStewardStore(t *testing.T, tokenStore registration.Store, certMgr *cert.Manager) (*Server, business.StewardStore) {
 	t.Helper()
 	server, _ := newHandleRegisterServer(t, tokenStore, certMgr)
-	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	ss := storageOf(t, server).GetStewardStore()
 	require.NotNil(t, ss, "test storage must provide a StewardStore")
 	server.SetStewardStore(ss)
 	return server, ss

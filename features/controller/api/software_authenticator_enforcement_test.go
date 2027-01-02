@@ -92,7 +92,8 @@ func newEnfFixture(t *testing.T, withSoft, withHardware bool) *enfFixture {
 	t.Cleanup(cliStore.Close)
 	server.SetSessionManager(session.NewManager(cliCfg, cliStore, time.Now))
 
-	h, configStore := newTestWorkflowHandler(t)
+	configStore := storageOf(t, server).GetConfigStore()
+	h := newWorkflowHandlerOn(configStore)
 	server.workflowHandler = h
 
 	const username = "enforce-user"
