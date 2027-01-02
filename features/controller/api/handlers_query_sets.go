@@ -31,7 +31,7 @@ import (
 
 // Query sets: the shipped sets of features/controller/osquery and the custom
 // sets of a tenant. The set and the question limit of a role are stored here and in
-// handlers_rbac.go. queryAskerFor, queryGrant and admitQuestion decide what a caller may
+// handlers_rbac.go, and the own set of an account here. queryAskerFor, queryGrant and admitQuestion decide what a caller may
 // ask with them, for POST /api/v1/query, POST /api/v1/query/raw and
 // GET /api/v1/query/kinds (handlers_osquery.go).
 
@@ -45,6 +45,7 @@ const (
 	querySetAuditDelete  = "query_set.delete"
 	roleQuerySetAudit    = "role.query_set_change"
 	roleQueryLimitAudit  = "role.query_limit_change"
+	subjectQuerySetAudit = "subject.query_set_change"
 	querySetResourceType = "query_set"
 
 	// questionKeyPrefix namespaces the question counter of an account within the shared
@@ -533,7 +534,7 @@ func (s *Server) saveQuerySet(w http.ResponseWriter, r *http.Request, store busi
 		s.writeErrorResponse(w, http.StatusConflict, "The tenant has another query set with this name", "QUERY_SET_NAME_TAKEN")
 	case errors.Is(err, business.ErrQuerySetLimit):
 		s.writeErrorResponse(w, http.StatusConflict,
-			"A tenant holds at most "+strconv.Itoa(business.MaxQuerySetsPerTenant)+" query sets; delete one that no role uses", "QUERY_SET_LIMIT")
+			"A tenant holds at most "+strconv.Itoa(business.MaxQuerySetsPerTenant)+" query sets; delete one that no role and no account uses", "QUERY_SET_LIMIT")
 	case err != nil:
 		s.querySetFailure(w, "Failed to save query set", err)
 	default:
@@ -650,26 +651,58 @@ func (s *Server) rolesUsingQuerySet(r *http.Request, store business.RBACStore, i
 	return all, visible, nil
 }
 
+// accountsUsingQuerySet is rolesUsingQuerySet for the accounts that name the set as
+// their own.
+func (s *Server) accountsUsingQuerySet(r *http.Request, store business.RBACStore, id string) (int, int, error) {
+	subjects, err := store.ListSubjects(r.Context(), "", common.SubjectType_SUBJECT_TYPE_UNSPECIFIED)
+	if err != nil {
+		return 0, 0, err
+	}
+	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	all, visible := 0, 0
+	for _, subject := range subjects {
+		if subject.QuerySetId != id {
+			continue
+		}
+		all++
+		if s.tenantAccessForScope(r.Context(), scope, subject.TenantId, "query set use") == tenantAuthAllowed {
+			visible++
+		}
+	}
+	return all, visible, nil
+}
+
+// refuseQuerySetInUse writes 409 for a set that a role or an account uses, or 500 when
+// that cannot be read. It reports whether it wrote a response.
+func (s *Server) refuseQuerySetInUse(w http.ResponseWriter, r *http.Request, store business.RBACStore, id string) bool {
+	roles, visibleRoles, err := s.rolesUsingQuerySet(r, store, id)
+	if err != nil {
+		s.querySetFailure(w, "Failed to check the roles of the query set", err)
+		return true
+	}
+	accounts, visibleAccounts, err := s.accountsUsingQuerySet(r, store, id)
+	if err != nil {
+		s.querySetFailure(w, "Failed to check the accounts of the query set", err)
+		return true
+	}
+	if roles == 0 && accounts == 0 {
+		return false
+	}
+	s.writeErrorResponse(w, http.StatusConflict, fmt.Sprintf("Query set is in use by %d role(s) and %d account(s) in your scope",
+		visibleRoles, visibleAccounts), "QUERY_SET_IN_USE")
+	return true
+}
+
 // handleDeleteQuerySet handles DELETE /api/v1/rbac/query-sets/{id}. A set that
-// a role uses is not deleted. A role that is given the set while it is deleted
-// keeps an ID without a set, which grants nothing.
+// a role or an account uses is not deleted. A role or an account that is given the
+// set while it is deleted keeps an ID without a set, which grants nothing.
 func (s *Server) handleDeleteQuerySet(w http.ResponseWriter, r *http.Request) {
 	store, ok := s.querySetStore(w)
 	if !ok {
 		return
 	}
 	set, ok := s.loadQuerySetForWrite(w, r, store, mux.Vars(r)["id"])
-	if !ok {
-		return
-	}
-	all, visible, err := s.rolesUsingQuerySet(r, store, set.ID)
-	if err != nil {
-		s.querySetFailure(w, "Failed to check the roles of the query set", err)
-		return
-	}
-	if all > 0 {
-		s.writeErrorResponse(w, http.StatusConflict,
-			"Query set is in use by "+strconv.Itoa(visible)+" role(s) in your scope", "QUERY_SET_IN_USE")
+	if !ok || s.refuseQuerySetInUse(w, r, store, set.ID) {
 		return
 	}
 	made, err := s.auditedChange(w, r, querySetEvent(querySetAuditDelete, set),
@@ -685,10 +718,11 @@ func (s *Server) handleDeleteQuerySet(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// authorizeRoleQuerySet reports whether a role of roleTenant may name the set:
-// no set (the role keeps or gets its default), a shipped set, or a custom set of
-// that tenant or of a tenant above it. A set of any other tenant is refused with the text of a set that does not exist.
-func (s *Server) authorizeRoleQuerySet(w http.ResponseWriter, r *http.Request, id, roleTenant string) bool {
+// authorizeQuerySet reports whether a role or an account of holderTenant may name the
+// set: no set (a role keeps or gets its default, an account has none of its own), a
+// shipped set, or a custom set of that tenant or of a tenant above it. A set of any
+// other tenant is refused with the text of a set that does not exist.
+func (s *Server) authorizeQuerySet(w http.ResponseWriter, r *http.Request, id, holderTenant string) bool {
 	if _, shipped := osquery.ShippedQuerySet(id); shipped || id == "" {
 		return true
 	}
@@ -701,7 +735,7 @@ func (s *Server) authorizeRoleQuerySet(w http.ResponseWriter, r *http.Request, i
 		s.querySetFailure(w, "Failed to read query set", err)
 		return false
 	}
-	if err != nil || (set.TenantID != roleTenant && !s.tenantSubtreeContains(r.Context(), set.TenantID, roleTenant)) {
+	if err != nil || (set.TenantID != holderTenant && !s.tenantSubtreeContains(r.Context(), set.TenantID, holderTenant)) {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Query set does not exist", "INVALID_QUERY_SET")
 		return false
 	}
@@ -718,7 +752,7 @@ func (s *Server) handleSetRoleQuerySet(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		QuerySetID string `json:"query_set_id"`
 	}
-	if err := decodeRoleSetting(w, r, &request); err != nil || request.QuerySetID == "" {
+	if err := decodeSetting(w, r, &request); err != nil || request.QuerySetID == "" {
 		s.writeErrorResponse(w, http.StatusBadRequest, "query_set_id is required", "INVALID_QUERY_SET")
 		return
 	}
@@ -739,9 +773,103 @@ func (s *Server) handleSetRoleQuerySet(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// decodeRoleSetting reads the body of a route that changes one setting of a role into
-// request. An unknown field is an error.
-func decodeRoleSetting(w http.ResponseWriter, r *http.Request, request any) error {
+// handleGetSubjectQuerySet handles GET /api/v1/rbac/subjects/{id}/query-set: the own
+// query set of the subject, empty for none.
+func (s *Server) handleGetSubjectQuerySet(w http.ResponseWriter, r *http.Request) {
+	if s.rbacService == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "RBAC service not available", "SERVICE_UNAVAILABLE")
+		return
+	}
+	// subjectRecordInCallerScope reads the subject again from the durable store.
+	subject, _, ok := s.subjectRecordInCallerScope(w, r, mux.Vars(r)["id"], callerTenantFilter(r.Context()))
+	if !ok {
+		return
+	}
+	s.writeSuccessResponse(w, map[string]string{"id": subject.Id, "query_set_id": subject.QuerySetId})
+}
+
+// decodeSubjectQuerySet reads the set that the body names, empty to take the own set
+// away. A body without query_set_id is refused.
+func (s *Server) decodeSubjectQuerySet(w http.ResponseWriter, r *http.Request) (string, bool) {
+	var request struct {
+		QuerySetID *string `json:"query_set_id"`
+	}
+	if err := decodeSetting(w, r, &request); err != nil || request.QuerySetID == nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, "query_set_id is required", "INVALID_QUERY_SET")
+		return "", false
+	}
+	return *request.QuerySetID, true
+}
+
+// loadAccountSubject loads the subject of an account that the caller may change, or
+// writes the refusal. Only an account can have a query set of its own.
+func (s *Server) loadAccountSubject(w http.ResponseWriter, r *http.Request) (*common.Subject, bool) {
+	subject, acct, ok := s.subjectRecordInCallerScope(w, r, mux.Vars(r)["id"], callerTenantFilter(r.Context()))
+	if !ok {
+		return nil, false
+	}
+	if acct == nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, "Only an account can have its own query set", "NOT_AN_ACCOUNT")
+		return nil, false
+	}
+	return subject, true
+}
+
+// handleSetSubjectQuerySet handles PUT /api/v1/rbac/subjects/{id}/query-set. It
+// changes the own query set of an account and nothing else (osquery.NewReach says
+// what the set decides).
+func (s *Server) handleSetSubjectQuerySet(w http.ResponseWriter, r *http.Request) {
+	if s.rbacService == nil || s.rbacManager == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "RBAC service not available", "SERVICE_UNAVAILABLE")
+		return
+	}
+	next, ok := s.decodeSubjectQuerySet(w, r)
+	if !ok {
+		return
+	}
+	justification, ok := s.requireRoleJustification(w, r)
+	if !ok {
+		return
+	}
+	subject, ok := s.loadAccountSubject(w, r)
+	if !ok {
+		return
+	}
+	id, previous := subject.Id, subject.QuerySetId
+	if next != previous {
+		if !s.authorizeQuerySet(w, r, next, subject.TenantId) {
+			return
+		}
+		ev := querySetAuditEvent{subjectQuerySetAudit, subject.TenantId, "subject", id, map[string]any{
+			"previous_query_set": previous, "new_query_set": next, "justification": justification,
+		}}
+		made, err := s.auditedChange(w, r, ev, func(ctx context.Context) error {
+			return s.rbacManager.SetSubjectQuerySet(ctx, id, subject.TenantId, previous, next)
+		})
+		if !made {
+			return
+		}
+		if err != nil {
+			s.writeSubjectQuerySetError(w, err)
+			return
+		}
+	}
+	s.writeSuccessResponse(w, map[string]string{"id": id, "query_set_id": next})
+}
+
+// writeSubjectQuerySetError answers a failed change of the own set of an account: 409
+// when the set was changed in between, as for the set of a role.
+func (s *Server) writeSubjectQuerySetError(w http.ResponseWriter, err error) {
+	if errors.Is(err, business.ErrSubjectQuerySetChanged) {
+		s.writeErrorResponse(w, http.StatusConflict, "The query set of the account was changed; read it again", "VERSION_CONFLICT")
+		return
+	}
+	s.querySetFailure(w, "Failed to set the query set of the account", err)
+}
+
+// decodeSetting reads the body of a route that changes one setting of a role or an
+// account into request. An unknown field is an error.
+func decodeSetting(w http.ResponseWriter, r *http.Request, request any) error {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, querySetMaxBody))
 	decoder.DisallowUnknownFields()
 	return decoder.Decode(request)
@@ -776,7 +904,7 @@ func (s *Server) handleSetRoleQueryLimit(w http.ResponseWriter, r *http.Request)
 	var request struct {
 		QueryLimit int32 `json:"query_limit"`
 	}
-	if err := decodeRoleSetting(w, r, &request); err != nil || !business.ValidQueryLimit(request.QueryLimit) {
+	if err := decodeSetting(w, r, &request); err != nil || !business.ValidQueryLimit(request.QueryLimit) {
 		s.writeInvalidQueryLimit(w, queryLimitRangeText)
 		return
 	}
@@ -934,9 +1062,25 @@ func (s *Server) askingPrincipal(w http.ResponseWriter, r *http.Request) (*Princ
 	return principal, true
 }
 
-// loadQueryAsker reads the account of principal and its roles. It returns nil when there
-// is no account, the account is disabled or it has no role that is valid now.
+// loadQueryAsker reads the account of principal, its roles and its own set. It returns
+// nil when there is no account, the account is disabled or it has no role that is valid
+// now.
 func (s *Server) loadQueryAsker(ctx context.Context, store business.RBACStore, principal *Principal) (*queryAsker, error) {
+	acct, err := s.activeAccount(ctx, principal)
+	if err != nil || acct == nil {
+		return nil, err
+	}
+	tenantID := s.accountPrincipalTenant(ctx, acct)
+	roles, own, err := s.rolesAndOwnSet(ctx, store, acct.ID, tenantID)
+	if err != nil || len(roles) == 0 {
+		return nil, err
+	}
+	return &queryAsker{accountID: acct.ID, tenantID: tenantID, reach: osquery.NewReach(tenantID, roles, own)}, nil
+}
+
+// activeAccount reads the account of principal and brings its subject in line with it.
+// It returns nil when there is no account or the account is disabled.
+func (s *Server) activeAccount(ctx context.Context, principal *Principal) (*account, error) {
 	if !principal.AccountBound {
 		return nil, nil
 	}
@@ -948,18 +1092,73 @@ func (s *Server) loadQueryAsker(ctx context.Context, store business.RBACStore, p
 	if errors.Is(err, errAccountSubjectGone) {
 		return nil, nil
 	}
+	if err != nil || acct.Disabled {
+		return nil, err
+	}
+	return acct, nil
+}
+
+// rolesAndOwnSet reads the roles of the account in tenantID and its own set. The
+// subject is read before and after the roles: a change of the own set or a move of the
+// account in between is an error, so a question is never answered from the sets of the
+// roles alone after an own set was given.
+func (s *Server) rolesAndOwnSet(ctx context.Context, store business.RBACStore,
+	accountID, tenantID string) ([]osquery.RoleReach, *osquery.OwnSet, error) {
+	before, err := s.askerSubject(ctx, store, accountID, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	roles, err := s.queryRoles(ctx, store, accountID, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	after, err := s.askerSubject(ctx, store, accountID, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	id, err := stableQuerySetID(before, after, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	own, err := s.ownQuerySet(ctx, store, id, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return roles, own, nil
+}
+
+// askerSubject reads the subject of the account from the durable store.
+func (s *Server) askerSubject(ctx context.Context, store business.RBACStore, accountID, tenantID string) (*common.Subject, error) {
+	subject, err := store.GetSubject(rbac.WithRoleTenant(ctx, tenantID), accountID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the subject of the account: %w", err)
+	}
+	return subject, nil
+}
+
+// errSubjectChangedWhileRead refuses a question whose roles and own set may not belong
+// together.
+var errSubjectChangedWhileRead = errors.New("the subject of the account was changed while its roles were read")
+
+// stableQuerySetID returns the ID of the own set, when two reads of the subject agree on
+// it and both are of tenantID, the tenant that the roles were read for.
+func stableQuerySetID(before, after *common.Subject, tenantID string) (string, error) {
+	if before.TenantId != tenantID || after.TenantId != tenantID || before.QuerySetId != after.QuerySetId {
+		return "", errSubjectChangedWhileRead
+	}
+	return after.QuerySetId, nil
+}
+
+// ownQuerySet returns the own set id of an account of tenantID, nil when id is empty.
+func (s *Server) ownQuerySet(ctx context.Context, store business.RBACStore, id, tenantID string) (*osquery.OwnSet, error) {
+	if id == "" {
+		return nil, nil
+	}
+	set, err := s.usableQuerySet(ctx, store, id, tenantID)
 	if err != nil {
 		return nil, err
 	}
-	if acct.Disabled {
-		return nil, nil
-	}
-	tenantID := s.accountPrincipalTenant(ctx, acct)
-	roles, err := s.queryRoles(ctx, store, acct.ID, tenantID)
-	if err != nil || len(roles) == 0 {
-		return nil, err
-	}
-	return &queryAsker{accountID: acct.ID, tenantID: tenantID, reach: osquery.NewReach(tenantID, roles)}, nil
+	return &osquery.OwnSet{Set: set}, nil
 }
 
 // queryRoles returns the reach of each role the account holds now. An expired assignment
@@ -983,7 +1182,7 @@ func (s *Server) queryRoles(ctx context.Context, store business.RBACStore, accou
 			continue
 		}
 		reach := osquery.RoleReach{TenantID: stored.Role.TenantId, System: stored.Role.IsSystemRole, QueryLimit: stored.Role.QueryLimit}
-		if reach.Set, err = s.roleQuerySet(ctx, store, stored.Role); err != nil {
+		if reach.Set, err = s.usableQuerySet(ctx, store, stored.Role.QuerySetId, stored.Role.TenantId); err != nil {
 			return nil, err
 		}
 		roles = append(roles, reach)
@@ -991,21 +1190,21 @@ func (s *Server) queryRoles(ctx context.Context, store business.RBACStore, accou
 	return roles, nil
 }
 
-// roleQuerySet returns the set of the role as it is stored, or nil when there is none
-// that the role may name: authorizeRoleQuerySet has the same rule for the tenant of the
-// set when a role is given one.
-func (s *Server) roleQuerySet(ctx context.Context, store business.RBACStore, role *common.Role) (*business.QuerySet, error) {
-	if set, shipped := osquery.ShippedQuerySet(role.QuerySetId); shipped {
+// usableQuerySet returns the set id as it is stored, or nil when there is none that a
+// role or an account of holderTenant may name: authorizeQuerySet has the same rule for
+// the tenant of the set when one is given.
+func (s *Server) usableQuerySet(ctx context.Context, store business.RBACStore, id, holderTenant string) (*business.QuerySet, error) {
+	if set, shipped := osquery.ShippedQuerySet(id); shipped {
 		return set, nil
 	}
-	set, err := store.GetQuerySet(ctx, role.QuerySetId)
+	set, err := store.GetQuerySet(ctx, id)
 	if errors.Is(err, business.ErrQuerySetNotFound) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if within, err := s.tenantSubtreeContainsErr(ctx, set.TenantID, role.TenantId); err != nil || !within {
+	if within, err := s.tenantSubtreeContainsErr(ctx, set.TenantID, holderTenant); err != nil || !within {
 		return nil, err
 	}
 	return set, nil

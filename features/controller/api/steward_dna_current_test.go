@@ -9,11 +9,14 @@ package api_test
 // what the device reports and when its background read ends.
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -297,4 +300,70 @@ func TestStewardDNACurrent_NewConnectionKeepsAWindowsFeature(t *testing.T) {
 		"memory_total_kb": changedMemory,
 		dnaCurrentFeature: "enabled",
 	})
+}
+
+// largeFilesConfig is monitoredFileConfig for the files of paths.
+func largeFilesConfig(stewardID, dir string, paths []string) string {
+	var cfg strings.Builder
+	cfg.WriteString(`
+steward:
+  id: ` + stewardID + `
+  mode: controller
+  drift_mode: monitor
+  converge_interval: 5s
+modules:
+  file: file
+resources:`)
+	for i, path := range paths {
+		fmt.Fprintf(&cfg, `
+  - name: large-file-%02d
+    module: file
+    config:
+      path: "%s"
+      content: managed
+      allowed_base_path: "%s"`, i, path, dir)
+	}
+	return cfg.String() + "\n"
+}
+
+// TestStewardDNACurrent_ManagedStateAboveOneMessageKeepsTheSteward manages files whose
+// state is together larger than the 8 MiB that the controller takes in one message.
+// The steward leaves a part of it out, and everything else follows the device.
+func TestStewardDNACurrent_ManagedStateAboveOneMessageKeepsTheSteward(t *testing.T) {
+	ctrlLog := &countingLog{CapturingLogger: logging.NewCapturingLogger(), message: "steward ControlChannel closed"}
+	ctrl := startFlowControllerLogged(t, ctrlLog, flowAnyHTTPPort)
+	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)
+	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
+	device := newDNADevice(t)
+	reg := ctrl.registerFlowSteward(t, controllerapi.LauncherFlowTenant)
+
+	const files, fileBytes = 24, 400 * 1024
+	dir := t.TempDir()
+	paths := make([]string, files)
+	for i := range paths {
+		paths[i] = filepath.ToSlash(filepath.Join(dir, fmt.Sprintf("large-%02d.txt", i)))
+		require.NoError(t, os.WriteFile(paths[i], bytes.Repeat([]byte{'a' + byte(i)}, fileBytes), 0o600))
+	}
+	rec := driver.PutStewardConfig(reg.StewardID, largeFilesConfig(reg.StewardID, filepath.ToSlash(dir), paths))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	steward, _ := connectDNASteward(t, ctrl, driver, reg, device)
+	steward.waitAllAcknowledged(t, driver)
+	startDNAReads(t, steward)
+	waitStoredDNA(t, ctrl, steward, "the first state being stored", map[string]string{"os": device.snap.Software["os"]})
+
+	device.osVersion.Store("14 (changed on the device)")
+	waitStoredDNA(t, ctrl, steward, "the change being stored", map[string]string{"os_version": "14 (changed on the device)"})
+
+	stored, err := ctrl.ctrl.GetControllerService().GetStewardDNA(context.Background(),
+		&controllerpb.StewardRequest{StewardId: steward.id})
+	require.NoError(t, err)
+	managed := 0
+	for _, f := range stored.GetFragments() {
+		if strings.Contains(f.GetFragmentId(), "large-") {
+			managed++
+		}
+	}
+	assert.Positive(t, managed, "the files that fit are stored")
+	assert.Less(t, managed, files, "the state of all files does not fit in one message")
+	assert.Zero(t, ctrlLog.entries.Load(), "the control stream stayed open")
 }

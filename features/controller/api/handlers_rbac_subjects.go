@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gorilla/mux"
@@ -473,35 +474,56 @@ func (s *Server) ensureAccountSubject(ctx context.Context, acct *account) (bool,
 		return true, nil
 	}
 	if current.TenantId != tenantID {
-		return false, s.moveAccountSubject(ctx, acct, current.TenantId, record)
+		return false, s.moveAccountSubject(ctx, acct, current, record)
 	}
 	return false, s.renameAccountSubject(ctx, current, acct.Username)
 }
 
 // moveAccountSubject stores the subject in the account's tenant without the role
-// assignments it held in the previous one, and records the removed roles, also when a
-// later step of the move fails.
-func (s *Server) moveAccountSubject(ctx context.Context, acct *account, from string, record *common.Subject) error {
+// assignments it held in the previous one and without its own query set, and records
+// what was removed, also when a later step of the move fails. previous is the subject
+// as it is stored before the move.
+func (s *Server) moveAccountSubject(ctx context.Context, acct *account, previous, record *common.Subject) error {
 	held, err := s.rbacManager.GetRBACStore().ListRoleAssignments(ctx, record.Id, "", "")
 	if err != nil {
 		return fmt.Errorf("failed to read the role assignments of the previous tenant: %w", err)
 	}
 	err = s.rbacManager.DeleteSubject(ctx, record.Id)
-	s.auditRemovedRoles(ctx, acct, from, record.TenantId, held)
+	s.auditRemovedRoles(ctx, acct, previous, record.TenantId, held)
 	if err != nil {
 		return fmt.Errorf("failed to remove the subject of the previous tenant: %w", err)
 	}
 	return s.rbacManager.CreateSubject(ctx, record)
 }
 
-// auditRemovedRoles records account.roles_removed for the assignments of held that the
-// store no longer holds. When the store cannot be read, all of held are recorded and the
-// event says that the removal is unconfirmed.
-func (s *Server) auditRemovedRoles(ctx context.Context, acct *account, from, to string, held []*common.RoleAssignment) {
-	details := map[string]interface{}{"from_tenant": from, "to_tenant": to}
-	left, err := s.rbacManager.GetRBACStore().ListRoleAssignments(ctx, acct.ID, "", "")
-	if err != nil {
+// auditRemovedRoles records account.roles_removed for what a move removed: the
+// assignments of held that the store no longer holds, and the own query set of previous
+// when the subject of the previous tenant is gone. When the store cannot be read, all of
+// it is recorded and the event says that the removal is unconfirmed.
+func (s *Server) auditRemovedRoles(ctx context.Context, acct *account, previous *common.Subject, to string, held []*common.RoleAssignment) {
+	roleIDs, rolesRead := s.removedRoleIDs(ctx, acct.ID, held)
+	querySet, subjectRead := s.removedQuerySet(ctx, previous)
+	if len(roleIDs) == 0 && querySet == "" {
+		return
+	}
+	details := map[string]interface{}{"from_tenant": previous.TenantId, "to_tenant": to}
+	if !rolesRead || !subjectRead {
 		details["removal_unconfirmed"] = true
+	}
+	if len(roleIDs) > 0 {
+		details["role_ids"] = roleIDs
+	}
+	if querySet != "" {
+		details["removed_query_set"] = logging.SanitizeLogValue(querySet)
+	}
+	s.emitAccountAudit(ctx, "account.roles_removed", previous.TenantId, auditActorID(ctx), acct.Username, details)
+}
+
+// removedRoleIDs returns the roles of the assignments of held that the store no longer
+// holds, all of held and false when the store cannot be read.
+func (s *Server) removedRoleIDs(ctx context.Context, subjectID string, held []*common.RoleAssignment) ([]string, bool) {
+	left, err := s.rbacManager.GetRBACStore().ListRoleAssignments(ctx, subjectID, "", "")
+	if err != nil {
 		left = nil
 	}
 	kept := make(map[string]bool, len(left))
@@ -514,11 +536,23 @@ func (s *Server) auditRemovedRoles(ctx context.Context, acct *account, from, to 
 			roleIDs = append(roleIDs, logging.SanitizeLogValue(a.RoleId))
 		}
 	}
-	if len(roleIDs) == 0 {
-		return
+	return roleIDs, err == nil
+}
+
+// removedQuerySet returns the own set of previous, or "" when it had none or the store
+// still holds the subject in that tenant. It returns false when the store cannot be read.
+func (s *Server) removedQuerySet(ctx context.Context, previous *common.Subject) (string, bool) {
+	if previous.QuerySetId == "" {
+		return "", true
 	}
-	details["role_ids"] = roleIDs
-	s.emitAccountAudit(ctx, "account.roles_removed", from, auditActorID(ctx), acct.Username, details)
+	left, err := s.rbacManager.GetRBACStore().ListSubjects(ctx, previous.TenantId, common.SubjectType_SUBJECT_TYPE_UNSPECIFIED)
+	if err != nil {
+		return previous.QuerySetId, false
+	}
+	if slices.ContainsFunc(left, func(subject *common.Subject) bool { return subject.Id == previous.Id }) {
+		return "", true
+	}
+	return previous.QuerySetId, true
 }
 
 // auditActorID is the ID of the request's principal. Work the controller does without a

@@ -35,6 +35,8 @@ cfgms_script_run_jobs 1
 cfgms_script_runs 1
 cfgms_signing_cursor 1
 cfgms_signing_trust_acks 1
+cfgms_steward_log_state 6
+cfgms_steward_logs 6
 cfgms_steward_tag_carryovers 6
 cfgms_steward_tags 6
 cfgms_tenant_pending_deletions 1

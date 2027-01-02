@@ -30,12 +30,12 @@ export function setName(sets: QuerySet[] | null, id: string): string {
 }
 
 /**
- * False when the page knows that a role of roleTenant cannot name the set: it is
+ * False when the page knows that a role or account of roleTenant cannot name the set: it is
  * neither shipped, of that tenant, nor of a tenant above it. The tenant list may
  * stop below the root, so an owner the page cannot place is offered and the
  * controller decides.
  */
-function mayApply(set: QuerySet, roleTenant: string, tenants: TenantInfo[]): boolean {
+export function mayApply(set: QuerySet, roleTenant: string, tenants: TenantInfo[]): boolean {
   if (set.tenantId === '' || set.tenantId === roleTenant || roleTenant === '') return true
   const parents = new Map(tenants.map((t) => [t.id, t.parent_id]))
   const chain = (id: string) => {

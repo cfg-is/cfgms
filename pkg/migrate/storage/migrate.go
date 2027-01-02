@@ -913,17 +913,54 @@ func importRBACSubject(ctx context.Context, mgr *interfaces.StorageManager, rec 
 	store := mgr.GetRBACStore()
 	return importDecoded(ctx, store, rbacUnavailable, "RBAC", "subject", rec, func(subj *common.Subject) error {
 		// Upsert by probing for the record first (see importRBACPermission).
-		if existing, err := store.GetSubject(ctx, subj.Id); err == nil && existing != nil {
-			if err := store.UpdateSubject(ctx, subj); err != nil {
-				return fmt.Errorf("update subject %s: %w", subj.Id, err)
-			}
-			return nil
+		want := subj.QuerySetId
+		if err := writeImportedSubject(ctx, store, subj); err != nil {
+			return err
 		}
-		if err := store.StoreSubject(ctx, subj); err != nil {
-			return fmt.Errorf("store subject %s: %w", subj.Id, err)
-		}
-		return nil
+		return checkImportedQuerySet(ctx, store, subj.Id, want)
 	})
+}
+
+// writeImportedSubject stores subj, or updates the subject the destination holds.
+func writeImportedSubject(ctx context.Context, store business.RBACStore, subj *common.Subject) error {
+	if existing, err := store.GetSubject(ctx, subj.Id); err == nil && existing != nil {
+		return updateImportedSubject(ctx, store, existing, subj)
+	}
+	if err := store.StoreSubject(ctx, subj); err != nil {
+		return fmt.Errorf("store subject %s: %w", subj.Id, err)
+	}
+	return nil
+}
+
+// checkImportedQuerySet fails the migration of a subject whose stored own query set is
+// not want, that of the source: the set limits what an account may ask.
+func checkImportedQuerySet(ctx context.Context, store business.RBACStore, id, want string) error {
+	stored, err := store.GetSubject(ctx, id)
+	if err != nil {
+		return fmt.Errorf("read subject %s after the write: %w", id, err)
+	}
+	if stored.QuerySetId != want {
+		return fmt.Errorf("subject %s does not hold the query set of the source: source %q, destination %q",
+			id, want, stored.QuerySetId)
+	}
+	return nil
+}
+
+// updateImportedSubject makes a subject the destination holds that of the source. An
+// update keeps the stored own query set, so a set that differs is written apart.
+func updateImportedSubject(ctx context.Context, store business.RBACStore, held, subj *common.Subject) error {
+	// Read before the update, which may change the record held.
+	previous := held.QuerySetId
+	if err := store.UpdateSubject(ctx, subj); err != nil {
+		return fmt.Errorf("update subject %s: %w", subj.Id, err)
+	}
+	if previous == subj.QuerySetId {
+		return nil
+	}
+	if err := store.SetSubjectQuerySet(ctx, subj.Id, subj.TenantId, previous, subj.QuerySetId); err != nil {
+		return fmt.Errorf("set the query set of subject %s: %w", subj.Id, err)
+	}
+	return nil
 }
 
 func importRBACAssignment(ctx context.Context, mgr *interfaces.StorageManager, rec migrate.Record) error {

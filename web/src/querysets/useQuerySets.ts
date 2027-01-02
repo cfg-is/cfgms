@@ -167,7 +167,7 @@ export interface Read<T> {
   update: (change: (data: T) => T) => void
 }
 
-function useRead<T>(path: string, parse: (data: unknown) => T): Read<T> {
+export function useRead<T>(path: string, parse: (data: unknown) => T): Read<T> {
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<{ attempt: number; data: T | null; error: string | null; status: number }>({
     attempt: -1,

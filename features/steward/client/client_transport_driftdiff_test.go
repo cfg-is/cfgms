@@ -22,6 +22,7 @@ import (
 	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/features/steward/driftdiff"
 	stewardtesting "github.com/cfgis/cfgms/features/steward/testing"
+	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
@@ -67,7 +68,7 @@ func TestEncodeDriftDiffs_DrainsAndEncodes(t *testing.T) {
 		},
 	})
 
-	encoded := c.encodeDriftDiffs()
+	encoded := c.encodeDriftDiffs(controlplaneInterfaces.MaxMessageBytes)
 	require.Len(t, encoded, 2)
 
 	records := decodeDriftDiffBytes(t, encoded)
@@ -77,7 +78,7 @@ func TestEncodeDriftDiffs_DrainsAndEncodes(t *testing.T) {
 	assert.True(t, records[0].Fields[1].Matching, "matching fields must survive the encode")
 	assert.Equal(t, "file:/etc/hosts", records[1].FragmentID)
 
-	assert.Nil(t, c.encodeDriftDiffs(),
+	assert.Nil(t, c.encodeDriftDiffs(controlplaneInterfaces.MaxMessageBytes),
 		"the accumulator must be empty after an encode; records must not ship twice")
 }
 
@@ -85,7 +86,7 @@ func TestEncodeDriftDiffs_DrainsAndEncodes(t *testing.T) {
 // DNA transfer.
 func TestEncodeDriftDiffs_EmptyReturnsNil(t *testing.T) {
 	c := newDriftDiffTestClient(t)
-	assert.Nil(t, c.encodeDriftDiffs())
+	assert.Nil(t, c.encodeDriftDiffs(controlplaneInterfaces.MaxMessageBytes))
 }
 
 // TestEncodeDriftDiffs_BoundedByAccumulatorCapacity asserts that a steward whose
@@ -101,7 +102,7 @@ func TestEncodeDriftDiffs_BoundedByAccumulatorCapacity(t *testing.T) {
 	assert.Equal(t, driftdiff.DefaultCapacity, c.driftDiffs.Len(),
 		"the pending set must stay bounded while the controller is silent")
 
-	encoded := c.encodeDriftDiffs()
+	encoded := c.encodeDriftDiffs(controlplaneInterfaces.MaxMessageBytes)
 	assert.Len(t, encoded, driftdiff.DefaultCapacity)
 
 	// Newest-wins: the most recent observation of the host is what survives.
@@ -156,11 +157,11 @@ func TestEncodeDriftDiffs_ConcurrentWithDriftHandler(t *testing.T) {
 		for {
 			select {
 			case <-stop:
-				count += len(c.encodeDriftDiffs())
+				count += len(c.encodeDriftDiffs(controlplaneInterfaces.MaxMessageBytes))
 				encodedCount <- count
 				return
 			default:
-				count += len(c.encodeDriftDiffs())
+				count += len(c.encodeDriftDiffs(controlplaneInterfaces.MaxMessageBytes))
 			}
 		}
 	}()
@@ -197,7 +198,7 @@ func TestDriftHandlerRecordsAreShippedOnSync(t *testing.T) {
 	}
 	c.driftDiffs.Append(driftdiff.BuildRecord(diff, "cfg-rev-7"))
 
-	encoded := c.encodeDriftDiffs()
+	encoded := c.encodeDriftDiffs(controlplaneInterfaces.MaxMessageBytes)
 	require.Len(t, encoded, 1)
 
 	rec := decodeDriftDiffBytes(t, encoded)[0]
@@ -231,7 +232,7 @@ func TestDriftHandlerSkipsDiffWithoutResourceID(t *testing.T) {
 	}
 	c.driftDiffs.Append(driftdiff.BuildRecord(diff, "rev"))
 
-	assert.Nil(t, c.encodeDriftDiffs())
+	assert.Nil(t, c.encodeDriftDiffs(controlplaneInterfaces.MaxMessageBytes))
 }
 
 // TestInitializeConfigExecutor_WiresDriftDiffAccumulation is the wiring test: it runs
@@ -266,7 +267,7 @@ func TestInitializeConfigExecutor_WiresDriftDiffAccumulation(t *testing.T) {
 	})
 	require.True(t, result.DriftDetected, "the file must be detected as drifted")
 
-	encoded := c.encodeDriftDiffs()
+	encoded := c.encodeDriftDiffs(controlplaneInterfaces.MaxMessageBytes)
 	require.Len(t, encoded, 1, "the drift event must have produced exactly one shipped record")
 
 	rec := decodeDriftDiffBytes(t, encoded)[0]

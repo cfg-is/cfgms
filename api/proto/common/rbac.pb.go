@@ -426,16 +426,19 @@ func (x *Role) GetQueryLimit() int32 {
 
 // Subject represents an entity that can have roles assigned
 type Subject struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`                                                                                           // Unique subject identifier
-	Type          SubjectType            `protobuf:"varint,2,opt,name=type,proto3,enum=cfgms.api.common.SubjectType" json:"type,omitempty"`                                                    // Type of subject
-	DisplayName   string                 `protobuf:"bytes,3,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`                                                      // Human-readable name
-	TenantId      string                 `protobuf:"bytes,4,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`                                                               // Primary tenant association
-	RoleIds       []string               `protobuf:"bytes,5,rep,name=role_ids,json=roleIds,proto3" json:"role_ids,omitempty"`                                                                  // Assigned role IDs
-	Attributes    map[string]string      `protobuf:"bytes,6,rep,name=attributes,proto3" json:"attributes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // Additional attributes for ABAC
-	IsActive      bool                   `protobuf:"varint,7,opt,name=is_active,json=isActive,proto3" json:"is_active,omitempty"`                                                              // Whether subject is active
-	CreatedAt     int64                  `protobuf:"varint,8,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`                                                           // Creation timestamp
-	UpdatedAt     int64                  `protobuf:"varint,9,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`                                                           // Last update timestamp
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Id          string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`                                                                                           // Unique subject identifier
+	Type        SubjectType            `protobuf:"varint,2,opt,name=type,proto3,enum=cfgms.api.common.SubjectType" json:"type,omitempty"`                                                    // Type of subject
+	DisplayName string                 `protobuf:"bytes,3,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`                                                      // Human-readable name
+	TenantId    string                 `protobuf:"bytes,4,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`                                                               // Primary tenant association
+	RoleIds     []string               `protobuf:"bytes,5,rep,name=role_ids,json=roleIds,proto3" json:"role_ids,omitempty"`                                                                  // Assigned role IDs
+	Attributes  map[string]string      `protobuf:"bytes,6,rep,name=attributes,proto3" json:"attributes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // Additional attributes for ABAC
+	IsActive    bool                   `protobuf:"varint,7,opt,name=is_active,json=isActive,proto3" json:"is_active,omitempty"`                                                              // Whether subject is active
+	CreatedAt   int64                  `protobuf:"varint,8,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`                                                           // Creation timestamp
+	UpdatedAt   int64                  `protobuf:"varint,9,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`                                                           // Last update timestamp
+	// Own query set of the subject of an account; empty for none. Only
+	// RBACStore.SetSubjectQuerySet changes it on a stored subject.
+	QuerySetId    string `protobuf:"bytes,10,opt,name=query_set_id,json=querySetId,proto3" json:"query_set_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -531,6 +534,13 @@ func (x *Subject) GetUpdatedAt() int64 {
 		return x.UpdatedAt
 	}
 	return 0
+}
+
+func (x *Subject) GetQuerySetId() string {
+	if x != nil {
+		return x.QuerySetId
+	}
+	return ""
 }
 
 // RoleAssignment represents the assignment of a role to a subject
@@ -1477,7 +1487,7 @@ const file_common_rbac_proto_rawDesc = "" +
 	"\fquery_set_id\x18\f \x01(\tR\n" +
 	"querySetId\x12\x1f\n" +
 	"\vquery_limit\x18\r \x01(\x05R\n" +
-	"queryLimit\"\x8c\x03\n" +
+	"queryLimit\"\xae\x03\n" +
 	"\aSubject\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x121\n" +
 	"\x04type\x18\x02 \x01(\x0e2\x1d.cfgms.api.common.SubjectTypeR\x04type\x12!\n" +
@@ -1491,7 +1501,10 @@ const file_common_rbac_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\b \x01(\x03R\tcreatedAt\x12\x1d\n" +
 	"\n" +
-	"updated_at\x18\t \x01(\x03R\tupdatedAt\x1a=\n" +
+	"updated_at\x18\t \x01(\x03R\tupdatedAt\x12 \n" +
+	"\fquery_set_id\x18\n" +
+	" \x01(\tR\n" +
+	"querySetId\x1a=\n" +
 	"\x0fAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf6\x01\n" +

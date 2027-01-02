@@ -39,6 +39,12 @@ func registerRBACRoutes(s *Server, api *mux.Router) {
 	rbac.Handle("/query-sets/{id}", s.requirePermission("rbac", "update-query-set")(http.HandlerFunc(s.handleUpdateQuerySet))).Methods("PUT")
 	rbac.Handle("/query-sets/{id}", s.requirePermission("rbac", "delete-query-set")(http.HandlerFunc(s.handleDeleteQuerySet))).Methods("DELETE")
 
+	// The own query set of an account. A change takes the permission, and so the
+	// presence tap, of a change of the set of a role: who may decide what a role can
+	// ask may decide it for an account.
+	rbac.Handle("/subjects/{id}/query-set", s.requirePermission("rbac", "list-subject-roles")(http.HandlerFunc(s.handleGetSubjectQuerySet))).Methods("GET")
+	rbac.Handle("/subjects/{id}/query-set", s.requirePermission("rbac", "update-role")(http.HandlerFunc(s.handleSetSubjectQuerySet))).Methods("PUT")
+
 	// Subject role bindings
 	rbac.Handle("/subjects/{id}/roles", s.requirePermission("rbac", "list-subject-roles")(http.HandlerFunc(s.handleGetSubjectRoles))).Methods("GET")
 	rbac.Handle("/subjects/{id}/roles", s.requirePermission("rbac", "assign-role")(http.HandlerFunc(s.handleAssignSubjectRole))).Methods("POST")

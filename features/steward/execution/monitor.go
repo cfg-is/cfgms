@@ -40,9 +40,9 @@ const clusterFragmentIDPrefix = "cluster:"
 // black-holes every full DNA sync from a large steward rather than degrading.
 // These bounds keep the producer inside the ingest envelope by construction.
 //
-// Bounding here loses no state today: every resource is still published in full
-// through the flat CollectModuleDNAAttributes carrier, which these fragments
-// duplicate.
+// What the bounds leave out is not in the DNA that the controller stores: a DNA event
+// and a full sync carry fragments only. The transport client bounds the size of the whole set
+// (boundStoredFragments in features/steward/client).
 const (
 	// maxModuleFragments caps how many fragments one CollectModuleFragments call
 	// emits. Half of the controller's 1024-fragment per-snapshot cap: module
@@ -942,8 +942,8 @@ func (e *Executor) overlayMonitorState(merged map[string]map[string]interface{},
 // Emission is bounded by maxModuleFragments (count) and
 // maxModuleFragmentCanonicalBytes (per fragment), both reconciled with the
 // controller's snapshot-level ingest caps — see the constants for why an
-// unbounded producer would black-hole the steward's whole DNA snapshot. Anything
-// the bounds exclude is still published through CollectModuleDNAAttributes.
+// unbounded producer would black-hole the steward's whole DNA snapshot. What the
+// bounds exclude is not in the DNA that the controller stores.
 func (e *Executor) CollectModuleFragments(_ context.Context) []*commonpb.Fragment {
 	// Step 1: resolve authority from active monitor entries (best-effort, live source).
 	e.monitorMu.Lock()
@@ -1019,7 +1019,7 @@ func (e *Executor) CollectModuleFragments(_ context.Context) []*commonpb.Fragmen
 // cutting a randomly-ordered map iteration would churn a new DNA version on
 // every sync for an otherwise unchanged host. Curation: cluster:* fragments are
 // the ones with a live controller-side consumer, so the cap drops ordinary
-// host resources (still carried flat by CollectModuleDNAAttributes) first.
+// host resources first.
 func boundedFragmentIDs(merged map[string]map[string]interface{}) []string {
 	clusterIDs := make([]string, 0, len(merged))
 	otherIDs := make([]string, 0, len(merged))

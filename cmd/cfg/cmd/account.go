@@ -87,6 +87,8 @@ Subcommands:
   delete      Delete an account (offboarding cascade)
   set-up      List the schedules and triggers an account set up
   revoke-set-up Revoke the schedules, triggers and workflow publications an account set up
+  set-query-set Set or remove the own query set of an account
+  show-query-set Show the own query set of an account
   deleted     List deleted accounts and revoke what a deleted person set up
 
   bind-cert   Bind an mTLS certificate serial to an account

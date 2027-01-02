@@ -62,7 +62,7 @@ const queryAnswerData = `{"kind":"services","source":"stored","columns":["name",
  {"device_id":"d-5","hostname":"bsd","outcome":"not_available","reason":"no query for this platform"},
  {"device_id":"d-6","hostname":"new","outcome":"no_data"},
  {"device_id":"d-7","hostname":"busy","outcome":"failed","reason":"busy\u202e"},
- {"device_id":"d-8","hostname":"other","outcome":"refused","reason":"your roles do not allow this"}]}`
+ {"device_id":"d-8","hostname":"other","outcome":"refused","reason":"your query sets do not allow this"}]}`
 
 const queryAnswerText = `8 devices: 2 answered, 1 partial, 1 not reached, 1 not available, 1 no data, 1 failed, 1 refused; 2 with rows. Source: stored. Asked at 2026-12-30T12:00:00Z. 1 id named no device.
 
@@ -90,7 +90,7 @@ NOT AVAILABLE (1)
   bsd  d-5  no query for this platform
 
 REFUSED (1)
-  other  d-8  your roles do not allow this
+  other  d-8  your query sets do not allow this
 `
 
 // queryServer answers POST /api/v1/query with data and keeps the request bodies.
@@ -358,7 +358,7 @@ func TestQueryRawCommandShowsTheMessageOfTheController(t *testing.T) {
 		message string
 	}{
 		"QUERY_REFUSED":   {http.StatusBadRequest, "query refused: table shadow is not allowed"},
-		"RAW_NOT_ALLOWED": {http.StatusForbidden, "Your roles do not allow raw queries for these devices"},
+		"RAW_NOT_ALLOWED": {http.StatusForbidden, "Your query sets do not allow raw queries for these devices"},
 	} {
 		t.Run(code, func(t *testing.T) {
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -384,7 +384,7 @@ func TestQueryKindsCommandListsRawTables(t *testing.T) {
 
 	out, err := runQueryCfg(t, srv.URL, "query", "kinds")
 	require.NoError(t, err)
-	assert.Equal(t, "Your roles allow no kind of question in your own tenant.\n"+
+	assert.Equal(t, "Your query sets allow no kind of question in your own tenant.\n"+
 		"Operators: equals\n"+
 		"Raw queries: allowed\n"+
 		"TABLE       PLATFORMS       COLUMNS\n"+

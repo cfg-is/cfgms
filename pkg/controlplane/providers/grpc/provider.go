@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -1559,6 +1560,10 @@ func (p *Provider) getState() ConnectionState {
 // completes or its stream ends. msg never moves to a later stream: once its stream
 // has ended, Send returns an error and the caller handles it.
 func (p *Provider) sendControlMessage(ctx context.Context, msg *transportpb.ControlMessage) error {
+	if size := proto.Size(msg); size > interfaces.MaxMessageBytes {
+		return fmt.Errorf("%w: %d bytes, limit %d", interfaces.ErrMessageTooLarge, size, interfaces.MaxMessageBytes)
+	}
+
 	p.sendMu.Lock()
 	stream, slot := p.controlStream, p.controlSendSlot
 	p.sendMu.Unlock()

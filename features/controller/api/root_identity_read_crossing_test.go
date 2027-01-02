@@ -374,6 +374,9 @@ func identityByIDRoutes(fx *identityReadFixture) []identityByIDRoute {
 		{"GET /api/v1/rbac/subjects/{id}/roles", func(f *identityReadFixture, c func(*http.Request, map[string]string) *http.Request) *httptest.ResponseRecorder {
 			return identityServe(s.handleGetSubjectRoles, http.MethodGet, "/", c, map[string]string{"id": f.mspAccountID})
 		}},
+		{"GET /api/v1/rbac/subjects/{id}/query-set", func(f *identityReadFixture, c func(*http.Request, map[string]string) *http.Request) *httptest.ResponseRecorder {
+			return identityServe(s.handleGetSubjectQuerySet, http.MethodGet, "/", c, map[string]string{"id": f.mspAccountID})
+		}},
 		{"GET /api/v1/accounts/{username}/webauthn/credentials", func(f *identityReadFixture, c func(*http.Request, map[string]string) *http.Request) *httptest.ResponseRecorder {
 			return identityServe(s.handleWebAuthnListCredentials, http.MethodGet, "/", c, map[string]string{"username": f.mspAccount})
 		}},
