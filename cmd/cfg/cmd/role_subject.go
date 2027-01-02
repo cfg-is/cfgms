@@ -105,8 +105,10 @@ var roleAssignedCmd = &cobra.Command{
 LIMIT/MIN (questions one holder may ask in a minute) and DESCRIPTION
 (GET /api/v1/rbac/subjects/{account-id}/roles, which needs rbac:list-subject-roles). cfg
 first looks the account up by username (GET /api/v1/accounts/{username}), which needs
-account:get. The ID is what 'cfg role revoke' takes. --output json prints the controller's
-response unchanged.
+account:get. The ID is what 'cfg role revoke' takes. When the account has an own query set
+('cfg account set-query-set'), a line after the list names it: it decides alone, in place of
+the sets of the roles. --output json prints the controller's response about the roles
+unchanged; 'cfg account show-query-set' reads the own set.
 
 Examples:
   cfg role assigned --account alice
@@ -439,6 +441,7 @@ func runRoleAssigned(cmd *cobra.Command, _ []string) error {
 	}
 	if len(roles) == 0 {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Account %s has no roles assigned.\n", triggerText(username))
+		printOwnQuerySetNote(cmd, client, subjectID)
 		return nil
 	}
 	rows := [][]string{{"ID", "NAME", "TENANT", "QUERY SET", "LIMIT/MIN", "DESCRIPTION"}}
@@ -446,5 +449,9 @@ func runRoleAssigned(cmd *cobra.Command, _ []string) error {
 		rows = append(rows, []string{triggerCell(r.ID), triggerCell(r.Name), triggerCell(r.TenantID),
 			triggerCell(r.QuerySetID), strconv.FormatInt(int64(r.QueryLimit), 10), triggerCell(r.Description)})
 	}
-	return writeTriggerRows(cmd.OutOrStdout(), rows)
+	if err := writeTriggerRows(cmd.OutOrStdout(), rows); err != nil {
+		return err
+	}
+	printOwnQuerySetNote(cmd, client, subjectID)
+	return nil
 }
