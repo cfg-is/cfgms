@@ -416,6 +416,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each of the two sets, so the log directory can hold twice as many files. `GET
   /api/v1/stewards/{id}/logs` still finds steward entries in the files written before. After a
   return to an older version it does not find those written since; the files stay.
+- A steward reports Windows 11 by its own name, and the version of Windows with its update revision
+  (Epic #6542). With a steward of this version the DNA value `windows_caption` of a device with Windows 11 is for
+  example `Windows 11 Pro`; before, it was `Windows 10 Pro`. The edition and the names of Windows 10 and
+  Windows Server stay. `windows_version` is for example `10.0.26200.6584`; before, it was `10.0.26200`. When the
+  revision cannot be read, the version ends in the build and the steward logs which value it could not read.
+  **Action before you upgrade the stewards:** a selector compares the whole value, so
+  `dna.windows_caption:"Windows 10 Pro"` stops matching the devices with Windows 11, and
+  `dna.windows_version:10.0.26200` stops matching the devices with a revision. A device that a role no longer
+  matches does not get what the role holds. For a role with the old name, add a role with the new name of
+  Windows and the same content, and keep the old one as long as a device needs it. Roles apply in the order
+  of their own names, so give the new one a name that sorts beside the old one. Replace a term on
+  `windows_version` by one on the build, `dna.windows_build_number:26200`: the upgrade does not change that
+  value. Look for the two values in the other places that hold a selector too, such as the steps of workflows
+  and scripts that call `cfg`, and in scripts that ask `cfg query os` with a filter on `name` or `version`.
 - `logging.config.max_file_size` of the controller counts (Epic #7443). As a number in YAML it was
   ignored and a log file grew to 100 MB. **Action:** check that the value is the number of bytes you
   want: `max_files` files of that size are kept. The example configurations have 10 MB.

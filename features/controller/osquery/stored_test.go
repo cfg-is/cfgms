@@ -4,8 +4,10 @@
 package osquery_test
 
 import (
+	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,7 +89,7 @@ func TestStoredFactsGathered(t *testing.T) {
 		"memory_total_bytes": "17179869184",
 	})
 	windows := gathered(t, map[string]string{
-		"os": "windows", "hostname": "HOST3", "windows_caption": "ServerOS", "windows_version": "10.0.26100",
+		"os": "windows", "hostname": "HOST3", "windows_caption": "Windows Server 2025 Standard", "windows_version": "10.0.26100.32684",
 		"windows_build_number": "26100", "domain_name": "corp.example",
 		"system_manufacturer": "acme-corp", "system_model": "Box 3", "bios_manufacturer": "vendor-a",
 		"bios_version": "2.0", "virtualization_type": "hyperv",
@@ -104,7 +106,7 @@ func TestStoredFactsGathered(t *testing.T) {
 			"kernel_version": "6.8.0", "build": "", "hostname": "host-1", "domain_name": "corp.example"}},
 		{"os", darwin, map[string]string{"os": "darwin", "name": "DesktopOS", "version": "15.1",
 			"kernel_version": "24.1.0", "build": "24B83", "hostname": "host-2", "domain_name": ""}},
-		{"os", windows, map[string]string{"os": "windows", "name": "ServerOS", "version": "10.0.26100",
+		{"os", windows, map[string]string{"os": "windows", "name": "Windows Server 2025 Standard", "version": "10.0.26100.32684",
 			"kernel_version": "", "build": "26100", "hostname": "HOST3", "domain_name": "corp.example"}},
 		{"hardware", linux, map[string]string{"manufacturer": "acme-corp", "model": "Box 1", "serial_number": "SN1",
 			"bios_vendor": "vendor-a", "bios_version": "1.2", "virtualization_type": "kvm"}},
@@ -127,13 +129,72 @@ func TestStoredFactsGathered(t *testing.T) {
 	}
 }
 
+// Both sources of the DNA give a Windows device the same row.
+func TestStoredFacts_OneNameAndVersionOfWindows(t *testing.T) {
+	fromGatherer := gathered(t, map[string]string{"os": "windows", "hostname": "HOST3",
+		"windows_caption": "Windows 11 Pro", "windows_version": "10.0.26200.6584", "windows_build_number": "26200"})
+	table := map[string]interface{}{"os": "Microsoft Windows 11 Pro", "platform": "windows",
+		"version": "10.0.26200", "build": "26200", "revision": "6584", "hostname": "HOST3"}
+	want := map[string]string{"os": "windows", "name": "Windows 11 Pro", "version": "10.0.26200.6584",
+		"kernel_version": "", "build": "26200", "hostname": "HOST3", "domain_name": ""}
+	assert.Equal(t, want, oneRow(t, "os", fromGatherer))
+	assert.Equal(t, want, oneRow(t, "os", queried(t, "host:os", table)))
+
+	delete(table, "revision")
+	assert.Equal(t, "10.0.26200", oneRow(t, "os", queried(t, "host:os", table))["version"])
+	delete(table, "version")
+	table["revision"] = "6584"
+	assert.Empty(t, oneRow(t, "os", queried(t, "host:os", table))["version"])
+}
+
+// A device whose update revision is not known is not one that lacks an update: it counts as
+// not compared when the build does not decide.
+func TestSetStored_WindowsWithoutARevision(t *testing.T) {
+	table := map[string]interface{}{"os": "Microsoft Windows 11 Pro", "platform": "windows", "version": "10.0.26200"}
+	sources := map[string]func(revision string) *common.DNA{
+		"gatherer": func(revision string) *common.DNA {
+			return gathered(t, map[string]string{"os": "windows", "windows_version": "10.0.26200" + revision})
+		},
+		"osquery": func(revision string) *common.DNA {
+			row := maps.Clone(table)
+			if revision != "" {
+				row["revision"] = strings.TrimPrefix(revision, ".")
+			}
+			return queried(t, "host:os", row)
+		},
+	}
+	for name, dna := range sources {
+		for _, tc := range []struct {
+			revision          string
+			op                osquery.Operator
+			value             string
+			rows, notCompared int
+		}{
+			{"", osquery.OpLess, "10.0.26200.6584", 0, 1},
+			{"", osquery.OpGreater, "10.0.26200.6584", 0, 1},
+			{"", osquery.OpLess, "10.0.26300.1", 1, 0},
+			{"", osquery.OpGreater, "10.0.26100.6584", 1, 0},
+			{".6000", osquery.OpLess, "10.0.26200.6584", 1, 0},
+			{".6584", osquery.OpLess, "10.0.26200.6584", 0, 0},
+			{".6901", osquery.OpGreater, "10.0.26200.6584", 1, 0},
+		} {
+			question, err := osquery.NewQuestion("os", []osquery.Filter{{"version", tc.op, tc.value}})
+			require.NoError(t, err)
+			var device osquery.DeviceAnswer
+			device.SetStored(question, &osquery.StoredSource{DNA: dna(tc.revision)}, question.NewBudget())
+			what := fmt.Sprint(name, " ", tc)
+			require.Equal(t, osquery.DeviceAnswered, device.Outcome, what)
+			assert.Len(t, device.Rows.Rows, tc.rows, what)
+			assert.Equal(t, tc.notCompared, device.NotCompared, what)
+		}
+	}
+}
+
 func TestStoredFactsFromOsquery(t *testing.T) {
 	osDNA := queried(t, "host:os", map[string]interface{}{"os": "Distro", "platform": "ubuntu",
 		"version": "22.04", "build": "b1", "hostname": "host-4"})
 	assert.Equal(t, map[string]string{"os": "linux", "name": "Distro", "version": "22.04", "kernel_version": "",
 		"build": "b1", "hostname": "host-4", "domain_name": ""}, oneRow(t, "os", osDNA))
-	winDNA := queried(t, "host:os", map[string]interface{}{"os": "ServerOS", "platform": "windows"})
-	assert.Equal(t, "windows", oneRow(t, "os", winDNA)["os"])
 
 	bios := queried(t, "host:bios", map[string]interface{}{"hardware_vendor": "acme-corp",
 		"hardware_model": "Box", "hardware_serial": "SN4", "hardware_version": "rev2"})

@@ -83,7 +83,8 @@ func TestCheckQuery_OrdinaryQueries(t *testing.T) {
 
 func TestCheckQuery_HostFactQueries(t *testing.T) {
 	for _, platform := range testPlatforms {
-		for kind, query := range kindToQuery {
+		for kind := range kindToQuery {
+			query, _ := factQuery(platform, kind)
 			checked, err := CheckQuery(platform, SafeTables(), query)
 			require.NoError(t, err, "%s on %s", kind, platform)
 			assert.NotContains(t, checked.SQL(), "\n")
