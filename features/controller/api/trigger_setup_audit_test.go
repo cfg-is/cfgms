@@ -25,6 +25,7 @@ type setupRecord struct {
 	action  string
 	result  business.AuditResult
 	inScope interface{}
+	reason  interface{}
 }
 
 // setupRecords is the set-up audit entries of trigger id under tenantID, oldest first. For
@@ -43,7 +44,7 @@ func (f *triggerSetupFixture) setupRecords(t *testing.T, tenantID, id, owner str
 	var out []setupRecord
 	for _, e := range entries {
 		require.Equal(t, "trigger", e.ResourceType)
-		out = append(out, setupRecord{e.Action, e.Result, e.Details["in_scope"]})
+		out = append(out, setupRecord{e.Action, e.Result, e.Details["in_scope"], e.Details["reason"]})
 		if tenantID == tsMSPA {
 			continue
 		}
@@ -62,7 +63,11 @@ func (f *triggerSetupFixture) setupRecords(t *testing.T, tenantID, id, owner str
 }
 
 func okRecord(action string, inScope interface{}) setupRecord {
-	return setupRecord{action, business.AuditResultSuccess, inScope}
+	return setupRecord{action: action, result: business.AuditResultSuccess, inScope: inScope}
+}
+
+func failedRecord(action string, inScope interface{}, reason string) setupRecord {
+	return setupRecord{action, business.AuditResultFailure, inScope, reason}
 }
 
 // TestTriggerSetupAudit_EveryCoveredTenantSeesEachAction: each set-up action on a trigger
@@ -99,6 +104,7 @@ func TestTriggerSetupAudit_EveryCoveredTenantSeesEachAction(t *testing.T) {
 				own = append(own, okRecord(a, nil))
 				copied = append(copied, okRecord(a, true))
 			}
+			own[slices.Index(actions, "trigger.revoke")].reason = trigger.StopReasonOwnerAccessRevoked
 			assert.Equal(t, own, f.setupRecords(t, tsMSPA, "all", alice.ID))
 			for _, client := range []string{scClient1, scClient2, scClient3} {
 				assert.Equal(t, copied, f.setupRecords(t, client, "all", alice.ID), client)
@@ -242,7 +248,7 @@ func TestTriggerSetupAudit_TenantsThatCannotBeRead(t *testing.T) {
 
 	require.NoError(t, f.mgr.DisableTrigger(ctx, "rd"))
 	assert.Equal(t, []setupRecord{
-		okRecord("trigger.create", nil), {"trigger.update", business.AuditResultFailure, nil}, okRecord("trigger.disable", nil),
+		okRecord("trigger.create", nil), failedRecord("trigger.update", nil, "audit_failed"), okRecord("trigger.disable", nil),
 	}, f.setupRecords(t, tsMSPA, "rd", alice.ID))
 	assert.Equal(t, []setupRecord{okRecord("trigger.create", true)}, f.setupRecords(t, scClient1, "rd", alice.ID))
 }
@@ -260,8 +266,9 @@ func (s ancestryFailingFor) IsTenantAncestor(ctx context.Context, ancestor, id s
 	return s.Store.IsTenantAncestor(ctx, ancestor, id)
 }
 
-// TestTriggerSetupAudit_OneTenantThatCannotBeRead: a disable while one listed tenant cannot
-// be read is recorded under the tenants that could be.
+// TestTriggerSetupAudit_OneTenantThatCannotBeRead: while one listed tenant cannot be read, a
+// disable is recorded under the tenants that could be, and so is the failure of a refused
+// update and of a refused claim, with the reason and without in_scope.
 func TestTriggerSetupAudit_OneTenantThatCannotBeRead(t *testing.T) {
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
@@ -280,6 +287,48 @@ func TestTriggerSetupAudit_OneTenantThatCannotBeRead(t *testing.T) {
 	assert.Equal(t, []setupRecord{created}, f.setupRecords(t, scClient1, "one", alice.ID))
 	assert.Equal(t, []setupRecord{created, disabled}, f.setupRecords(t, scClient2, "one", alice.ID))
 	assert.Len(t, f.setupRecords(t, tsMSPA, "one", alice.ID), 2)
+
+	// The scope check of these set-ups passes: only the scope they replace names the tenant
+	// that cannot be read.
+	require.ErrorIs(t, f.mgr.UpdateTrigger(ctx, setupTrigger("one", "1.0.0", tenantsScope(scClient2))), trigger.ErrSetupAuditUnavailable)
+	_, err := f.mgr.ClaimTrigger(ctx, "one", &trigger.ClaimRequest{WorkflowVersion: "1.0.0"})
+	require.ErrorIs(t, err, trigger.ErrSetupAuditUnavailable)
+	assert.Equal(t, []setupRecord{
+		created, disabled, failedRecord("trigger.update", nil, "audit_failed"), failedRecord("trigger.claim", nil, "audit_failed"),
+	}, f.setupRecords(t, scClient2, "one", alice.ID))
+	assert.Equal(t, []setupRecord{created}, f.setupRecords(t, scClient1, "one", alice.ID))
+	stored, err := f.mgr.LoadTriggerForFire(context.Background(), "one")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{scClient1, scClient2}, stored.ScopeTenants(), "the scope is what it was")
+}
+
+// TestTriggerSetupAudit_AFailureSaysWhetherTheChangeStays: the copies of a failed change
+// name the reason. They hold in_scope only when the change stays, and then it is that of
+// the changed scope.
+func TestTriggerSetupAudit_AFailureSaysWhetherTheChangeStays(t *testing.T) {
+	f := newTriggerSetupFixture(t)
+	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
+	ctx := ctxFor(alice, tsMSPA)
+	record := func(id, reason string, notMade bool) {
+		t.Helper()
+		before, after := setupTrigger(id, "1.0.0", tenantsScope(scClient1)), setupTrigger(id, "1.0.0", tenantsScope(scClient2))
+		for _, tr := range []*trigger.Trigger{before, after} {
+			tr.TenantID, tr.Owner = tsMSPA, alice.ID
+		}
+		require.NoError(t, (&triggerSetupAuditor{s: f.server}).RecordTriggerSetup(ctx, trigger.SetupAuditEvent{
+			Action: "trigger.update", Trigger: after, Previous: before, Settled: true,
+			Result: trigger.SetupAuditFailure, Reason: reason, NotMade: notMade,
+		}))
+	}
+
+	record("stays", "audit_failed_not_undone", false)
+	assert.Equal(t, []setupRecord{failedRecord("trigger.update", false, "audit_failed_not_undone")}, f.setupRecords(t, scClient1, "stays", alice.ID))
+	assert.Equal(t, []setupRecord{failedRecord("trigger.update", true, "audit_failed_not_undone")}, f.setupRecords(t, scClient2, "stays", alice.ID))
+
+	record("undone", "audit_failed", true)
+	for _, client := range []string{scClient1, scClient2} {
+		assert.Equal(t, []setupRecord{failedRecord("trigger.update", nil, "audit_failed")}, f.setupRecords(t, client, "undone", alice.ID), client)
+	}
 }
 
 // TestTriggerSetupAudit_ACreateThatIsNotStoredSaysSo: a create whose ID another node has
@@ -297,7 +346,7 @@ func TestTriggerSetupAudit_ACreateThatIsNotStoredSaysSo(t *testing.T) {
 	require.Error(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("dup", "1.0.0", clientsScope())))
 	for _, client := range []string{scClient1, scClient2} {
 		assert.Equal(t, []setupRecord{
-			okRecord("trigger.create", true), {"trigger.create", business.AuditResultFailure, true},
+			okRecord("trigger.create", true), failedRecord("trigger.create", nil, "store_failed"),
 		}, f.setupRecords(t, client, "dup", alice.ID), client)
 	}
 	assert.Len(t, f.setupRecords(t, tsMSPA, "dup", alice.ID), 2)

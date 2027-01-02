@@ -190,6 +190,7 @@ func TestAuditUndoLost_WriteStaysAndIsReported(t *testing.T) {
 	assert.Equal(t, SetupAuditFailure, auditor.events[0].Result)
 	assert.Equal(t, "audit_failed_not_undone", auditor.events[0].Reason)
 	assert.True(t, auditor.events[0].Settled, "the change stays")
+	assert.False(t, auditor.events[0].NotMade, "the change stays")
 	assert.NotNil(t, auditor.events[0].Previous)
 	assert.False(t, scheduledFor(t, a, "w-1"), "the old trigger is not registered again")
 	a.mutex.RLock()
@@ -318,6 +319,7 @@ func TestRegisterUndoLost_WriteStaysAndIsReported(t *testing.T) {
 	assert.Equal(t, SetupAuditFailure, last.Result)
 	assert.Equal(t, "register_failed_not_undone", last.Reason)
 	assert.True(t, last.Settled, "the change stays")
+	assert.False(t, last.NotMade, "the change stays")
 	assert.NotNil(t, last.Previous)
 	for _, ev := range auditor.events {
 		assert.NotEqual(t, SetupAuditSuccess, ev.Result, "the update is not audited as done")
@@ -326,6 +328,52 @@ func TestRegisterUndoLost_WriteStaysAndIsReported(t *testing.T) {
 	a.mutex.RLock()
 	assert.Equal(t, TriggerStatusError, a.triggers["w-1"].Status, "the copy is left for the next reconcile")
 	a.mutex.RUnlock()
+}
+
+// deleteFailingStore is a real trigger store that deletes nothing while fail is set.
+type deleteFailingStore struct {
+	business.TriggerStore
+	fail bool
+}
+
+func (s *deleteFailingStore) DeleteTrigger(ctx context.Context, id string) error {
+	if s.fail {
+		return errors.New("trigger store down")
+	}
+	return s.TriggerStore.DeleteTrigger(ctx, id)
+}
+
+// TestCreate_RegistrationFailedSaysWhetherTheTriggerStays: a create whose registration fails
+// is recorded as not made when the stored trigger was deleted again, and as not undone when
+// that delete failed too.
+func TestCreate_RegistrationFailedSaysWhetherTheTriggerStays(t *testing.T) {
+	for reason, stays := range map[string]bool{"register_failed": false, "register_failed_not_undone": true} {
+		t.Run(reason, func(t *testing.T) {
+			_, ts := sqliteSetupManager(t)
+			a := restartedManager(t, &deleteFailingStore{TriggerStore: ts, fail: stays})
+			auditor := &recordingAuditor{}
+			a.SetSetupAuditor(auditor)
+			a.siemIntegration = &refusingSIEM{SIEMIntegration: a.siemIntegration}
+			require.Error(t, a.CreateTrigger(contextWithTenantAndPrincipal("tenant-a", "alice"), &Trigger{
+				ID: "r-1", Name: "r-1", Type: TriggerTypeSIEM, Status: TriggerStatusActive, WorkflowName: "wf",
+				SIEM: &SIEMConfig{EventTypes: []string{"login"}, WindowSize: time.Hour, Enabled: true},
+			}))
+
+			_, err := ts.GetTrigger(context.Background(), "r-1")
+			if stays {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, business.ErrTriggerNotFound)
+			}
+			require.Len(t, auditor.events, 2)
+			assert.Equal(t, SetupAuditSuccess, auditor.events[0].Result)
+			last := auditor.events[1]
+			assert.Equal(t, SetupAuditFailure, last.Result)
+			assert.Equal(t, reason, last.Reason)
+			assert.Equal(t, !stays, last.NotMade)
+			assert.True(t, last.Settled)
+		})
+	}
 }
 
 // TestUpdate_RequestEndedAfterWriteIsStillAudited: a request that ends right after its

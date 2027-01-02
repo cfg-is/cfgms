@@ -175,14 +175,17 @@ type SetupAuditEvent struct {
 	// Reason is the refusal code of a denied event, the outcome of a failed one, and
 	// the stop reason of a revocation.
 	Reason string
+	// NotMade is set for a Settled failure event of a change that was refused or undone, or
+	// whose store write was not confirmed: the event does not tell the trigger's scope.
+	NotMade bool
 }
 
 // Audit results of a SetupAuditEvent.
 const (
 	SetupAuditSuccess = "success"
 	SetupAuditDenied  = "denied"
-	// SetupAuditFailure: an action that was asked for but not done (a revocation that
-	// could not be written).
+	// SetupAuditFailure: an action that could not be completed, as a revocation that could
+	// not be written. The reason says when it is taken to stay (recordNotUndone).
 	SetupAuditFailure = "failure"
 )
 
@@ -513,17 +516,26 @@ func (tm *TriggerManagerImpl) checkSetup(ctx context.Context, action SetupAction
 	return nil
 }
 
-// Reasons of a failure event of recordNotMade.
+// Reasons of a failure event of recordNotMade and, for the last two, of recordNotUndone.
 const (
-	notMadeAuditFailed    = "audit_failed"
-	notMadeStoreFailed    = "store_failed"
-	notMadeRegisterFailed = "register_failed"
+	notMadeAuditFailed      = "audit_failed"
+	notMadeStoreFailed      = "store_failed"
+	notMadeRegisterFailed   = "register_failed"
+	notUndoneAuditFailed    = "audit_failed_not_undone"
+	notUndoneRegisterFailed = "register_failed_not_undone"
 )
 
 // recordNotMade records that a change was not made although its success was, or may have been,
 // recorded, under every tenant that success names.
 func (tm *TriggerManagerImpl) recordNotMade(ctx context.Context, action SetupAction, proposed, previous *Trigger, reason string) {
 	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: "trigger." + string(action), Trigger: proposed,
+		Previous: previous, Settled: true, Result: SetupAuditFailure, Reason: reason, NotMade: true})
+}
+
+// recordNotUndone records that a stored change could not be completed and that its undo was
+// not confirmed, so it is taken to stay.
+func (tm *TriggerManagerImpl) recordNotUndone(ctx context.Context, action SetupAction, written, previous *Trigger, reason string) {
+	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: "trigger." + string(action), Trigger: written,
 		Previous: previous, Settled: true, Result: SetupAuditFailure, Reason: reason})
 }
 
