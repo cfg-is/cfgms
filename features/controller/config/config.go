@@ -660,9 +660,8 @@ type Config struct {
 	// Transport is the unified, protocol-agnostic transport configuration.
 	Transport *TransportConfig `yaml:"transport"`
 
-	// Registration holds registration approval workflow settings.
-	// When nil or when Workflow is empty and no custom workflow exists in the store,
-	// the controller seeds the built-in "auto-approve" workflow (Issue #1527).
+	// Registration holds registration approval settings. When nil, the "ip-trust" hook
+	// decides registrations.
 	Registration *RegistrationConfig `yaml:"registration,omitempty"`
 
 	// AdminBundlePath is the path where --init writes the admin credential bundle.
@@ -838,9 +837,11 @@ func (c *Config) ValidateDeploymentRings() error {
 	return ValidateDeploymentRingConfig(*c.DeploymentRings)
 }
 
-// RegistrationConfig holds registration approval workflow settings.
+// RegistrationConfig holds registration approval settings.
 type RegistrationConfig struct {
-	// Workflow selects the built-in registration approval workflow.
+	// Workflow selects the built-in registration approval hook. Each hook is code in the
+	// controller: no value runs a workflow on the workflow engine, and a stored
+	// "steward-registration-approval" workflow is not run for a registration.
 	// Valid values:
 	//   "ip-trust" (default) — auto-approve if the source IP is trusted for the tenant;
 	//     quarantine otherwise. The first steward from a new tenant always quarantines
@@ -849,7 +850,7 @@ type RegistrationConfig struct {
 	//     `cfg registration approve`.
 	//   "auto-approve"       — DEPRECATED. Approves all registrations immediately.
 	//     Use only in dev/test environments. A startup warning is logged.
-	// If empty, defaults to "ip-trust".
+	// If empty, ApprovalMode decides; if that does not either, defaults to "ip-trust".
 	Workflow string `yaml:"workflow"`
 
 	// TrustedProxies is a list of CIDR ranges identifying reverse proxies that are
@@ -859,12 +860,12 @@ type RegistrationConfig struct {
 	// always used for source controls. Parse once at startup, not per request.
 	TrustedProxies []string `yaml:"trusted_proxies,omitempty"`
 
-	// ApprovalMode selects the registration approval hook implementation.
+	// ApprovalMode is the legacy alias of Workflow. It is read only when Workflow is empty.
 	// Valid values:
-	//   "" (default) — use the workflow engine hook (WorkflowApprovalHook).
-	//   "manual-review" — use ManualReviewApprovalHook which stores requests in
-	//     PendingRegistrationStore and holds the steward in quarantine until an
-	//     operator acts via `cfg registration approve/deny` (#1522-B).
+	//   "" (default) — no effect: an empty Workflow then selects "ip-trust".
+	//   "manual-review" — same as Workflow "manual-review": stewards are quarantined until
+	//     an operator acts via `cfg registration approve/deny` (#1522-B).
+	// Any other value is ignored.
 	ApprovalMode string `yaml:"approval_mode,omitempty"`
 
 	// IPTrustThreshold is the minimum continuous liveness duration before an IP

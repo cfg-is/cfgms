@@ -3050,8 +3050,8 @@ func initializeGitSync(
 
 // builtinWorkflowTenantID is the tenant scope used when seeding built-in registration
 // approval workflows. "root" is the standard root tenant in CFGMS multi-tenant deployments.
-// Registrations using tokens with TenantID "root" will find the built-in workflow.
-// Sub-tenants requiring the manual-review policy must deploy their own per-tenant workflow.
+// The seeded workflow is a stored definition only: no registration runs it, in any tenant.
+// The hook that wireRegistrationApprovalHook selects decides for every tenant.
 const builtinWorkflowTenantID = "root"
 
 // seedBuiltinRegistrationWorkflow seeds the appropriate built-in registration approval

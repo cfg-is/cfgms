@@ -58,7 +58,7 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 | `audit` | object | see [`audit`](#audit) | optional | Audit sink selection (ADR-033). Absent resolves to the `local` sink. |
 | `logging` | object | see [`logging`](#logging-controller) | optional | Logging provider config |
 | `transport` | object | see [`transport`](#transport) | optional | gRPC-over-QUIC transport config |
-| `registration` | object | see [`registration`](#registration) | optional | Steward registration approval workflow and IP-trust timings |
+| `registration` | object | see [`registration`](#registration) | optional | Steward registration approval and IP-trust timings |
 | `admin_bundle_path` | string | `""` | optional | Path where `--init` writes the admin credential bundle (mode 0600). Empty resolves to `/etc/cfgms/admin.bundle.yaml` (Linux) or `%ProgramData%\cfgms\admin.bundle.yaml` (Windows) via `features/controller/initialization/bundle_marker.go` `defaultAdminBundlePath`. |
 | `blob_storage` | object | see [`blob_storage`](#blob_storage) | optional | Installer artifact blob store location |
 | `ha` | object | see [`ha`](#ha) | optional | Deployment mode selection |
@@ -374,9 +374,9 @@ applied by the `Get*` accessors on that type, not by `DefaultConfig`.
 
 | YAML field | Type | Default | Req | Description |
 |---|---|---|---|---|
-| `workflow` | string | `"ip-trust"` | optional | Built-in approval workflow: `ip-trust` (auto-approve when the source IP is trusted for the tenant, quarantine otherwise), `manual-review` (quarantine until `cfg registration approve`), or `auto-approve` (deprecated, dev/test only, logs a startup warning) |
+| `workflow` | string | `"ip-trust"` | optional | Built-in registration approval hook: `ip-trust` (auto-approve when the source IP is trusted for the tenant, quarantine otherwise), `manual-review` (quarantine until `cfg registration approve`), or `auto-approve` (deprecated, dev/test only, logs a startup warning) |
 | `trusted_proxies` | list[string] | `[]` | optional | CIDR ranges of reverse proxies trusted to append to `X-Forwarded-For`. When empty the TCP peer address is always used. |
-| `approval_mode` | string | `""` | optional | Approval hook implementation: empty uses the workflow-engine hook; `manual-review` stores requests in the pending-registration store until an operator acts |
+| `approval_mode` | string | `""` | optional | Legacy alias of `workflow`, read only when `workflow` is empty: `manual-review` selects `manual-review`; empty or any other value leaves the default, `ip-trust`. No value selects a hook that runs the workflow engine |
 | `ip_trust_threshold` | duration | `"30m"` (`GetIPTrustThreshold`) | optional | Minimum continuous liveness before an IP is promoted to trusted |
 | `ip_trust_dark_window` | duration | `"720h"` (30 days, `GetIPTrustDarkWindow`) | optional | Consecutive inactivity after which a non-pre-seeded trusted IP range is auto-revoked |
 | `pending_review_timeout` | duration | `"120h"` (5 days, `GetPendingReviewTimeout`) | optional | Maximum time a pending registration waits for operator action before it expires |

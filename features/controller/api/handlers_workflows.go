@@ -190,12 +190,10 @@ func (h *WorkflowHandler) RegisterWorkflowRoutes(router *mux.Router) error {
 }
 
 // NewRegistrationApprovalHook creates a RegistrationApprovalHook backed by this handler's
-// workflow engine and config store. If the engine or config store are unavailable it
-// returns an AlwaysApproveHook so the controller always has a valid (if permissive) hook.
+// workflow engine and config store. Without an engine or a config store the hook
+// quarantines every registration and returns an error. The controller does not wire this
+// hook: see wireRegistrationApprovalHook in features/controller/server/server.go.
 func (h *WorkflowHandler) NewRegistrationApprovalHook(logger logging.Logger) RegistrationApprovalHook {
-	if h.engine == nil || h.configStore == nil {
-		return &AlwaysApproveHook{}
-	}
 	return NewWorkflowApprovalHook(h.engine, h.configStore, logger)
 }
 
