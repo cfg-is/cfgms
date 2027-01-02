@@ -2276,6 +2276,7 @@ func (s *Server) handleMoveSteward(w http.ResponseWriter, r *http.Request) {
 	principal, _ := r.Context().Value(principalContextKey).(*Principal)
 	mv := stewardMove{
 		stewardID:      stewardID,
+		before:         record,
 		oldTenantID:    record.TenantID,
 		newTenantID:    newTenantID,
 		principal:      principal,
@@ -2329,6 +2330,8 @@ type stewardMove struct {
 	stewardID, oldTenantID, newTenantID string
 	principal                           *Principal
 	callerTenantID                      string
+	// before is the steward's record as the move found it, still in oldTenantID.
+	before *business.StewardRecord
 }
 
 // response is the success body of a move; status is "moved" or "no_change".
@@ -2547,6 +2550,10 @@ func (s *Server) applyStewardMove(w http.ResponseWriter, r *http.Request, mv ste
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to update steward tenant", "INTERNAL_ERROR")
 		return false
 	}
+
+	// The refresh requests filed in the old tenant end now, because a later decommission
+	// looks only in the tenant that the steward is in then.
+	s.expireDeviceRefreshes(r.Context(), mv.before)
 
 	if before != nil && before.TenantID == mv.oldTenantID {
 		s.auditRemovalEndedByStore(r.Context(), before, agentremoval.Person(mv.principal.ID))

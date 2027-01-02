@@ -1332,11 +1332,7 @@ func (m *hypervModule) setVM(ctx context.Context, resourceID string, config modu
 	// key on whether the VM exists on THIS node. A clustered role hosted on another
 	// member must read "absent" here so the existence gate fires (getVMLocal, not
 	// the cluster-wide getVM which would report the owner's VM as present).
-	current, vmExists, err := m.observeLocalVM(ctx, vmName)
-	if err != nil {
-		return err
-	}
-	current, vmExists, err = m.renameIfOldNameDeclared(ctx, cfg, vmName, current, vmExists)
+	current, vmExists, err := m.observeDeclaredVM(ctx, cfg, vmName)
 	if err != nil {
 		return err
 	}
@@ -1463,16 +1459,26 @@ func (m *hypervModule) deleteVMFlow(ctx context.Context, vmName string) error {
 	m.deleteSeedMediaForVM(ctx, vmName, vhdPath)
 	// Delete the provisioning record so a subsequent source: declaration
 	// provisions cleanly without hitting the surface-and-wait wedge.
-	// Mirrors the on_existing: recreate path in applySourceGated. Route via
-	// storeFor(cur) so an ha_role+CSV VM's record is deleted from the CSV
-	// store it was written to; cur may be nil (already absent) → host-local.
-	if err := m.storeFor(cur).DeleteProvision(ctx, vmName); err != nil && !errors.Is(err, ErrProvisionNotFound) {
+	if err := m.deleteProvisionRecords(ctx, vmName, cur); err != nil {
 		return err
 	}
 	// Delete any storage-move record (#2411) so a later same-named VM
 	// starts clean rather than inheriting an in-flight/failed move.
 	if err := m.moveStore().DeleteMove(ctx, vmName); err != nil && !errors.Is(err, ErrMoveNotFound) {
 		return err
+	}
+	return nil
+}
+
+// deleteProvisionRecords deletes the provisioning record of a removed VM. It routes
+// via storeFor(cur) so an ha_role+CSV VM's record is deleted from the CSV store; cur
+// may be nil (already absent) → host-local. The host-local store is cleared as well:
+// it has the record of a VM that got its cluster role from somebody else.
+func (m *hypervModule) deleteProvisionRecords(ctx context.Context, vmName string, cur *VMConfig) error {
+	for _, store := range []ProvisionStore{m.storeFor(cur), m.storeFor(nil)} {
+		if err := store.DeleteProvision(ctx, vmName); err != nil && !errors.Is(err, ErrProvisionNotFound) {
+			return err
+		}
 	}
 	return nil
 }
@@ -1584,6 +1590,21 @@ func (m *hypervModule) observeLocalVM(ctx context.Context, vmName string) (*VMCo
 		return nil, false, fmt.Errorf("hyperv: check VM %q existence: %w", vmName, err)
 	}
 	return current, current.State != "absent", nil
+}
+
+// observeDeclaredVM reads the VM that cfg declares on this host, after the steps that
+// have to come before any decision about it: the rename from old_name, and the
+// provisioning record to the place where cfg makes the module look for it.
+func (m *hypervModule) observeDeclaredVM(ctx context.Context, cfg *VMConfig, vmName string) (*VMConfig, bool, error) {
+	current, vmExists, err := m.observeLocalVM(ctx, vmName)
+	if err != nil {
+		return nil, false, err
+	}
+	current, vmExists, err = m.renameIfOldNameDeclared(ctx, cfg, vmName, current, vmExists)
+	if err != nil || !vmExists {
+		return current, false, err
+	}
+	return current, true, m.followHARole(ctx, vmName, cfg, current)
 }
 
 // renameIfOldNameDeclared performs the declarative in-place rename (#2776): the
@@ -1760,7 +1781,9 @@ func (m *hypervModule) demoteClusteredRole(ctx context.Context, cfg *VMConfig, c
 //
 //	VM absent + own incomplete record  → surface-and-wait (no New-VM, no retry).
 //	VM absent + no in-progress record  → createVM + provisionVM (normal create).
-//	VM exists + on_existing==recreate  → removeVM, reset record, then provision.
+//	VM exists + on_existing==recreate  → check the disk paths, removeVM, then
+//	                                     create with a new record for the attempt,
+//	                                     which replaces the old one.
 //	VM exists + broken state           → degraded record; never destroyed.
 //	VM exists + healthy                → source inert; finalize + plain lifecycle.
 func (m *hypervModule) applySourceGated(ctx context.Context, vmName, hostName string, cfg *VMConfig, currentVM *VMConfig, vmExists bool, state string) error {
@@ -2088,6 +2111,9 @@ func (m *hypervModule) renameFromOldName(ctx context.Context, cfg *VMConfig, new
 		return false, nil
 	}
 
+	if err := m.followHARole(ctx, oldName, cfg, old); err != nil {
+		return false, err
+	}
 	if _, err := m.transport.ExecutePS(ctx, psRenameVM,
 		map[string]string{"OldName": oldName, "NewName": newName}); err != nil {
 		return false, fmt.Errorf("rename VM %q -> %q: %w", oldName, newName, err)

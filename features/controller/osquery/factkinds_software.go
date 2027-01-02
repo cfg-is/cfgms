@@ -18,7 +18,7 @@ var softwareFactKinds = []FactKind{
 				"UNION ALL SELECT name, version, vendor AS publisher FROM rpm_packages) ON one = 1", "deb_packages", "rpm_packages")),
 		"darwin": query("SELECT name, bundle_short_version AS version, '' AS publisher FROM apps "+
 			"UNION ALL SELECT name, version, '' AS publisher FROM homebrew_packages", "apps", "homebrew_packages"),
-		// The programs table is closed on windows.
+		// The programs table is risky on windows.
 	}), "windows"),
 	live("patches", "Installed operating system updates.", columns(
 		"id", "update identifier",

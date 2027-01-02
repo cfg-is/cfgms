@@ -239,6 +239,54 @@ func checkBanned(tokens []token, banned map[string]bool) error {
 	return nil
 }
 
+// patternEnds are the words that may follow the pattern of a LIKE or GLOB. None
+// of them makes the pattern part of a longer expression.
+var patternEnds = wordSet(`
+	and or then else end when as from where group having order limit union
+	except intersect join inner left cross on`)
+
+// checkPatterns holds the rule of the tables with the Paths mark: osquery reads
+// the value after LIKE as a file pattern, so it must be one text that the check
+// can see, without the two signs that the system expands. It holds for every
+// LIKE and GLOB of the query, because a subquery can give a column another name.
+func checkPatterns(tokens []token, table string) error {
+	for i, t := range tokens {
+		if !t.isWord("like") && !t.isWord("glob") {
+			continue
+		}
+		pattern := tokenAt(tokens, i+1)
+		if pattern.kind == tokenText && strings.ContainsAny(pattern.lower, "~{") {
+			return refuse("with the table %s the text after LIKE or GLOB may not hold ~ or {", show(table))
+		}
+		if pattern.kind != tokenText || !endsPattern(tokenAt(tokens, i+2)) {
+			return refuse("with the table %s, LIKE and GLOB take one text in single quotes and nothing more", show(table))
+		}
+	}
+	return nil
+}
+
+// endsPattern reports whether a token ends the expression before it.
+func endsPattern(t token) bool {
+	switch t.kind {
+	case tokenWord:
+		return patternEnds[t.lower]
+	case tokenSign:
+		return t.raw == "" || t.raw == ")" || t.raw == ","
+	}
+	return false
+}
+
+// checkTexts runs the rules for the strings of a query. paths names a table of
+// the query with the Paths mark, or is empty.
+func checkTexts(tokens []token, paths string) error {
+	if paths != "" {
+		if err := checkPatterns(tokens, paths); err != nil {
+			return err
+		}
+	}
+	return checkTextPlaces(tokens)
+}
+
 // checkTextPlaces refuses a string wherever SQLite would read it as a name: as
 // a table, a schema, an alias or a column of USING.
 func checkTextPlaces(tokens []token) error {

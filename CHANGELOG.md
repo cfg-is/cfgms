@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that reason shows with the time of the last attempt. State and reason go away when it connects.
   `cfg migrate --provider storage` keeps the registration, last-seen and last-heartbeat times of a
   steward.
+- `cfg steward decommission` and the web console say that a decommission does not remove software:
+  on a device that still runs, the agent stays installed (Epic #7516).
 - `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
   module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
   account on Linux, and the installer registration on Windows and macOS. The device's identity goes
@@ -93,6 +95,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at a time and refuses one more with 503 `QUERY_BUSY`. A device whose certificate is revoked
   loses its query stream, and a device in report-only mode has none. The path was run with the real
   osquery on Linux, and live fact kinds also on a Windows Server host; macOS is built and unit-tested only.
+- A steward reads a risky osquery table for a live query only with an opening (Epic #6542): the
+  passkey signature of a person over the table, the query set and the tenant of the set, which the
+  steward verifies itself against a list of passkeys that the controller signs. Whoever cannot use the
+  controller's signing key cannot open a table; a thief who runs the controller or has that key can.
+  Closed tables are refused in every case. The controller sends no opening, so every question over a
+  risky table is still refused. In the query check, a query over `file`, `hash`,
+  `extended_attributes`, `yara_file`, `mdls`, `plist` or `signature` takes only one plain text
+  without `~` and `{` after `LIKE` and `GLOB`; `pid` in `process_envs` follows the rules of `pid` in
+  `processes`; and a query over `yara_file`, `yara_process`, `magic` or a `device_` table has no
+  other table and names no file in a folder `dev` or `proc`, except a disk in the `device_` tables. The Windows table
+  `programs` is risky and was closed.
 - Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
   whether it allows raw queries: with such a set a person and an agent account alike may write
   one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
@@ -405,7 +418,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `vhd_path` is refused, so use another path, and remove a seed disk file that the earlier build
   left. When a VM that this build made on this host is gone during its install, the create is
   refused while the disk is there; before, the module waited with no error. The clean-up of the seed
-  disk still goes by its file name.
+  disk still goes by its file name. When `ha_role` is added to a VM on a Cluster Shared Volume, the
+  host that has the VM takes its provisioning record to that volume before it registers the cluster
+  role, so a rebuild still finds the disk that the record names. After `ha_role` is removed from a VM
+  with its record there, a rebuild at the same `vhd_path` is refused.
 - The configuration and reboot-window routes of a steward, the launcher rollout writes that name a
   steward and the rollback routes answer `500` when the recorded tenant of the steward cannot be
   read (Issue #7477). A write then stores, deletes and sends nothing.
@@ -723,6 +739,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A move of a steward to another tenant sets the waiting and approved refresh requests of its device
+  in the tenant it leaves to `expired` (Epic #7516), as a decommission does, unless another
+  steward of that tenant that is not decommissioned is on the same device. They stayed in the list
+  of requests to approve.
 - A steward run that a monitor event starts gives the module the same configuration, with the same
   values and types, as a normal run (Issue #7755). Such a run for a Hyper-V VM found no `memory_mb`,
   `cpu_count` and `generation` and failed, so a VM that somebody switched off stayed off until the

@@ -1081,15 +1081,21 @@ func (s *Server) supersedeOpenRefreshes(ctx context.Context, deviceID, tenantID 
 	s.expireRefreshes(ctx, deviceID, tenantID, business.PendingRefreshStatusPending)
 }
 
+// refreshExpiryTimeout bounds the work of expireDeviceRefreshes.
+const refreshExpiryTimeout = 10 * time.Second
+
 // expireDeviceRefreshes expires the pending and approved refresh requests of record's
-// device. record is a steward that was just deregistered; nil, or one without a device
-// ID, has no requests. When another live steward of the tenant already holds the device,
-// the requests are that steward's and stay. Best-effort: a failure is logged only,
-// because every later step checks the stored status itself.
+// device in record.TenantID. record is a steward that was just deregistered, or that just
+// left this tenant with a move; nil, or one without a device ID, has no requests. When
+// another steward of the tenant that is not deregistered holds the device, the requests count as that
+// steward's and stay. The steward's own change is stored by then, so the end of the HTTP
+// request does not stop it. Best-effort: a failure is logged only.
 func (s *Server) expireDeviceRefreshes(ctx context.Context, record *business.StewardRecord) {
 	if s.pendingRefreshStore == nil || record == nil || record.DeviceID == "" {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshExpiryTimeout)
+	defer cancel()
 	holder, err := s.stewardStore.GetStewardByDeviceIDForTenant(ctx, record.DeviceID, record.TenantID)
 	if err == nil && holder.Status != business.StewardStatusDeregistered {
 		return

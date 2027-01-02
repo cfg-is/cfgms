@@ -268,7 +268,7 @@ Collects the outcome of a queued request, with a fresh challenge's proof. The ap
 - `401` bad or expired proof, `403` rejected request, or revoked or deregistered steward.
 - `404` — unknown, expired, already claimed, belonging to another device, or signed for another steward (the device registered again since): the steward files a new request. A `200` lost in transit therefore costs one more approval under `require_approval`.
 
-Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`). An approval answers `403` when the steward is revoked or deregistered, and `409` when the request is no longer `pending`, or was made by an earlier steward of the device before it registered again; neither delivers a certificate. A decommission sets the `pending` and `approved` requests of the steward's device to `expired`.
+Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`). An approval answers `403` when the steward is revoked or deregistered, and `409` when the request is no longer `pending`, or was made by an earlier steward of the device before it registered again; neither delivers a certificate. A decommission sets the `pending` and `approved` requests of the steward's device to `expired`. A successful move to another tenant does the same in the tenant that the steward leaves. Both leave the requests as they are when another steward of that tenant that is not decommissioned is on the same device.
 
 Each `403` for a revoked or deregistered steward writes an audit event (`refresh_challenge_rejected`, `refresh_rejected`, `refresh_claim_rejected` or `refresh_admin_approve_rejected`) whose `reason` is `revoked` or `deregistered`. The device of a deregistered steward can enroll again with a registration token (`POST /api/v1/register`); it is then a new steward. With an unchanged device key it needs a token that it has not used before: a token it used answers `409`.
 
@@ -439,6 +439,37 @@ Set the operator-controlled visibility flag on a steward. Hidden stewards are ex
 | `403` | API key (machine-assurance) caller — use a web session |
 | `404` | Steward not found, or steward belongs to a different tenant |
 | `503` | Durable store unavailable |
+
+#### DELETE /api/v1/stewards/{id}
+
+Decommission a steward. Its record becomes `deregistered` and is kept for audit, its control connection is closed (at once on the node that answers, at the next re-check, 30 seconds apart, on other nodes), and the `pending` and `approved` refresh requests of its device in the steward's tenant become `expired`, unless another steward of that tenant that is not decommissioned is on the same device.
+
+This removes no software from the device. On a device that still runs, the agent stays installed and can go on applying its last configuration until it restarts, and the controller refuses it. See [Steward Decommission](../administration/steward-management.md#steward-decommission).
+
+**Required permission:** `steward:decommission` at strong assurance
+
+**Response:**
+
+```json
+{
+  "data": {
+    "id": "steward-001",
+    "status": "deregistered"
+  },
+  "timestamp": "2026-01-12T10:30:05Z"
+}
+```
+
+**Error responses:**
+
+| Status | Condition |
+|--------|-----------|
+| `400` | Invalid steward ID format |
+| `401` | Not signed in, or a step-up or a [tenant crossing](#tenant-scope) is needed |
+| `403` | The caller may not decommission stewards |
+| `404` | Steward not found, or its tenant is outside the caller's subtree |
+| `500` | The record cannot be read or changed |
+| `503` | No durable store is configured, the caller's authorization cannot be checked, or, with the code `CHANGES_PAUSED`, the controller accepts no changes at the moment |
 
 #### GET /api/v1/stewards/{id}/connection
 
@@ -1529,7 +1560,9 @@ steward.
   recorded.
 - **Otherwise each steward has its own result.** The nonce is claimed as for one steward. After
   that the controller works through the list for up to 5 minutes, also when the caller closes the
-  connection. A steward it did not get to by then has the error `INTERNAL_ERROR`.
+  connection. A steward it did not get to by then has the error `INTERNAL_ERROR`, or, where the
+  steward store does not stop at the time limit (the flat-file store), its removal is still
+  recorded and its result shows it.
 
 Response `202`: `{"data": {"results": [{"steward_id": "...", "removal": <removal>}, {"steward_id": "...", "error": {"code": "...", "message": "..."}}]}}`,
 in the order of `targets`. A result has `removal` or `error`. The `error` codes are
@@ -5230,20 +5263,39 @@ parameter the engine gives every error workflow (`original_execution_id`,
 `original_workflow`, `error_message`, `error_details`) is refused the same way, so the
 failed run's identity and error text never become a run input.
 
-**Audit:** every fire is recorded in `last_fire` and audited as `trigger.fire` under the
-trigger's tenant: a started fire as a success naming `trigger_id`, `owner`, `runs_as` (`owner` or `grant`),
-`workflow_name`, `workflow_version`, `targets`, `dropped`, `failed_targets`,
-`execution_ids` and `fanout_id`; a refused one as denied with `reason`, and
-`stopped: true` when it stopped the trigger. Each target tenant other than the trigger's
-gets its own `trigger.fire` naming only `trigger_id`, the trigger's tenant,
-`workflow_name`, `workflow_version`, `fanout_id`, that tenant's own `execution_id` and
-`outcome` (`failed` with `reason` for a failed start), and nothing about any other tenant.
-These copies also carry the trigger's name as their resource name and the owner as the
-acting user; the name is free text its owner writes, so do not put another client's name in
-the name of a trigger that runs across clients.
-Each dropped tenant also gets a denied `trigger.fire` under the trigger's tenant only, naming
-`tenant` and `reason`; nothing is filed under a tenant that was dropped. Runs missed while a
-trigger did not fire are never replayed.
+**Audit:** every fire is audited as `trigger.fire`: in full under the trigger's tenant, and as
+a copy under each other tenant it affects, whether it started, was refused or stopped the trigger.
+Nothing is written for a trigger that no longer exists, or for a due time of a schedule that
+`error_handling` has already stopped. A record that cannot be written is logged and does not change
+what started or stopped.
+
+| Under | Record |
+|---|---|
+| the trigger's tenant | One record of the fire: `trigger_id`, `owner`, `runs_as` (`owner` or `grant`), `workflow_name`, `workflow_version`, `outcome`, `targets`, `dropped`, `failed_targets`, `execution_ids` and, for a fan-out, `fanout_id`. A started fire is a success. One that was refused or started no run is denied with `reason`. A refused one names the other tenants it affects in `affected_tenants` |
+| the trigger's tenant | For each dropped tenant, one denied record with `tenant` and `reason` |
+| each target tenant | That tenant's own run: `outcome` `started` with `execution_id`, or `failed` with `reason` |
+| each dropped tenant | Denied, `outcome` `refused`, with the `reason` it was dropped for |
+| each other tenant a refused fire affects | Denied, `outcome` `refused`, with the `reason` the tenant was dropped for, if `dropped` names it, else that of the refusal |
+
+A refused fire affects every tenant a `tenants` scope names, or for `clients` every direct child
+tenant at that moment, suspended ones included. A refused fire for an event mapped to one tenant
+affects only that tenant, if the scope covers it; when it stops the trigger it affects all of them.
+A tenant that got no run and was deleted or moved out of the subtree of the trigger's tenant gets no
+copy. When the affected tenants cannot all be read, the record under the trigger's tenant has
+`affected_incomplete: true`, and only the tenants that were read get their copy; when the clients of
+a `clients` scope cannot be listed, a refused fire has none.
+
+A fire that stopped the trigger has `stopped: true` in the record and in each copy. One that made
+`error_handling` stop the schedule has `schedule_stopped: true` there.
+
+A copy names the trigger (`trigger_id`), its tenant (`trigger_tenant`), `workflow_name`,
+`workflow_version`, and `fanout_id` and `grant_id` when there is one. Of the tenants the trigger runs
+in it names none but its own. It carries the trigger's name as its resource name and the owner, or
+for a grant fire the grant, as the acting user (`system` for a trigger with no owner). A run now has `run_now: true` in the copies; who
+asked for it is only in the record under the trigger's tenant (`run_now_by`). The names of the
+trigger and of its workflow are free text, so do not put a client's name in them when the trigger
+runs across clients. Runs missed while a trigger did not fire are never
+replayed.
 
 Each set-up action (`trigger.create`, `trigger.update`, `trigger.claim`, `trigger.enable`,
 `trigger.disable`, `trigger.revoke`, `trigger.delete`) is audited in full under the trigger's

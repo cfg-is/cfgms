@@ -22,6 +22,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
 import { CERTIFICATES_NOT_FOUND_CODE, readEnvelopeError } from '../api/errorEnvelope.ts'
+import { DECOMMISSION_KEEPS_SOFTWARE } from './decommission.ts'
 
 export interface MenuItemSpec {
   id: string
@@ -320,7 +321,7 @@ function DecommissionPanel({
         </div>
       ) : (
         <div className="rdecom-confirm">
-          <p className="rdecom-warn">This cannot be undone.</p>
+          <p className="rdecom-warn">{DECOMMISSION_KEEPS_SOFTWARE} This cannot be undone.</p>
           <button
             type="button"
             className="rtag-btn rtag-btn-danger"

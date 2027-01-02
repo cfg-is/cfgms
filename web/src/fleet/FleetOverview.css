@@ -893,6 +893,9 @@ a.row-link {
 }
 .rdecom-warn {
   margin: 0;
+  /* The menu sits in a table cell, which does not wrap. */
+  max-width: 300px;
+  white-space: normal;
   font-size: var(--text-sm);
   color: var(--text-primary);
 }
