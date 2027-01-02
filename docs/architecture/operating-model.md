@@ -46,7 +46,7 @@ The cfg is the single source of truth for a steward. Whether it came from a loca
 CFGMS is built from a small set of powerful primitives. New features compose existing primitives rather than introducing parallel mechanisms.
 
 - **Config management** — the cfg + steward convergence loop is the substrate for all device state management.
-- **Workflow engine** — handles cloud/SaaS desired-state, orchestration, and event-driven automation. Registration approval, drift response policies, and third-party integrations all express through workflows.
+- **Workflow engine** — handles cloud/SaaS desired-state, orchestration, and event-driven automation. Drift response policies and third-party integrations express through workflows.
 - **Durable job queue (controller-side)** — fanout, retries, deferred operations, and HA failover replay all use the same queue. Survives controller restarts and leader failover.
 - **DNA** — deterministic, hashable representation of managed-object state. Underlies sync, drift detection, and compliance reporting.
 - **Central providers** (storage, logging, secrets, directory, transport) — pluggable interfaces. New backends extend an existing provider rather than introducing a parallel system.
@@ -188,12 +188,13 @@ Two credential flavors:
 - **Perennial registration tokens** — manual onboarding, small fleets, time-bounded provisioning. Generated on the controller, handed to the steward as a string. Never consumed at registration: one token enrolls many devices and is spent only by rotation or revocation, with expiry enforcing time bounds. The controller records a per-device claim at the issuance boundary, so a device cannot be issued two certificates on one token.
 - **Long-lived tenant/group registration codes** — RMM/GPO mass deployment. Same string-on-the-wire pattern, baked into deployment scripts and reused by many devices. Encodes tenant/group target.
 
-Both flow through the controller's registration approval workflow (`RegistrationApprovalHook`). The controller ships two built-in workflows selectable via `registration.workflow` in `controller.cfg`:
+Both flow through the controller's registration approval hook (`RegistrationApprovalHook`). Each hook is controller code; `registration.workflow` in `controller.cfg` selects one:
 
-- **`auto-approve`** (default) — approves all valid registrations immediately. Uses `Variables: {policy: accept}` to short-circuit the engine without running steps. Safe for development and small trusted fleets.
-- **`manual-review`** — quarantines each new steward pending operator action via `cfg registration approve`. Sets `registration_decision: quarantine` so the hook restricts the steward to baseline config only until promoted.
+- **`ip-trust`** (default) — approves the registration when its source IP is trusted for the tenant and quarantines it otherwise.
+- **`manual-review`** — quarantines each new steward until an operator acts via `cfg registration approve` or `cfg registration deny`.
+- **`auto-approve`** (deprecated) — approves all valid registrations immediately. Development and test environments only; the controller logs a startup warning.
 
-Custom workflows implement arbitrary policy via the workflow engine by deploying a workflow named `steward-registration-approval`.
+A quarantined registration gets no certificate until an operator approves it. The workflow engine does not decide a registration: a stored workflow named `steward-registration-approval` is not run.
 
 **Admin identity is a single-file mTLS bundle.**
 On `--init`, the controller writes the bundle to a known path:

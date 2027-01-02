@@ -1722,7 +1722,7 @@ The administrator chooses which flavor fits the deployment workflow. Both arrive
 1. Administrator creates a registration token or code on the controller.
 2. Steward is started with `--regtoken-file <path>` naming a root/admin-only file that holds the token.
 3. Steward contacts its compile-time controller URL (HTTPS), submits the token.
-4. The steward generates its mTLS keypair locally and submits the registration request with a `csr_pem` — a PEM-encoded certificate signing request over that keypair's public half; the private key never crosses the wire (Issue #3780). Controller validates the token (perennial token: check expiry and revocation; long-lived code: look up the matching tenant/group record), validates the CSR (rejects a request with no `csr_pem` or one carrying embedded private-key material), and applies the registration approval workflow:
+4. The steward generates its mTLS keypair locally and submits the registration request with a `csr_pem` — a PEM-encoded certificate signing request over that keypair's public half; the private key never crosses the wire (Issue #3780). Controller validates the token (perennial token: check expiry and revocation; long-lived code: look up the matching tenant/group record), validates the CSR (rejects a request with no `csr_pem` or one carrying embedded private-key material), and asks its registration approval hook (see [Approval Workflow](#approval-workflow)):
    - **Approved** (HTTP 200): controller signs the submitted CSR into an mTLS certificate scoped to the steward's tenant/group identity and returns the full `RegistrationResponse` with `client_cert` and `ca_cert`. When the controller's cert manager is backed by an imported regional intermediate rather than a root CA, the response also carries `issuer_chain` — the PEM-concatenated chain from `client_cert`'s direct issuer up to (but not including) `ca_cert` (Issue #3778). Self-hosted, root-only controllers omit the field; `ca_cert` is always the ultimate trust root, never an intermediate.
    - **Quarantined** (HTTP 202): controller returns a `RegistrationPendingResponse` with a `pending_id` and `status: "pending"`. No certificates are issued. The steward enters a **Phase 2 poll loop** (see below).
    - **Rejected** (HTTP 403): registration is denied; steward exits.
@@ -1782,7 +1782,7 @@ On every subsequent startup the steward first reconnects with its stored identit
    - **No answer** (the controller's HTTPS side is unreachable too): retry the stored identity next cycle.
 
    A new re-admission request caused by an unreachable control plane (rather than a refusal) is paced: the first waits a random delay of up to 30 minutes, later ones an hour plus up to 30 minutes, so a fleet-wide control-plane outage does not re-admit in lockstep. The pace is persisted (`steward-readmit-pace.json`), so restarts do not reset it. A single steward whose controller is gone therefore waits the 5-minute budget plus up to 30 minutes before its first request. A refusal re-admits at once, and collecting a request already filed is never paced. On the controller, a device's new request supersedes its open one, so the approval queue normally holds one request per device (the supersede is a tenant-wide list-then-update, so two simultaneous requests from one device can briefly leave two open).
-3. **Registration with the configured token**, through the normal registration approval workflow. Tokens are reusable, so this spends nothing. A revoked or expired token is refused and the steward keeps retrying with it — reinstall it with a valid token. The response must match [the controller root pin](#controller-root-pin), for an immediate approval and for one that an operator gives later. A `409` — the controller already holds this device's record, typically because the stored identity record was lost — routes back to step 2, and the identity is rebuilt from the steward ID, tenant and transport address the re-admission response carries.
+3. **Registration with the configured token**, through the normal registration approval. Tokens are reusable, so this spends nothing. A revoked or expired token is refused and the steward keeps retrying with it — reinstall it with a valid token. The response must match [the controller root pin](#controller-root-pin), for an immediate approval and for one that an operator gives later. A `409` — the controller already holds this device's record, typically because the stored identity record was lost — routes back to step 2, and the identity is rebuilt from the steward ID, tenant and transport address the re-admission response carries.
 
 The stored identity is never deleted until a replacement is issued, and each cycle tries it again first, so a controller that comes back is used as soon as it answers. TLS handshake failures are not treated as refusals: they have transient causes (a controller with a skewed clock rejects a valid client certificate; a TLS-intercepting proxy presents an untrusted server certificate), so they fall under the connect budget and end, at worst, in a visible re-admission request on the controller.
 
@@ -1856,12 +1856,13 @@ replaces it in the record.
 
 ### Approval Workflow
 
-Registration approval runs through the controller's workflow engine via the `RegistrationApprovalHook`. Built-in workflows:
+A `RegistrationApprovalHook` in the controller decides each registration. `registration.workflow` in `controller.cfg` selects it:
 
-- **`auto-approve`** (development default): accepts any valid token immediately.
-- **`manual-review`** (production): pauses the registration workflow pending operator action via `cfg registration approve <id>` or `cfg registration deny <id>`.
+- **`ip-trust`** (default): approves the registration when its source IP is trusted for the tenant and quarantines it otherwise.
+- **`manual-review`** (production): quarantines every registration until an operator acts via `cfg registration approve <id>` or `cfg registration deny <id>`.
+- **`auto-approve`** (deprecated, development and test only): accepts any valid token immediately.
 
-Operators can also write custom workflows that implement arbitrary policy (e.g., auto-approve `tenant=lab` registrations, manual-review everything else).
+The hooks are controller code. The workflow engine does not decide a registration, and a stored workflow named `steward-registration-approval` is not run for one.
 
 ### Bootstrap TLS Trust
 

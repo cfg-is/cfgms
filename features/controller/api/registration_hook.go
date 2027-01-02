@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -33,16 +34,17 @@ const (
 	// DecisionReject denies the registration request.
 	DecisionReject ApprovalDecision = "reject"
 
-	// DecisionQuarantine grants certificates but restricts the steward to baseline
-	// configuration only (no secrets, no scripts) until an administrator promotes it.
+	// DecisionQuarantine leaves the registration pending: no certificate is issued until
+	// an operator approves it.
 	DecisionQuarantine ApprovalDecision = "quarantine"
 
-	// registrationWorkflowName is the well-known name for the registration approval workflow.
-	// Operators replace this workflow to customise approval logic.
+	// registrationWorkflowName is the name of the workflow WorkflowApprovalHook looks up.
+	// The controller does not wire that hook, so a stored workflow of this name is not
+	// run for a registration.
 	registrationWorkflowName = "steward-registration-approval"
 
 	// registrationDecisionVar is the workflow output variable that holds the approval decision.
-	// Valid values: "approve", "reject", "quarantine". Absent or unrecognised → approve.
+	// Valid values: "approve", "reject", "quarantine". Absent or unrecognised → quarantine.
 	registrationDecisionVar = "registration_decision"
 
 	// registrationRejectionReasonVar is an optional workflow output variable for a human-readable
@@ -103,8 +105,8 @@ type RegistrationApprovalHook interface {
 }
 
 // AlwaysApproveHook approves every valid registration unconditionally.
-// Used only for the deprecated "auto-approve" workflow alias and as a fallback
-// when no workflow engine is available. Dev/test environments only (Issue #1695).
+// Used only for the deprecated registration.workflow value "auto-approve".
+// Dev/test environments only (Issue #1695).
 type AlwaysApproveHook struct{}
 
 // Evaluate always returns DecisionApprove.
@@ -201,19 +203,25 @@ func (h *IPTrustApprovalHook) sourceIPTrusted(ctx context.Context, tenantID, ip 
 }
 
 // WorkflowApprovalHook delegates registration approval to the workflow engine.
+// The controller does not wire it: wireRegistrationApprovalHook
+// (features/controller/server/server.go) selects the IP-trust, manual-review or
+// auto-approve hook.
 //
 // On each call it looks up the workflow named "steward-registration-approval" in the
-// configured store, scoped to the token's tenant.  If the workflow is not found it
-// falls back to approve so that the absence of a workflow is equivalent to the
-// default accept-all policy.
+// configured store, scoped to the token's tenant, and uses the latest version that parses
+// (a deprecated version only when all are deprecated). It approves in three cases only:
+//   - no version of that workflow is stored for the tenant;
+//   - the workflow's Variables map contains {"policy": "accept"}; the engine is not
+//     invoked;
+//   - the run completed and its "registration_decision" variable is "approve".
 //
-// Short-circuit: if the workflow's Variables map contains {"policy": "accept"} the
-// engine is not invoked and the decision is approve immediately.  This matches the
-// built-in default workflow shipped with CFGMS.
-//
-// For workflows that run steps, the decision is read from the "registration_decision"
-// output variable after execution completes.  An optional "registration_rejection_reason"
-// variable provides a human-readable reason for audit logging.
+// A completed run may also decide "reject" or "quarantine", with an optional
+// human-readable "registration_rejection_reason". A completed run with no decision, or
+// with any other value, quarantines. Everything else fails closed, DecisionQuarantine
+// with an error: no engine or config store, a cancelled request context, a store that
+// cannot be read, stored versions of which none parses, a run that cannot start, and a
+// run that is cut short or ends in any state other than completed, whatever variables it
+// set.
 type WorkflowApprovalHook struct {
 	engine      *workflow.Engine
 	configStore cfgconfig.ConfigStore
@@ -235,17 +243,22 @@ func NewWorkflowApprovalHook(
 
 // Evaluate runs the registration approval workflow and returns the decision.
 // The workflow is looked up using the token's TenantID so that different tenants
-// can configure different approval policies.
+// can configure different approval policies. Every error comes with DecisionQuarantine.
 func (h *WorkflowApprovalHook) Evaluate(ctx context.Context, input RegistrationInput) (ApprovalDecision, string, error) {
-	// Fail open on cancelled context to avoid blocking legitimate registrations.
-	if err := ctx.Err(); err != nil {
-		return DecisionApprove, "", ctx.Err()
+	if h.engine == nil || h.configStore == nil {
+		return DecisionQuarantine, "", errors.New("registration approval workflow unavailable: no workflow engine or config store")
 	}
 
-	store := workflow.NewWorkflowStore(h.configStore, input.Token.TenantID)
-	vw, err := store.GetLatestWorkflow(ctx, registrationWorkflowName)
+	vw, err := h.storedWorkflow(ctx, input.Token.TenantID)
 	if err != nil {
-		// No workflow configured: accept-all default behaviour.
+		return DecisionQuarantine, "", fmt.Errorf("registration approval workflow could not be read: %w", err)
+	}
+	// After the read, because a store may ignore the context: the approve cases below
+	// that run nothing hold for a live request only.
+	if err := ctx.Err(); err != nil {
+		return DecisionQuarantine, "", fmt.Errorf("registration request cancelled: %w", err)
+	}
+	if vw == nil {
 		h.logger.Info("No registration approval workflow configured, approving by default")
 		return DecisionApprove, "", nil
 	}
@@ -255,6 +268,46 @@ func (h *WorkflowApprovalHook) Evaluate(ctx context.Context, input RegistrationI
 		return DecisionApprove, "", nil
 	}
 
+	exec, err := h.runToEnd(ctx, vw, input)
+	if err != nil {
+		return DecisionQuarantine, "", err
+	}
+	decision, reason := h.registrationDecisionOf(exec)
+	return decision, reason, nil
+}
+
+// storedWorkflow returns the latest version of the registration approval workflow that
+// parses, or nil when no version is stored for the tenant. The version list leaves out
+// entries that do not parse, so an empty list is checked against the stored entries: when
+// versions are stored and none parses, that is an error, never "no workflow".
+func (h *WorkflowApprovalHook) storedWorkflow(ctx context.Context, tenantID string) (*workflow.VersionedWorkflow, error) {
+	store := workflow.NewWorkflowStore(h.configStore, tenantID)
+	versions, err := store.ListWorkflowVersions(ctx, registrationWorkflowName)
+	if err != nil {
+		return nil, err
+	}
+	if len(versions) > 0 {
+		return store.GetLatestWorkflow(ctx, registrationWorkflowName)
+	}
+
+	entries, err := h.configStore.ListConfigs(ctx, &cfgconfig.ConfigFilter{
+		TenantID:  tenantID,
+		Namespace: workflow.WorkflowNamespace,
+		Names:     []string{registrationWorkflowName},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list stored workflow entries: %w", err)
+	}
+	if len(entries) > 0 {
+		return nil, fmt.Errorf("none of the %d stored versions can be parsed", len(entries))
+	}
+	return nil, nil
+}
+
+// runToEnd runs vw for the registration and returns its execution once the run has
+// completed. A run that does not start, that is cut short or that ends in any other state
+// is an error.
+func (h *WorkflowApprovalHook) runToEnd(ctx context.Context, vw *workflow.VersionedWorkflow, input RegistrationInput) (*workflow.WorkflowExecution, error) {
 	// Build input variables passed to the workflow execution.
 	vars := map[string]interface{}{
 		"tenant_id": input.Token.TenantID,
@@ -268,34 +321,37 @@ func (h *WorkflowApprovalHook) Evaluate(ctx context.Context, input RegistrationI
 	// The run is held to the permission list a person set on this version (Epic #6900).
 	exec, err := h.engine.ExecuteWorkflow(workflow.WithPermissionListOf(ctx, vw, input.Token.TenantID), vw.Workflow, vars)
 	if err != nil {
-		return DecisionApprove, "", fmt.Errorf("registration approval workflow failed to start: %w", err)
+		return nil, fmt.Errorf("registration approval workflow failed to start: %w", err)
 	}
 
-	// Wait for the workflow to complete or the request context to be cancelled.
 	select {
 	case <-exec.Done:
 	case <-ctx.Done():
 		exec.Cancel()
-		return DecisionApprove, "", ctx.Err()
 	}
-
-	decision, reason := registrationDecisionOf(exec)
-	return decision, reason, nil
+	// Both channels can be ready at once; a cancelled request never takes a decision.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("registration request cancelled during the approval workflow: %w", err)
+	}
+	// The engine also returns an execution, with no error, for a run it did not start
+	// because it is shut down. Only the status tells that run from a completed one.
+	if status := exec.GetStatus(); status != workflow.StatusCompleted {
+		return nil, fmt.Errorf("registration approval workflow run %s did not complete: status %s", exec.ID, status)
+	}
+	// A try step can swallow the interruption of an engine shutdown or of the workflow's
+	// own timeout; the engine then records the run as completed. Its context tells.
+	if err := exec.Context.Err(); err != nil {
+		return nil, fmt.Errorf("registration approval workflow run %s was cut short: %w", exec.ID, err)
+	}
+	return exec, nil
 }
 
-// registrationDecisionOf reads the decision and rejection reason the finished
-// registration workflow wrote into its variables.
-func registrationDecisionOf(exec *workflow.WorkflowExecution) (ApprovalDecision, string) {
-	decisionVal, ok := exec.GetVariable(registrationDecisionVar)
-	if !ok {
-		// Workflow completed without setting a decision: approve.
-		return DecisionApprove, ""
-	}
-
-	decisionStr, ok := decisionVal.(string)
-	if !ok {
-		return DecisionApprove, ""
-	}
+// registrationDecisionOf reads the decision and rejection reason a completed
+// registration workflow wrote into its variables. Without a valid decision it
+// quarantines.
+func (h *WorkflowApprovalHook) registrationDecisionOf(exec *workflow.WorkflowExecution) (ApprovalDecision, string) {
+	decisionVal, _ := exec.GetVariable(registrationDecisionVar)
+	decisionStr, _ := decisionVal.(string)
 
 	var reason string
 	if reasonVal, ok := exec.GetVariable(registrationRejectionReasonVar); ok {
@@ -304,12 +360,16 @@ func registrationDecisionOf(exec *workflow.WorkflowExecution) (ApprovalDecision,
 		}
 	}
 
-	switch ApprovalDecision(decisionStr) {
-	case DecisionReject, DecisionQuarantine:
-		return ApprovalDecision(decisionStr), reason
-	default:
-		// "approve" and any unrecognised value → approve.
+	switch decision := ApprovalDecision(decisionStr); decision {
+	case DecisionApprove:
 		return DecisionApprove, ""
+	case DecisionReject, DecisionQuarantine:
+		return decision, reason
+	default:
+		h.logger.Warn("Registration approval workflow completed without a valid decision, quarantining",
+			"execution_id", exec.ID,
+			"decision", logging.SanitizeLogValue(decisionStr))
+		return DecisionQuarantine, ""
 	}
 }
 
@@ -332,9 +392,8 @@ var ManualReviewApprovalHookStoreRequirements = []interfaces.StoreRequirement{
 	},
 }
 
-// ManualReviewApprovalHook stores incoming registration requests in the durable
-// PendingRegistrationStore and returns DecisionQuarantine so the steward is held
-// in a restricted state until an operator approves or denies via the CLI (#1522-B).
+// ManualReviewApprovalHook returns DecisionQuarantine for every registration, so each one
+// stays pending until an operator approves or denies it (#1522-B).
 //
 // A background goroutine sweeps for expired records every minute and marks them
 // as timed-out so operators can distinguish expired requests from active ones. In
@@ -383,16 +442,10 @@ func (h *ManualReviewApprovalHook) Stop() {
 	<-h.done
 }
 
-// Evaluate stores the registration request in the pending queue and returns
-// DecisionQuarantine so the steward receives certificates but is restricted to
-// baseline configuration until an operator acts.
-//
-// Manual-review mode fails closed: when the hook cannot record the request
-// (cancelled context or store error) it still returns DecisionQuarantine with a
-// nil error, so the steward is held in a restricted state rather than admitted.
-// Returning a non-nil error here would cause the registration handler to default
-// to approve, which would silently bypass the operator review this mode exists to
-// enforce.
+// Evaluate returns DecisionQuarantine for every registration, also when the request
+// context is cancelled, always with a nil error. The registration handler records the
+// pending entry and issues no certificate until an operator approves it.
+// The registration handler also quarantines on a non-nil error.
 func (h *ManualReviewApprovalHook) Evaluate(ctx context.Context, input RegistrationInput) (ApprovalDecision, string, error) {
 	if err := ctx.Err(); err != nil {
 		h.logger.Warn("ManualReviewApprovalHook: context cancelled, quarantining",
