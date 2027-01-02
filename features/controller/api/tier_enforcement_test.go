@@ -163,8 +163,8 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/accounts/test-user/certs/bind", "cert-binding:bind"},
 	{"POST", "/api/v1/accounts/test-user/certs/revoke/testserial", "cert-binding:revoke"},
 	{"POST", "/api/v1/accounts/test-user/certs/rotate/testserial", "cert-binding:rotate"},
-	// A question about the fleet, and a raw query (Issue #3569, #6542) — a query may reach
-	// sensitive host state; RequireUserPresence mirrors module:approve/module:reject.
+	// A question about the fleet, and a raw query (Issue #3569, #6542): a strong session,
+	// no presence tap.
 	{"POST", "/api/v1/query", "osquery:execute"},
 	{"POST", "/api/v1/query/raw", "osquery:execute"},
 	// osquery:list-catalog (Issue #5449) is intentionally absent: a read of the names of

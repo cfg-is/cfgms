@@ -263,7 +263,7 @@ func askOnNode(t *testing.T, node, server *Server, person *Principal, path strin
 	t.Helper()
 	createTestTenant(t, server, "client-1", asMSPA)
 	server.fleetQuery = node.fleetQuery
-	rec := routeCall(t, server, person, http.MethodPost, path, body, "osquery:execute")
+	rec := routeCall(t, server, person, http.MethodPost, path, body, "")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	return rec
 }

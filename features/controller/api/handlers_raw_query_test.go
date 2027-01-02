@@ -50,7 +50,7 @@ func rawServer(t *testing.T, name string, tables []string, devices ...fleet.Stew
 // postRawQuery sends the request through the whole router.
 func postRawQuery(t *testing.T, server *Server, p *Principal, body any) *httptest.ResponseRecorder {
 	t.Helper()
-	return routeCall(t, server, p, http.MethodPost, "/api/v1/query/raw", body, "osquery:execute")
+	return routeCall(t, server, p, http.MethodPost, "/api/v1/query/raw", body, "")
 }
 
 func rawBySelector(sql string) fleetRawQueryRequest {

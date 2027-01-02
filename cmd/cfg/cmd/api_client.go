@@ -2745,9 +2745,8 @@ func (c *APIClient) FleetQueryKinds(ctx context.Context) (*FleetKinds, json.RawM
 	return &kinds, raw, err
 }
 
-// FleetQuery calls POST /api/v1/query. The route is Strong + presence gated; the step-up
-// relay on the client answers the challenge. It also returns the data as the controller
-// sent it.
+// FleetQuery calls POST /api/v1/query. The route needs Strong assurance and no presence
+// tap. It also returns the data as the controller sent it.
 func (c *APIClient) FleetQuery(ctx context.Context, question FleetQueryRequest) (*FleetAnswer, json.RawMessage, error) {
 	return c.fleetAnswerCall(ctx, "/api/v1/query", question)
 }
