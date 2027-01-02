@@ -40,7 +40,6 @@ func newMinimalTLSServer(t *testing.T, certMgr *cert.Manager, haManager *ha.Mana
 // and populates ClientCAs from the controller CA. This enables mTLS admin cert auth while
 // allowing clients without certs to fall through to API-key auth.
 func TestSetupManagedTLS_RequestsClientCertWhenCertManagerSet(t *testing.T) {
-	t.Parallel()
 	certMgr := newTLSTestCertManager(t)
 	server := newMinimalTLSServer(t, certMgr, nil)
 
@@ -59,7 +58,6 @@ func TestSetupManagedTLS_RequestsClientCertWhenCertManagerSet(t *testing.T) {
 // ClientAuth = VerifyClientCertIfGiven because cert management (not HA mode) is the
 // determining factor. This exercises the GetDeploymentMode() != ClusterMode branch.
 func TestSetupManagedTLS_SingleServerMode_VerifyClientCertIfGiven(t *testing.T) {
-	t.Parallel()
 	certMgr := newTLSTestCertManager(t)
 
 	haManager, err := ha.NewManager(ha.DefaultConfig(), logging.NewNoopLogger(), nil)
@@ -204,7 +202,6 @@ func TestSetupLegacyTLS_MissingCertFile(t *testing.T) {
 // TestSetupLegacyTLS_MissingKeyFile verifies the second error branch: server.crt
 // exists but server.key does not, so the key read fails after a successful cert read.
 func TestSetupLegacyTLS_MissingKeyFile(t *testing.T) {
-	t.Parallel()
 	certDir := t.TempDir()
 	writeLegacyCertFiles(t, certDir)
 	require.NoError(t, os.Remove(filepath.Join(certDir, "server.key")))

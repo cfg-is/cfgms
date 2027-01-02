@@ -226,7 +226,6 @@ func TestHandleCreateJob_RepeatedTermRefused(t *testing.T) {
 //	POST /api/v1/jobs with selector="all" and batch_size=3; assert response 202
 //	and store.GetBatchJob returns a record with Config.BatchSize==3.
 func TestHandleCreateJob_AllSelector_Returns202AndPersists(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
@@ -671,7 +670,6 @@ func TestHandleGetJob_SessionPrincipal_OwnTenantAllowed(t *testing.T) {
 //   - AssuranceBasic (admin) principal gets global access regardless of the job's tenant.
 //   - AssuranceMachine (API key) principal is confined to its own tenant.
 func TestJobsTenantIsolation_AssuranceBoundary(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name       string
 		principal  *Principal
@@ -996,7 +994,6 @@ func TestHandleListJobs_CrossTenantIsolation(t *testing.T) {
 // [REQUIRED TEST] TestHandleListJobs_PaginationClamping verifies that limit/offset
 // clamping mirrors the convention in handlers_audit.go.
 func TestHandleListJobs_PaginationClamping(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	server.batchJobStore = newTestBatchJobStoreForAPI()
 
@@ -1343,7 +1340,6 @@ func jobData(t *testing.T, rec *httptest.ResponseRecorder) map[string]interface{
 }
 
 func TestJobControl_PermissionJobsWriteRequired(t *testing.T) {
-	t.Parallel()
 	for _, action := range jobControlActions {
 		t.Run(action.name, func(t *testing.T) {
 			env := newJobControlEnv(t)
@@ -1367,7 +1363,6 @@ func TestJobControl_PermissionJobsWriteRequired(t *testing.T) {
 }
 
 func TestJobControl_OtherTenantAnswersAsUnknownID(t *testing.T) {
-	t.Parallel()
 	for _, action := range jobControlActions {
 		t.Run(action.name, func(t *testing.T) {
 			env := newJobControlEnv(t)
@@ -1391,7 +1386,6 @@ func TestJobControl_OtherTenantAnswersAsUnknownID(t *testing.T) {
 }
 
 func TestJobControl_GlobalAdminControlsTenantlessJob(t *testing.T) {
-	t.Parallel()
 	for _, action := range jobControlActions {
 		t.Run(action.name, func(t *testing.T) {
 			env := newJobControlEnv(t)
@@ -1406,7 +1400,6 @@ func TestJobControl_GlobalAdminControlsTenantlessJob(t *testing.T) {
 }
 
 func TestJobControl_StateConflict(t *testing.T) {
-	t.Parallel()
 	terminal := []business.BatchJobStatus{
 		business.BatchJobStatusCompleted, business.BatchJobStatusFailed,
 		business.BatchJobStatusRolledBack, business.BatchJobStatusCancelled,
@@ -1524,7 +1517,6 @@ func businessStartStatus(action jobControlAction) business.BatchJobStatus {
 }
 
 func TestJobControl_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	for _, action := range jobControlActions {
 		for _, tc := range noActorCases("tenant-a") {
 			t.Run(action.name+"/"+tc.name, func(t *testing.T) {
@@ -1544,7 +1536,6 @@ func TestJobControl_NoActor_Returns401(t *testing.T) {
 }
 
 func TestJobControl_NilStore_Returns503(t *testing.T) {
-	t.Parallel()
 	for _, action := range jobControlActions {
 		t.Run(action.name, func(t *testing.T) {
 			env := newJobControlEnv(t)
@@ -1673,7 +1664,6 @@ func TestJobControl_PauseThenCancel_ListsBothInOrder(t *testing.T) {
 }
 
 func TestJobControl_RootCallerNeedsCrossingForClientTenantJob(t *testing.T) {
-	t.Parallel()
 	for _, action := range jobControlActions {
 		t.Run(action.name, func(t *testing.T) {
 			env := newJobControlEnv(t)
@@ -1796,7 +1786,6 @@ func (s *faultJobStore) TransitionBatchJobStatus(ctx context.Context, id string,
 }
 
 func TestJobControl_StoreFailures_Return500WithFixedMessage(t *testing.T) {
-	t.Parallel()
 	const injected = "db down\nINJECTED-LINE"
 	cases := []struct {
 		name    string
@@ -1834,7 +1823,6 @@ func TestJobControl_StoreFailures_Return500WithFixedMessage(t *testing.T) {
 }
 
 func TestJobControl_JobVanishesBetweenReads_Returns404(t *testing.T) {
-	t.Parallel()
 	for _, action := range jobControlActions {
 		t.Run(action.name, func(t *testing.T) {
 			env := newJobControlEnv(t)
@@ -1864,7 +1852,6 @@ func TestJobControl_CancelOfFailurePauseSucceeds(t *testing.T) {
 }
 
 func TestJobControl_PauseAndCancelOfPendingJobSucceed(t *testing.T) {
-	t.Parallel()
 	for _, action := range []jobControlAction{jobActionPause, jobActionCancel} {
 		t.Run(action.name, func(t *testing.T) {
 			env := newJobControlEnv(t)
@@ -1962,7 +1949,6 @@ func TestJobControl_ResumeWithoutFleetQuery_Returns503(t *testing.T) {
 // TestHandleCreateJob_LeavesOutRetiredStewards: a job neither counts nor stores a
 // deregistered or revoked steward; a job naming one has no target.
 func TestHandleCreateJob_LeavesOutRetiredStewards(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
 	store, _ := newTestSQLiteJobAndUpgradeStores(t)

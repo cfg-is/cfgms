@@ -204,7 +204,6 @@ func byIDs(kind string, ids []string, filters ...fleetQueryFilter) fleetQueryReq
 }
 
 func TestFleetQuery_StoredFactsWithoutAskingAnyDevice(t *testing.T) {
-	t.Parallel()
 	offline := fqDevice("d-off", qaClient, "linux")
 	offline.Status = "offline"
 	server, person := fqServer(t, fqDevice("d-a", asMSPA, "linux"), offline,
@@ -244,7 +243,6 @@ func TestFleetQuery_StoredFactsWithoutAskingAnyDevice(t *testing.T) {
 }
 
 func TestFleetQuery_AStoredRecordThatCannotBeReadHasFailed(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t, fqDevice("d-a", asMSPA, "linux"))
 	cfg := fleetStorage.DefaultConfig()
 	cfg.DataDir = t.TempDir()
@@ -267,7 +265,6 @@ func TestFleetQuery_AStoredRecordThatCannotBeReadHasFailed(t *testing.T) {
 }
 
 func TestFleetQuery_AStoreThatFailsGivesNoErrorTextToTheCaller(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t, fqDevice("d-a", asMSPA, "linux"))
 	fqStored(t, server, nil, map[string][]string{"d-a": {"prod"}})
 	require.NoError(t, server.controllerService.TagStore().Close())
@@ -278,7 +275,6 @@ func TestFleetQuery_AStoreThatFailsGivesNoErrorTextToTheCaller(t *testing.T) {
 }
 
 func TestFleetQuery_APanicGivesThePlaceBack(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t)
 	fqStored(t, server, nil, nil)
 	question, err := stewardosquery.NewQuestion("os", nil)
@@ -397,7 +393,6 @@ func TestFleetQuery_TheTimeLimitEndsTheLiveWork(t *testing.T) {
 }
 
 func TestFleetQuery_StoredFactsNotReadInTimeHaveFailed(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t)
 	fqStored(t, server, map[string]map[string]string{"d-a": {"os": "linux"}}, map[string][]string{"d-a": {"prod"}})
 	for _, kind := range []string{"os", "custom_properties"} {
@@ -418,7 +413,6 @@ func TestFleetQuery_StoredFactsNotReadInTimeHaveFailed(t *testing.T) {
 }
 
 func TestFleetQuery_StoredFactsOfMoreThanOneBatch(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t)
 	last := fmt.Sprintf("d-%05d", storedReadBatch)
 	fqStored(t, server, map[string]map[string]string{"d-00000": {"os": "linux"}, last: {"os": "linux"}}, nil)
@@ -442,7 +436,6 @@ func TestFleetQuery_StoredFactsOfMoreThanOneBatch(t *testing.T) {
 }
 
 func TestFleetQuery_StoredAndLiveQuestionsHaveTheirOwnPlaces(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t, fqDevice("d-a", asMSPA, "linux"))
 	fqStored(t, server, map[string]map[string]string{"d-a": {"os": "linux"}}, nil)
 
@@ -459,7 +452,6 @@ func TestFleetQuery_StoredAndLiveQuestionsHaveTheirOwnPlaces(t *testing.T) {
 }
 
 func TestFleetQuery_DevicesOutsideTheReachAreNeverInAnAnswer(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t, fqDevice("d-client", qaClient, "linux"), fqDevice("d-own", asMSPA, "linux"),
 		fqDevice("d-sibling", asMSPB, "linux"), fqDevice("d-root", testRootTenantID, "linux"))
 	fqStored(t, server, nil, nil)
@@ -488,7 +480,6 @@ func TestFleetQuery_DevicesOutsideTheReachAreNeverInAnAnswer(t *testing.T) {
 }
 
 func TestFleetQuery_ARootCallerNeedsACrossing(t *testing.T) {
-	t.Parallel()
 	server, _ := fqServer(t, fqDevice("d-own", asMSPA, "linux"))
 	wireCrossingStore(t, server)
 	askingKinds(t, server, testRootTenantID, "fq-root", 60, "os")
@@ -520,7 +511,6 @@ func TestFleetQuery_ARootCallerNeedsACrossing(t *testing.T) {
 }
 
 func TestFleetQuery_KindsOfATenant(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t, fqDevice("d-own", asMSPA, "linux"), fqDevice("d-client", qaClient, "linux"))
 	fqStored(t, server, nil, nil)
 	refusedWith(t, postFleetQuery(t, server, person, fleetQueryRequest{Kind: "memory", Selector: "all"}),
@@ -536,7 +526,6 @@ func TestFleetQuery_KindsOfATenant(t *testing.T) {
 // An account holds roles of its own tenant only, so the reach that differs between
 // the tenants of one question is built here.
 func TestFleetQuery_ATenantWhereTheKindIsNotGrantedIsRefused(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t)
 	fqStored(t, server, nil, nil)
 	set, ok := stewardosquery.ShippedQuerySet(stewardosquery.AllSetID)
@@ -579,7 +568,6 @@ func TestFleetQuery_NothingIsAskedWithoutTheAuditRecord(t *testing.T) {
 }
 
 func TestFleetQuery_Refusals(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t, fqDevice("d-own", asMSPA, "linux"))
 	fqStored(t, server, nil, nil)
 	many := make([]string, maxQuestionDevices+1)
@@ -625,7 +613,6 @@ func TestFleetQuery_Refusals(t *testing.T) {
 }
 
 func TestFleetQuery_TheLimitOfTheRole(t *testing.T) {
-	t.Parallel()
 	server := askerServer(t)
 	server.fleetQuery = seededFleetQuery()
 	askingKinds(t, server, asMSPA, "fq-once", 1, "os")
@@ -698,7 +685,6 @@ func TestFleetQuery_KindsRouteRequiresPermission(t *testing.T) {
 }
 
 func TestFleetQuery_TheAuditRecordsNameEveryDevice(t *testing.T) {
-	t.Parallel()
 	server, _ := fqServer(t)
 	fqStored(t, server, nil, nil)
 	asker := askerOf(t, server, fqPerson(t, server, "fq-audited", asMSPA, "fq-role"))
@@ -764,7 +750,6 @@ func (unlistedStewards) ListStewards(context.Context) ([]*business.StewardRecord
 // TestFleetQuery_DecidesByTheRecordedTenant: a device is asked as one of the tenant that
 // its record names, and nothing is asked when the records cannot be read.
 func TestFleetQuery_DecidesByTheRecordedTenant(t *testing.T) {
-	t.Parallel()
 	server, person := fqServer(t)
 	svc := service.NewControllerService(logging.NewNoopLogger())
 	server.controllerService = svc

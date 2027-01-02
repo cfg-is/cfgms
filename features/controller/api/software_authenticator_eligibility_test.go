@@ -196,7 +196,6 @@ func TestSoftwareAuthenticatorEligibility_FailsClosedWithoutTenantStore(t *testi
 // route for account:set-software-authenticator (Strong): a root caller holding the
 // permission below that floor cannot set the flag, so the pre-check says so.
 func TestSoftwareAuthenticatorEligibility_CallerMaySetFlagAppliesAssuranceFloor(t *testing.T) {
-	t.Parallel()
 	f := newFlagFixture(t)
 	f.srv.SetSoftwareAuthenticatorTenants([]string{"client-1"})
 

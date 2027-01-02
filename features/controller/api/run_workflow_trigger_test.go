@@ -140,7 +140,6 @@ func (f *rwTriggers) finishedExec(t *testing.T, id string) *workflow.WorkflowExe
 // 8. A schedule of a published script version fires and runs, and refuses once no
 // person's tapped publish of the script version holds.
 func TestRunWorkflowTrigger_ScheduleQueuesStoredInputs(t *testing.T) {
-	t.Parallel()
 	f := newRWTriggers(t)
 	tr := f.created(t, map[string]interface{}{
 		"name": "nightly-probe", "type": "schedule", "variables": storedInputs(),
@@ -193,7 +192,6 @@ func TestRunWorkflowTrigger_ScheduleQueuesStoredInputs(t *testing.T) {
 }
 
 func TestRunWorkflowTrigger_EventPayloadNeverSetsRunInputs(t *testing.T) {
-	t.Parallel()
 	f := newRWTriggers(t)
 	tr := f.created(t, map[string]interface{}{
 		"name": "on-ticket", "type": "webhook", "variables": storedInputs(),
@@ -227,7 +225,6 @@ func TestRunWorkflowTrigger_EventPayloadNeverSetsRunInputs(t *testing.T) {
 }
 
 func TestRunWorkflowTrigger_SetupRefusals(t *testing.T) {
-	t.Parallel()
 	f := newRWTriggers(t)
 	f.receive(t, publishTenant, "1.1.0", "#!/bin/bash\necho received\n")
 	sched := func(vars map[string]interface{}) map[string]interface{} {
@@ -285,7 +282,6 @@ func (f *rwTriggers) fireRefusedFor(t *testing.T, tr *trigger.Trigger) string {
 // set-up pinned: content changed under the same script version (published again by a
 // person), or another library of the trigger tenant's chain holding the same script id.
 func TestRunWorkflowTrigger_FireRefusedWhenTheDerivedContentIsNotThePin(t *testing.T) {
-	t.Parallel()
 	schedule := func(f *rwTriggers) *trigger.Trigger {
 		return f.created(t, map[string]interface{}{
 			"name": "nightly-probe", "type": "schedule", "variables": storedInputs(),
@@ -335,7 +331,6 @@ func (f *rwTriggers) relayExecute(t *testing.T, origin business.RunOrigin, versi
 // unpublished version is refused version_not_verified, and once what the publisher set
 // up is revoked, the published version is refused too.
 func TestRunWorkflowTrigger_RunOfATriggerStartsAPublishedScriptRunThroughTheRelay(t *testing.T) {
-	t.Parallel()
 	f := newRWTriggers(t)
 	tr := f.created(t, map[string]interface{}{
 		"name": "nightly-probe", "type": "schedule", "variables": storedInputs(),
@@ -384,7 +379,6 @@ func TestRunWorkflowTrigger_RunOfATriggerStartsAPublishedScriptRunThroughTheRela
 // trigger and sends it back with the fields of its form. The stored run inputs stay, and an
 // edit that sends no variables is refused.
 func TestRunWorkflowTrigger_AnEditKeepsTheStoredInputs(t *testing.T) {
-	t.Parallel()
 	f := newRWTriggers(t)
 	tr := f.created(t, map[string]interface{}{
 		"name": "nightly-probe", "type": "schedule", "variables": storedInputs(),
@@ -422,7 +416,6 @@ func TestRunWorkflowTrigger_AnEditKeepsTheStoredInputs(t *testing.T) {
 // run signature (Epic #6900): POST /api/v1/triggers/{id}/execute still takes the
 // trigger:manage presence tap, needs no run signature, and its entries carry none.
 func TestRunWorkflowTrigger_RunNowOfATriggerStillTakesTheTapAndNoSignature(t *testing.T) {
-	t.Parallel()
 	f := newRWTriggers(t)
 	tr := f.created(t, map[string]interface{}{
 		"name": "on-demand-probe", "type": "schedule", "variables": storedInputs(),

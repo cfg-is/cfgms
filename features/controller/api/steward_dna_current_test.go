@@ -216,7 +216,6 @@ resources:
 }
 
 func TestStewardDNACurrent_ChangesReachTheStoreAfterTheNextRun(t *testing.T) {
-	t.Parallel()
 	ctrl := startFlowController(t)
 	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)
 	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
@@ -257,7 +256,6 @@ func TestStewardDNACurrent_ChangesReachTheStoreAfterTheNextRun(t *testing.T) {
 }
 
 func TestStewardDNACurrent_NewConnectionKeepsAWindowsFeature(t *testing.T) {
-	t.Parallel()
 	ctrlLog := &countingLog{CapturingLogger: logging.NewCapturingLogger(), message: "dna_integrity_rejected"}
 	ctrl := startFlowControllerLogged(t, ctrlLog, flowAnyHTTPPort)
 	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)

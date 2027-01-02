@@ -201,7 +201,6 @@ func TestLauncherRollout_WritesNeedDispatchPermission(t *testing.T) {
 }
 
 func TestLauncherRollout_StartNeedsTapForPerson(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherVersion(lrVersion)
 
@@ -214,7 +213,6 @@ func TestLauncherRollout_StartNeedsTapForPerson(t *testing.T) {
 }
 
 func TestLauncherRollout_HaltAndRollbackNeedNoTap(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherVersion(lrOlderVersion)
 	f.seedStewardDeclaration(lrVersion)
@@ -226,7 +224,6 @@ func TestLauncherRollout_HaltAndRollbackNeedNoTap(t *testing.T) {
 }
 
 func TestLauncherRollout_StartStoresDeclarationAtStewardLevel(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherVersion(lrVersion)
 	reboot := &stewardtypes.StewardConfig{}
@@ -253,7 +250,6 @@ func TestLauncherRollout_StartStoresDeclarationAtStewardLevel(t *testing.T) {
 }
 
 func TestLauncherRollout_RollbackAuthorizesLauncherDowngradeOnly(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherVersion(lrVersion)
 	f.approveLauncherVersion(lrOlderVersion)
@@ -279,7 +275,6 @@ func TestLauncherRollout_RollbackAuthorizesLauncherDowngradeOnly(t *testing.T) {
 // requested version must be strictly older than it. Anything else is refused with 409
 // and must go through start (tap and unattended-rollouts gate); nothing is stored.
 func TestLauncherRollout_RollbackOnlyToAnOlderVersionThanDeclared(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	const newer = "v1.6.0"
 	for _, v := range []string{lrVersion, lrOlderVersion, newer, "v1.5.0-rc.1"} {
@@ -317,7 +312,6 @@ func TestLauncherRollout_RollbackOnlyToAnOlderVersionThanDeclared(t *testing.T) 
 }
 
 func TestLauncherRollout_HaltRemovesDeclarationAndKeepsOtherFields(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherVersion(lrOlderVersion)
 	seed := &stewardtypes.StewardConfig{}
@@ -343,7 +337,6 @@ func TestLauncherRollout_HaltRemovesDeclarationAndKeepsOtherFields(t *testing.T)
 }
 
 func TestLauncherRollout_TenantLevelDeclaration(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherVersion(lrVersion)
 	f.approveLauncherVersion(lrOlderVersion)
@@ -426,7 +419,6 @@ func (f *launcherRolloutFixture) approveLauncherIn(ns, version string) {
 // the version is approved in default, or in the namespace of the target tenant and of
 // every subtree tenant with a registered steward.
 func TestLauncherRollout_TenantWriteNeedsApprovalCoveringTheSubtree(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	ctx := context.Background()
 	if _, err := f.srv.tenantManager.CreateTenant(ctx, &tenant.TenantRequest{ID: approveTestTenant, ParentID: testRootTenantID}); err != nil {
@@ -607,7 +599,6 @@ func TestLauncherRollout_StewardWriteTriggersConfigDelivery(t *testing.T) {
 // included, none for a steward outside it or one that is deregistered, revoked,
 // quarantined or tampered. The records exist when the write answers.
 func TestLauncherRollout_TenantWriteDeliversToSubtreeStewards(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherIn("default", lrVersion) // covers the child tenant's steward too
 	ctx := context.Background()
@@ -692,7 +683,6 @@ func (f *launcherRolloutFixture) awaitDeliveries(want map[string]int) {
 // A write that does not change the stored declaration is a no-op: 200, nothing stored,
 // no audit and no delivery.
 func TestLauncherRollout_UnchangedDeclarationIsANoOp(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherVersion(lrVersion)
 
@@ -721,7 +711,6 @@ func TestLauncherRollout_UnchangedDeclarationIsANoOp(t *testing.T) {
 }
 
 func TestLauncherRollout_WritesAreAudited(t *testing.T) {
-	t.Parallel()
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherVersion(lrVersion)
 	f.approveLauncherVersion(lrOlderVersion)
@@ -775,7 +764,6 @@ func TestLauncherRollout_InvalidBody(t *testing.T) {
 // unattended-rollouts setting is on; it can halt and roll back either way. Keys are
 // minted by the real routes and presented as X-API-Key to the real router.
 func TestLauncherRollout_RolloutCredentialGate(t *testing.T) {
-	t.Parallel()
 	f := newGateFixture(t)
 	wireTestStewardBinaryApprovalStore(t, f.srv)
 	require.NoError(t, f.srv.controllerService.RegisterSteward(gateTestSteward, rolloutCredTestTenant, "localhost:7000", "online"))
@@ -829,7 +817,6 @@ func TestLauncherRollout_RolloutCredentialGate(t *testing.T) {
 // the steward cannot be read, on a node with an entry for the steward and on one without. The
 // stored declaration stays, and nothing is audited or recorded for delivery.
 func TestLauncherRollout_RecordedTenantOfTheStewardCannotBeRead(t *testing.T) {
-	t.Parallel()
 	const noEntry = "lr-steward-without-entry"
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherVersion(lrVersion)

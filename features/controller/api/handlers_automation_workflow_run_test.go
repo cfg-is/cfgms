@@ -472,7 +472,6 @@ func (f *workflowRunFixture) workflowAudit(t *testing.T) []*business.AuditEntry 
 // and in the run's list. The audit event names the grant, run, owner tenant, workflow,
 // version and approval hash.
 func TestAutomationWorkflowRun_ApprovedPinnedVersionRunsAndIsReadable(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	stored := f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("only-step", time.Millisecond)))
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
@@ -522,7 +521,6 @@ func TestAutomationWorkflowRun_ApprovedPinnedVersionRunsAndIsReadable(t *testing
 // [REQUIRED TEST] Omitting the version is a 400 and "latest" is not a version, so a
 // grant has no way to run the latest; nothing starts. Each refusal is audited.
 func TestAutomationWorkflowRun_VersionIsRequiredAndNeverLatest(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("s", time.Millisecond)))
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
@@ -552,7 +550,6 @@ func TestAutomationWorkflowRun_VersionIsRequiredAndNeverLatest(t *testing.T) {
 // earlier content, a new version has none, and an older approved version is never used
 // in its place. The pending change is not run and nothing starts.
 func TestAutomationWorkflowRun_EditedUnpublishedVersionIsRefused(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("approved-step", time.Millisecond)))
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
@@ -594,7 +591,6 @@ func TestAutomationWorkflowRun_EditedUnpublishedVersionIsRefused(t *testing.T) {
 // found, and a grant whose own tenant is the run tenant cannot see an ancestor's
 // workflow: the ceiling decides, never the request.
 func TestAutomationWorkflowRun_WorkflowOfAnotherTenantIsNotFound(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	require.NoError(t, f.approvals.SetMode(context.Background(), runMSP, LibraryKindWorkflow, ApprovalModeApprove, "admin"))
 	for _, owner := range []string{runOther, runClient2, runSiteA} {
@@ -627,7 +623,6 @@ func TestAutomationWorkflowRun_WorkflowOfAnotherTenantIsNotFound(t *testing.T) {
 // a request cannot raise it: a field, a query parameter and a header naming a higher
 // tenant change nothing, and the approver resolves scripts under the ceiling it is handed.
 func TestAutomationWorkflowRun_RequestCannotRaiseTheCeiling(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.approveWorkflow(t, runMSP, f.putWorkflow(t, runMSP, versionedWorkflow(t, "msp-owned", "1.0.0", nil, delayStep("s", time.Millisecond))))
 	require.NoError(t, f.approvals.SetMode(context.Background(), runMSP, LibraryKindWorkflow, ApprovalModeApprove, "admin"))
@@ -671,7 +666,6 @@ func TestAutomationWorkflowRun_RequestCannotRaiseTheCeiling(t *testing.T) {
 // [REQUIRED TEST] Executions started by another run are not readable, by id or in the
 // list, and an unknown id answers the same 404.
 func TestAutomationWorkflowRun_ExecutionsOfAnotherRunAreNotReadable(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("s", time.Millisecond)))
 	runA := f.beginOK(t, f.cred, runClient1, "ticket-a")
@@ -715,7 +709,6 @@ func runTenantCtx(tenantID string) context.Context {
 // [REQUIRED TEST] Inputs are validated against the declared schema and size-capped, and
 // an undeclared input is refused; a refusal names the field and never the value.
 func TestAutomationWorkflowRun_InputsAreValidatedAndBounded(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", []workflow.InputSpec{
 		{Name: "mode", Type: workflow.InputTypeEnum, Options: []string{"fast", "slow"}, Required: true},
@@ -774,7 +767,6 @@ var automationStops = map[string]func(t *testing.T, f *workflowRunFixture, runID
 // run guard's step-1 grant read returned a valid grant, so step 1 is admitted and the
 // guard call for step 2 is the first to see the stop, with no dependence on timing.
 func TestAutomationWorkflowRun_RevocationOrEndStopsAtTheNextStep(t *testing.T) {
-	t.Parallel()
 	for name, stop := range automationStops {
 		t.Run(name, func(t *testing.T) {
 			f := newWorkflowRunFixture(t)
@@ -804,7 +796,6 @@ func TestAutomationWorkflowRun_RevocationOrEndStopsAtTheNextStep(t *testing.T) {
 // read, after the guard's run read, so it can only reach the guard through the grant; an
 // end would be seen by the guard's next call, not this one.
 func TestAutomationWorkflowRun_StopBeforeFirstStep(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil,
 		delayStep("slow-step", time.Millisecond), delayStep("after-stop", time.Millisecond)))
@@ -828,7 +819,6 @@ func TestAutomationWorkflowRun_StopBeforeFirstStep(t *testing.T) {
 // [REQUIRED TEST] An edit that lands between evaluation and engine start cannot run the
 // edited version: the object that was evaluated is the object that runs.
 func TestAutomationWorkflowRun_EditAfterEvaluationCannotRun(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("original-step", time.Millisecond)))
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
@@ -855,7 +845,6 @@ func TestAutomationWorkflowRun_EditAfterEvaluationCannotRun(t *testing.T) {
 // refused starts, a version whose list does not allow it is refused 403 STEP_NOT_PERMITTED,
 // and the run stays bound to its grant whatever the body asks.
 func TestAutomationWorkflowRun_ExecutionFollowsTheContentList(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("s", time.Millisecond)))
 	writes := f.putWorkflow(t, runMSP, versionedWorkflow(t, "writes", "1.0.0", nil,
@@ -916,7 +905,6 @@ func TestAutomationWorkflowRun_ExecutionFollowsTheContentList(t *testing.T) {
 // MSP owner's mode. An unapproved script queues nothing and is recorded as pending for
 // the owner; once approved, the step queues the pinned version.
 func TestAutomationWorkflowRun_ScriptStepNeedsItsOwnApproval(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.setMode(t, runMSP, ApprovalModeApprove)
 	vs := f.publish(t, runMSP, wfRunScript, requestedBody, nil)
@@ -953,7 +941,6 @@ func (f *workflowRunFixture) assertPinnedEntry(t *testing.T, runID string, vs *s
 // ends, so the device queue no longer lists it. The recorded entry is the evidence that
 // outlives that cancellation; this pins down why the queue itself cannot be asserted on.
 func TestAutomationWorkflowRun_ScriptStepQueueEntryIsCancelledAfterResultWait(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.setMode(t, runMSP, ApprovalModeApprove)
 	vs := f.publish(t, runMSP, wfRunScript, requestedBody, nil)
@@ -974,7 +961,6 @@ func TestAutomationWorkflowRun_ScriptStepQueueEntryIsCancelledAfterResultWait(t 
 // The routes are admitted by method and template and nothing else is: the human execute
 // and read routes stay closed to a grant principal, and an unwired engine answers 503.
 func TestAutomationWorkflowRun_RoutesAreAdmittedAndGuarded(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("s", time.Millisecond)))
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
@@ -1007,7 +993,6 @@ func TestAutomationWorkflowRun_RoutesAreAdmittedAndGuarded(t *testing.T) {
 // command is pinned to and the library content hash of that object, and the run's
 // execution read returns both.
 func TestAutomationWorkflowRun_ScriptStepOutputRecordsPinnedVersionAndHash(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	runID, vs := f.stageApprovedScriptRun(t)
 	require.NotEmpty(t, vs.Hash)
@@ -1036,7 +1021,6 @@ func TestAutomationWorkflowRun_ScriptStepOutputRecordsPinnedVersionAndHash(t *te
 // [REQUIRED TEST] A run whose steward answers later than the fixture's default result wait
 // still completes: a test that expects a result does not race that wait.
 func TestAutomationWorkflowRun_ScriptStepCompletesWhenResultArrivesAfterShortWait(t *testing.T) {
-	t.Parallel()
 	const answerAfter = time.Second
 	require.Greater(t, answerAfter, noResultWait)
 	f := newWorkflowRunFixture(t)
@@ -1051,7 +1035,6 @@ func TestAutomationWorkflowRun_ScriptStepCompletesWhenResultArrivesAfterShortWai
 }
 
 func TestStartGrantRun_RecordsArtifactOnGivenStoreAfterGrantStoreCleared(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	stored := f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("only-step", time.Millisecond)))
 	ctx := context.Background()
@@ -1088,7 +1071,6 @@ func TestStartGrantRun_RecordsArtifactOnGivenStoreAfterGrantStoreCleared(t *test
 // grant valid, and refuses once the grant is revoked or the run has ended, so a tail
 // resumed after either stops at its first step. It cannot be built without the stores.
 func TestAutomationWorkflowRun_ResumeGuardFollowsTheRunAndTheGrant(t *testing.T) {
-	t.Parallel()
 	for name, stop := range automationStops {
 		t.Run(name, func(t *testing.T) {
 			f := newWorkflowRunFixture(t)

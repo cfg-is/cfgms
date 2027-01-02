@@ -209,7 +209,6 @@ func requireSweepClean(t *testing.T, out sweepOutcome, required ...[]string) {
 }
 
 func TestRelayExactTenantLock_Sweep(t *testing.T) {
-	t.Parallel()
 	env := newRelayScopeEnv(t)
 	childKey := env.childKeyID(t)
 	forbidden := append(env.stewardsOf("client-1", "msp-b", testRootTenantID), "client-1", "msp-b", childKey)
@@ -248,7 +247,6 @@ func reportDeviceProbe(t *testing.T, get func(method, path, body string) relayRe
 // exactly as an unknown device, and reads its own; an msp-a API key still reads the
 // child's device.
 func TestRelayExactTenantLock_ReportsDeviceBoundary(t *testing.T) {
-	t.Parallel()
 	env := newRelayScopeEnv(t)
 	for _, tc := range []struct {
 		locked string
@@ -288,7 +286,6 @@ func TestRelayExactTenantLock_ReportsDeviceBoundary(t *testing.T) {
 
 // A relay principal locked to the ROOT tenant sees nothing of any tenant below it.
 func TestRelayExactTenantLock_SweepInRootTenant(t *testing.T) {
-	t.Parallel()
 	env := newRelayScopeEnv(t)
 	others := []string{"msp-a", "client-1", "msp-b"}
 	forbidden := append(env.stewardsOf(others...), append(others, env.childKeyID(t))...)
@@ -301,7 +298,6 @@ func TestRelayExactTenantLock_SweepInRootTenant(t *testing.T) {
 // which proves the sweep can see a leak, and that the lock changes nothing for any
 // principal other than a relay principal.
 func TestRelayExactTenantLock_SweepSeesLeaksOfOtherPrincipals(t *testing.T) {
-	t.Parallel()
 	env := newRelayScopeEnv(t)
 	forbidden := append(env.stewardsOf("client-1"), "client-1")
 

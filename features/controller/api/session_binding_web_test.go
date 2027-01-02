@@ -192,7 +192,6 @@ func TestWebChannel_BrowserSessionNeedsNoProofAndAuthenticatorSessionDoes(t *tes
 }
 
 func TestWebChannel_LoginFinishRefusesAnInvalidProof(t *testing.T) {
-	t.Parallel()
 	key := sbNewKey(t)
 
 	used := sbProof(t, key, http.MethodPost, sbLoginPath, "")
@@ -247,7 +246,6 @@ func TestWebChannel_LoginFinishStaleProofByClock(t *testing.T) {
 }
 
 func TestWebChannel_LoginFinishRevokesTheOldSessionOfTheSameKey(t *testing.T) {
-	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	key := sbNewKey(t)
 	oldCookie := sbSessionCookie(sbKeyedLogin(t, srv, username, key))

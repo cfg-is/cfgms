@@ -606,7 +606,6 @@ func TestAccounts_TenantScope_SubtreeInclusion(t *testing.T) {
 // TestAccounts_TenantScope_UnscopedAdminSeesAll verifies that an unscoped mTLS admin
 // (callerTenant == "") still sees all accounts including those in multiple tenants.
 func TestAccounts_TenantScope_UnscopedAdminSeesAll(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	seedAccountTenants(t, server)
 	admin := testAdminPrincipal()
@@ -633,7 +632,6 @@ func TestAccounts_TenantScope_UnscopedAdminSeesAll(t *testing.T) {
 // TestAccounts_RootScope_DeleteWorks verifies that deleting a root-scoped
 // account succeeds and the account is removed from the store.
 func TestAccounts_RootScope_DeleteWorks(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	admin := testAdminPrincipal()
 
@@ -692,7 +690,6 @@ func TestAccounts_Delete_CrossTenantForbidden(t *testing.T) {
 // TestAccounts_Delete_OwnTenantSucceeds verifies a caller scoped to client-1 CAN
 // delete an account belonging to its own tenant.
 func TestAccounts_Delete_OwnTenantSucceeds(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	seedAccountTenants(t, server)
 
@@ -1344,7 +1341,6 @@ func TestAccounts_RevokeFailsClosedOnStoreError(t *testing.T) {
 // fresh enrollment bearer token, because redeeming it would enroll the bearer's own
 // passkey onto a fully provisioned account (Issue #2974).
 func TestAccounts_NoLinkMintedForEnrolledAccount(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	admin := testAdminPrincipal()
 	const username = "enrolled-user"
@@ -1950,7 +1946,6 @@ func TestAccounts_GetRoute_PermissionRequired(t *testing.T) {
 // response is not a "this account is disabled" oracle — no session or CSRF cookie,
 // and a web.passkey.login.failure authentication audit entry.
 func TestAccounts_Disabled_PasskeyLoginFinishRejected(t *testing.T) {
-	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	admin := testAdminPrincipal()
 
@@ -1989,7 +1984,6 @@ func TestAccounts_Disabled_PasskeyLoginFinishRejected(t *testing.T) {
 // Without this, a disabled account keeps full API access until its absolute session
 // timeout (12h) — the exact window the disable control exists to close.
 func TestAccounts_Disabled_RevokesLiveSessions(t *testing.T) {
-	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	admin := testAdminPrincipal()
 
@@ -2158,7 +2152,6 @@ func TestAccounts_Update_UnknownPermissionRejected(t *testing.T) {
 // so clearing it must require an explicit PUT {"disabled": false} — which is the only path
 // that emits an account.enabled audit event.
 func TestAccounts_ResetRetainsDisabled(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	admin := testAdminPrincipal()
 
@@ -2406,7 +2399,6 @@ func TestAccounts_UpdateDisableAndResetCredentials_EmitsBothAudits(t *testing.T)
 // passkeys without cutting the sessions they already minted would leave the attacker's
 // cookie usable for the remainder of the absolute session lifetime (12h).
 func TestAccounts_UpdateResetCredentials_RevokesLiveSessions(t *testing.T) {
-	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	admin := testAdminPrincipal()
 
@@ -2446,7 +2438,6 @@ func TestAccounts_UpdateResetCredentials_RevokesLiveSessions(t *testing.T) {
 // gap on the POST reset path (handleCreateAccount, reset_credentials). Same feature,
 // same guarantee — DSD rule 2, no pre-existing conditions.
 func TestAccounts_CreateResetCredentials_RevokesLiveSessions(t *testing.T) {
-	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	admin := testAdminPrincipal()
 
@@ -2828,7 +2819,6 @@ func (c *listSecretsCapture) snapshot() []listSecretsCall {
 // (TenantID set), bounding what the backend returns before any decryption occurs.
 // The backend honours filter.TenantID per #3438, so a scoped call = bounded decrypt.
 func TestGetAccountByID_DecryptScopedToTenant(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	seedAccountTenants(t, server)
 	admin := testAdminPrincipal()
@@ -2919,7 +2909,6 @@ func TestGetAccountByID_DecryptScopedToTenant(t *testing.T) {
 // This replaces the prior 409-refusal behavior. The certificate is revoked during the
 // delete — an operator no longer needs to revoke bindings manually before deleting.
 func TestAccounts_Delete_CascadesRevokesBindingsAndDeletes(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "offboard-me")
 	serial := provisionTestClientCert(t, certMgr, "offboard-me-laptop")
@@ -2984,7 +2973,6 @@ func setupOffboardingServer(t *testing.T) (*Server, *cert.Manager, session.Manag
 // Issue #3581: full offboarding cascade revokes every bound certificate and every live
 // session (web + CLI, including a cross-node-simulated session).
 func TestAccounts_Offboarding_RevokesAllCertsAndSessions(t *testing.T) {
-	t.Parallel()
 	srv, certMgr, cliMgr, webMgr, store := setupOffboardingServer(t)
 	ctx := context.Background()
 
@@ -3126,7 +3114,6 @@ func newFailingCertManager(t *testing.T) *cert.Manager {
 // cascade disables the account (step 1) but fails at step 2 (cert revocation), returning
 // 500 without proceeding to the delete step.
 func TestAccounts_Offboarding_PartialCertFailureLeavesDisabledAndUndeleted(t *testing.T) {
-	t.Parallel()
 	srv, _ := setupCertBindingServer(t)
 	ctx := context.Background()
 
@@ -3253,7 +3240,6 @@ func seedAccountTenants(t *testing.T, server *Server) {
 // msp-a sees client-1's accounts through ParentID ancestry, and none of
 // msp-b's or the shared-prefix sibling msp-ab's.
 func TestAccounts_ListTenantScope_ParentSeesChildNotSibling(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	seedAccountTenants(t, server)
 	admin := testAdminPrincipal()
@@ -3285,7 +3271,6 @@ func TestAccounts_ListTenantScope_ParentSeesChildNotSibling(t *testing.T) {
 // returned for every account on the page, and a caller without
 // rbac:list-subject-roles gets the list with no roles field.
 func TestAccounts_ListIncludesRoles(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	admin := testAdminPrincipal()
 
@@ -3341,7 +3326,6 @@ func TestAccounts_ListIncludesRoles(t *testing.T) {
 // Issue #5205 [REQUIRED TEST]: a certificate bound between the offboarding read and the
 // disable write is revoked, and the stored account is disabled and keeps the binding.
 func TestOffboarding_CertBoundDuringDisable_IsRevoked(t *testing.T) {
-	t.Parallel()
 	srv, certMgr := setupCertBindingServer(t)
 	race := &raceSecretStore{SecretStore: srv.secretStore}
 	srv.secretStore = race
@@ -3364,7 +3348,6 @@ func TestOffboarding_CertBoundDuringDisable_IsRevoked(t *testing.T) {
 // The retry must stop at the disable: a lost final attempt leaves the record as the
 // competing writer left it, and a credential revocation committed mid-flight survives.
 func TestOffboarding_ConcurrentWrites_PreservedAndExhaustedReturns409(t *testing.T) {
-	t.Parallel()
 	t.Run("revoked credential survives the retry", func(t *testing.T) {
 		srv, certMgr := setupCertBindingServer(t)
 		race := &raceSecretStore{SecretStore: srv.secretStore}
@@ -3425,7 +3408,6 @@ func TestOffboarding_ConcurrentWrites_PreservedAndExhaustedReturns409(t *testing
 // Issue #5205 [REQUIRED TEST]: a moved reset whose old-tenant record is disabled before
 // the old record's removal fails, leaves the old record disabled and no destination.
 func TestCreateAccount_MovedReset_OldRecordChanged_409(t *testing.T) {
-	t.Parallel()
 	srv, race := casRaceServer(t)
 	createCASAccount(t, srv, "moved-race", []string{"steward:list"})
 
@@ -3498,7 +3480,6 @@ func rootAgentPrincipalFor(acct *account) *Principal {
 }
 
 func TestAccounts_RootAgentMayOnlyCreateANewTenantScopedAccount(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	seedTenantTree(t, server)
 	agent := storeRootAccount(t, server, "agent-writer", true)
@@ -3718,7 +3699,6 @@ func TestAccounts_CreatedAt_KeptAcrossCredentialReset(t *testing.T) {
 // store's record time when it is missing or does not parse; GET and list agree in all
 // three cases.
 func TestAccounts_CreatedAt_FromMetadataElseRecordTime(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name         string
 		editMeta     func(map[string]string)

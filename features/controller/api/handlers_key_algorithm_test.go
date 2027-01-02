@@ -113,7 +113,6 @@ func TestDefaultPoPVerifier_P256Vector(t *testing.T) {
 }
 
 func TestHandleRefreshComplete_P256(t *testing.T) {
-	t.Parallel()
 	id := newP256Identity(t)
 	otherP256 := newP256Identity(t)
 	edPub, edPriv := newTestEd25519KeyPair(t)
@@ -230,7 +229,6 @@ func TestHandleRefreshComplete_RevokedP256NeverReachesVerifier(t *testing.T) {
 }
 
 func TestHandleRefreshClaim_P256Algorithm(t *testing.T) {
-	t.Parallel()
 	id := newP256Identity(t)
 	edPub, _ := newTestEd25519KeyPair(t)
 
@@ -274,7 +272,6 @@ func TestHandleRefreshClaim_P256Algorithm(t *testing.T) {
 // ---- Registration ------------------------------------------------------------
 
 func TestHandleRegister_KeyAlgorithmValidation(t *testing.T) {
-	t.Parallel()
 	id := newP256Identity(t)
 	other := newP256Identity(t)
 	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)

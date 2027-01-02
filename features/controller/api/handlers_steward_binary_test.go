@@ -190,7 +190,6 @@ func TestPublishEndpoint_RejectsInvalidSignature(t *testing.T) {
 // the stored signature always covers the key the blob lands under, so a later GET cannot
 // serve bytes whose signature was issued for some other release.
 func TestPublishEndpoint_RejectsVersionBindingMismatch(t *testing.T) {
-	t.Parallel()
 	content := []byte("steward binary signed for v1.0.0/linux/amd64")
 
 	cases := map[string][3]string{
@@ -240,7 +239,6 @@ func TestGetStewardBinaryPublic_ServesSignatureHeaders(t *testing.T) {
 }
 
 func TestGetStewardBinaryPublic_CacheValidatorsRangesAndPublishInvalidation(t *testing.T) {
-	t.Parallel()
 	server, fix := setupStewardBinaryServer(t)
 	content := []byte("0123456789-steward-binary")
 	signature := fix.signContent(content, "v1.0.0", "linux", "amd64")
@@ -630,7 +628,6 @@ func TestHandleGetStewardBinary_TenantIsolation(t *testing.T) {
 
 // TestHandleGetStewardBinary_NoBlobStore verifies 503 when blob store is absent.
 func TestHandleGetStewardBinary_NoBlobStore(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 
 	req := httptest.NewRequest(http.MethodGet,
@@ -1149,7 +1146,6 @@ func TestApproveHashMismatchRefused(t *testing.T) {
 }
 
 func TestApproveUppercaseHashAccepted(t *testing.T) {
-	t.Parallel()
 	f := newApproveFixture(t)
 	sha := f.publish("v1.0.0", "linux", "amd64", []byte("case"), false)
 	rec := f.approveHash(approverPrincipal("alice"), "v1.0.0", "linux", "amd64", strings.ToUpper(sha))
@@ -1428,7 +1424,6 @@ func TestBadSignatureStillRefused(t *testing.T) {
 }
 
 func TestAutoApprovedByIsDistinguishable(t *testing.T) {
-	t.Parallel()
 	f := newAutoApproveFixture(t)
 	key := f.rolloutKey()
 	credentialID := f.principalFor(key).ID
@@ -1452,7 +1447,6 @@ func TestAutoApprovedByIsDistinguishable(t *testing.T) {
 }
 
 func TestAutoApprovalSurvivesSettingTurnedOff(t *testing.T) {
-	t.Parallel()
 	f := newAutoApproveFixture(t)
 	key := f.rolloutKey()
 	content := []byte("approved while on")
@@ -1472,7 +1466,6 @@ func TestAutoApprovalSurvivesSettingTurnedOff(t *testing.T) {
 }
 
 func TestForceRepublishOfDifferentBytesNotApprovedByEarlierRecord(t *testing.T) {
-	t.Parallel()
 	f := newAutoApproveFixture(t)
 	rolloutKey := f.rolloutKey()
 	ordinaryKey := f.genericKey([]string{"installer:publish:steward", "installer:read"})
@@ -1782,7 +1775,6 @@ func (h *heldDownload) finish() *httptest.ResponseRecorder {
 }
 
 func TestStewardBinaryAuthenticated_TenStewardsOneSourceIP(t *testing.T) {
-	t.Parallel()
 	server, fix := setupStewardBinaryDownloadServer(t, nil)
 	content := []byte("authenticated-download-binary")
 	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
@@ -1809,7 +1801,6 @@ func TestStewardBinaryAuthenticated_TenStewardsOneSourceIP(t *testing.T) {
 }
 
 func TestStewardBinaryAuthenticated_RefusesUnauthenticated(t *testing.T) {
-	t.Parallel()
 	server, fix := setupStewardBinaryDownloadServer(t, nil)
 	content := []byte("must-not-leak-binary-bytes")
 	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
@@ -1850,7 +1841,6 @@ func TestStewardBinaryAuthenticated_RefusesUnauthenticated(t *testing.T) {
 }
 
 func TestStewardBinaryAuthenticated_PerStewardLimit(t *testing.T) {
-	t.Parallel()
 	server, fix := setupStewardBinaryDownloadServer(t, nil)
 	content := []byte("per-steward-limit-binary")
 	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
@@ -1881,7 +1871,6 @@ func TestStewardBinaryAuthenticated_PerStewardLimit(t *testing.T) {
 }
 
 func TestStewardBinaryAuthenticated_GlobalLimitFromConfig(t *testing.T) {
-	t.Parallel()
 	t.Run("configured cap", func(t *testing.T) {
 		limit := 2
 		server, fix := setupStewardBinaryDownloadServer(t, func(cfg *config.Config) {
@@ -1923,7 +1912,6 @@ func TestStewardBinaryAuthenticated_GlobalLimitFromConfig(t *testing.T) {
 }
 
 func TestStewardBinaryAuthenticated_Namespaces(t *testing.T) {
-	t.Parallel()
 	server, fix := setupStewardBinaryDownloadServer(t, nil)
 	seedTenantTree(t, server)
 	st := newTestSteward(t, server, "steward-namespaces", "client-1")
@@ -1992,7 +1980,6 @@ func stewardUpgradeClient(t *testing.T, st testSteward, caPEM []byte) *http.Clie
 }
 
 func TestStewardBinaryAuthenticated_UpgradeClientTLS(t *testing.T) {
-	t.Parallel()
 	server, fix := setupStewardBinaryDownloadServer(t, nil)
 	content := []byte("binary-over-real-mtls")
 	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
@@ -2075,7 +2062,6 @@ func TestStewardBinaryAuthenticated_OutlastsServerWriteTimeout(t *testing.T) {
 }
 
 func TestStewardBinaryAuthenticated_SlotFreedAfterErrorAnswer(t *testing.T) {
-	t.Parallel()
 	server, fix := setupStewardBinaryDownloadServer(t, nil)
 	content := []byte("slot-release-binary")
 	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
@@ -2097,7 +2083,6 @@ func TestStewardBinaryAuthenticated_SlotFreedAfterErrorAnswer(t *testing.T) {
 }
 
 func TestPublicStewardBinaryRouteStaysGuarded(t *testing.T) {
-	t.Parallel()
 	server, fix := setupStewardBinaryDownloadServer(t, nil)
 	content := []byte("guarded-binary")
 	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
@@ -2153,7 +2138,6 @@ func assertDownloadLimiterIdle(t *testing.T, server *Server) {
 }
 
 func TestStewardBinaryAuthenticated_HeldDownloadIsNotRebuilt(t *testing.T) {
-	t.Parallel()
 	const otherVersion = "v1.0.1"
 	// Equal sizes so the one-entry cache holds either binary, and neither fits beside the other.
 	content1 := bytes.Repeat([]byte("1"), 64*1024)

@@ -65,7 +65,6 @@ func TestHandlersPushChar_MachinePrincipalWithoutTenant_401(t *testing.T) {
 }
 
 func TestHandlersPushChar_RootCallerNeedsCrossing_403WithoutPushRecord(t *testing.T) {
-	t.Parallel()
 	cp := &syncedControlPlane{}
 	server, pushStore := makePushServerWithStore(t, cp)
 	seedRootTenant(t, server)
@@ -146,7 +145,6 @@ func TestHandlersPushChar_DeliveryRowWriteFailure_LeavesNoPushRecord(t *testing.
 }
 
 func TestHandlersPushChar_EntityGraphWriteFailure_DoesNotBlockPush(t *testing.T) {
-	t.Parallel()
 	cp := &syncedControlPlane{}
 	server, commandStore := makePushServerWithCommandStore(t, cp)
 	p, err := sqliteprovider.NewSQLiteEntityGraphProvider(filepath.Join(t.TempDir(), "eg.db"))

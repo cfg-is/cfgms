@@ -173,8 +173,15 @@ func newHandleRegisterServer(t *testing.T, tokenStore registration.Store, certMg
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
+	recordStorage(t, server, storageManager)
 	server.SetPendingStore(storageManager.GetPendingRegistrationStore())
-	closeServerWithTest(t, server)
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Close(closeCtx); err != nil {
+			t.Errorf("server.Close: %v", err)
+		}
+	})
 	return server, auditMgr
 }
 
@@ -444,7 +451,6 @@ func TestHandleRegister_ConcurrentClaimsIssueAtMostOneCertificate(t *testing.T) 
 // The claim is scoped to the device, not the token: a perennial fleet token
 // (Issue #1690) must keep enrolling endpoints after the first one registers.
 func TestHandleRegister_PerennialTokenEnrollsManyDevices(t *testing.T) {
-	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	certMgr := newTestCertManager(t)
 	server, _ := newHandleRegisterServer(t, tokenStore, certMgr)
@@ -1033,7 +1039,6 @@ func TestHandleRegister_ApproveReturns200WithCert(t *testing.T) {
 // genuine mTLS handshake against a throwaway listener — proving the steward-held key
 // is actually usable, not merely present (Issue #3780 AC).
 func TestRegistration_EndToEnd_ClaimToMTLSHandshake(t *testing.T) {
-	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	certMgr := newTestCertManager(t)
 	server, _ := newHandleRegisterServer(t, tokenStore, certMgr)
@@ -1144,7 +1149,6 @@ func TestRegistration_EndToEnd_ClaimToMTLSHandshake(t *testing.T) {
 // response when the controller's cert manager is backed by an intermediate CA
 // (Issue #3778). [REQUIRED TEST]
 func TestHandleRegister_ApproveReturns200WithCert_IntermediateCA_IncludesIssuerChain(t *testing.T) {
-	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	certMgr := newTestIntermediateCertManager(t)
 	server, _ := newHandleRegisterServer(t, tokenStore, certMgr)
@@ -1353,7 +1357,6 @@ func (s *staleListPendingStore) ListPending(_ context.Context, _ string) ([]*bus
 // certificate issuance for one registration. Table-driven across all four
 // handlers.
 func TestApproveRegistration_CannotReopenClaimedEntry(t *testing.T) {
-	t.Parallel()
 	t.Run("handleApproveRegistration", func(t *testing.T) {
 		server, ts, pendingStore := newRegistrationApprovalServer(t)
 		defer ts.Close()
@@ -1665,7 +1668,6 @@ func TestHandleRegistrationStatus_Lifecycle(t *testing.T) {
 // when the controller's cert manager is backed by an intermediate CA (Issue #3778).
 // [REQUIRED TEST]
 func TestHandleRegistrationStatus_ClaimIntermediateCA_IncludesIssuerChain(t *testing.T) {
-	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	certMgr := newTestIntermediateCertManager(t)
 	server, _ := newHandleRegisterServer(t, tokenStore, certMgr)
@@ -2092,7 +2094,6 @@ func TestHandleApproveByCIDR_UnsetScope_Refused(t *testing.T) {
 
 // TestHandleApproveAll_NoPendingStore verifies 503 when pendingStore is nil.
 func TestHandleApproveAll_NoPendingStore(t *testing.T) {
-	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	server, _ := newHandleRegisterServer(t, tokenStore, nil)
 	server.SetPendingStore(nil)
@@ -2242,7 +2243,7 @@ func TestHandleRegister_ApprovePath_TransportAddressError(t *testing.T) {
 func newHandleRegisterServerWithStewardStore(t *testing.T, tokenStore registration.Store, certMgr *cert.Manager) (*Server, business.StewardStore) {
 	t.Helper()
 	server, _ := newHandleRegisterServer(t, tokenStore, certMgr)
-	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	ss := storageOf(t, server).GetStewardStore()
 	require.NotNil(t, ss, "test storage must provide a StewardStore")
 	server.SetStewardStore(ss)
 	return server, ss
@@ -2338,7 +2339,6 @@ func TestHandleRegister_DirectAdmission_PersistsHostnameAndPlatform(t *testing.T
 // TestHandleRegister_DirectAdmission_NoHintsStoresEmpty verifies the hints stay
 // optional on the direct-admission path.
 func TestHandleRegister_DirectAdmission_NoHintsStoresEmpty(t *testing.T) {
-	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	server, stewardSt := newHandleRegisterServerWithStewardStore(t, tokenStore, newTestCertManager(t))
 	server.SetApprovalHook(&AlwaysApproveHook{})
@@ -2584,7 +2584,6 @@ func TestHandleRegister_DuplicateDeviceIDWithinTenant_409(t *testing.T) {
 // TestHandleRegister_DuplicateDeviceIDCrossTenant_200 verifies that the same DeviceID
 // may be used in different tenants without conflict (tenant namespaces are independent).
 func TestHandleRegister_DuplicateDeviceIDCrossTenant_200(t *testing.T) {
-	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	certMgr := newTestCertManager(t)
 	server, _ := newHandleRegisterServerWithStewardStore(t, tokenStore, certMgr)
@@ -3280,7 +3279,6 @@ func TestHandleRegister_ClaimPath_WritesDurableRecordAndSurvivesRestart(t *testi
 // a device_id break GetStewardByDeviceID, the single lookup feeding the refresh revocation
 // gate (ADR-010 §1, §3).
 func TestHandleRegistrationStatus_ClaimRejectsDuplicateDeviceIDInTenant(t *testing.T) {
-	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	certMgr := newTestCertManager(t)
 	server, stewardSt := newHandleRegisterServerWithStewardStore(t, tokenStore, certMgr)
@@ -3427,7 +3425,6 @@ func TestBuildClaimResponse_DuplicateDeviceIDAcrossTenantsAllowed(t *testing.T) 
 // the steward ID: a concurrent or retried claim poll for the *same* steward re-runs the
 // write path and must not be mistaken for a duplicate-device enrollment.
 func TestBuildClaimResponse_SameStewardIDReclaimIsNotAConflict(t *testing.T) {
-	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	certMgr := newTestCertManager(t)
 	server, stewardSt := newHandleRegisterServerWithStewardStore(t, tokenStore, certMgr)
@@ -3633,7 +3630,6 @@ func TestGenerateStewardID_DistinctUnderFixedClock(t *testing.T) {
 // the quarantine → approve → claim path and asserts every issued steward ID is unique
 // (Issue #3526 AC2).
 func TestHandleRegistrationStatus_DistinctStewardIDsAcrossConcurrentRegistrations(t *testing.T) {
-	t.Parallel()
 	const N = 50
 	tokenStore := newTestRegistrationStore(t)
 	certMgr := newTestCertManager(t)
@@ -3955,7 +3951,6 @@ func TestRegister_CloneOf_DroppedWhenDifferentTenant(t *testing.T) {
 }
 
 func TestRegister_CloneOf_DroppedWhenUnknownOrOversized(t *testing.T) {
-	t.Parallel()
 	item, _ := registerCloneForTest(t, "steward-nonexistent", "default")
 	assert.Empty(t, item.CloneOf)
 	item, _ = registerCloneForTest(t, strings.Repeat("a", maxCloneOfLen+1), "default")
@@ -3963,7 +3958,6 @@ func TestRegister_CloneOf_DroppedWhenUnknownOrOversized(t *testing.T) {
 }
 
 func TestRegister_CloneOf_QueuedWritesAuditEvent(t *testing.T) {
-	t.Parallel()
 	_, entries := registerCloneForTest(t, "steward-original", "default")
 	require.Len(t, entries, 1)
 	assert.Equal(t, business.AuditEventSecurityEvent, entries[0].EventType)
@@ -4168,7 +4162,6 @@ func TestLockedAdmission_CreatesTamperedRecordAndPendingEntry(t *testing.T) {
 }
 
 func TestLockedAdmission_ApprovalPolicyStillDecides(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name     string
 		hook     RegistrationApprovalHook
@@ -4204,7 +4197,6 @@ func TestLockedAdmission_ApprovalPolicyStillDecides(t *testing.T) {
 }
 
 func TestLockedAdmission_RequiresValidToken(t *testing.T) {
-	t.Parallel()
 	env := newCloneEnv(t)
 	env.server.SetApprovalHook(&AlwaysApproveHook{})
 	env.addSteward(t, "steward-old-tok", cloneTenant, cloneDeviceA, business.StewardStatusActive)
@@ -4250,7 +4242,6 @@ func mustClientCertPEM(t *testing.T, mgr *cert.Manager, cn string) []byte {
 // existing, a missing and an other-tenant steward answer identically in status
 // code and body shape. A banned one is refused and audited, and creates nothing.
 func TestLockedAdmission_CloneOfExistenceIsNotRevealed(t *testing.T) {
-	t.Parallel()
 	env := newCloneEnv(t)
 	env.server.SetApprovalHook(&AlwaysApproveHook{})
 	env.server.SetLockedAdmissionTokenCap(50)
@@ -4306,7 +4297,6 @@ func jsonKind(v json.RawMessage) byte {
 }
 
 func TestLockedAdmission_OnePendingIdentityPerOldID(t *testing.T) {
-	t.Parallel()
 	env := newCloneEnv(t)
 	env.server.SetApprovalHook(&AlwaysApproveHook{})
 	env.addSteward(t, "steward-old-once", cloneTenant, cloneDeviceA, business.StewardStatusActive)
@@ -4332,7 +4322,6 @@ func TestLockedAdmission_OnePendingIdentityPerOldID(t *testing.T) {
 }
 
 func TestLockedAdmission_PerTokenCapAndAggregatedNotifications(t *testing.T) {
-	t.Parallel()
 	env := newCloneEnv(t)
 	env.server.SetApprovalHook(&AlwaysApproveHook{})
 
@@ -4527,7 +4516,6 @@ func (e *cloneEnv) requireRefusedClaim(t *testing.T, rec *httptest.ResponseRecor
 // TestRegistrationApprove_StatusCheck runs the status check of the single and bulk
 // approvals and of the CIDR preview.
 func TestRegistrationApprove_StatusCheck(t *testing.T) {
-	t.Parallel()
 	for _, tc := range statusChanges {
 		t.Run(string(tc.status), func(t *testing.T) {
 			env := newTamperEnv(t)
@@ -4578,7 +4566,6 @@ func TestRegistrationApprove_StatusCheck(t *testing.T) {
 // TestRegistrationClaim_StatusCheck runs the status check of the claim of an approved
 // entry.
 func TestRegistrationClaim_StatusCheck(t *testing.T) {
-	t.Parallel()
 	for _, tc := range statusChanges {
 		t.Run(string(tc.status), func(t *testing.T) {
 			env := newTamperEnv(t)
@@ -4607,7 +4594,6 @@ func TestRegistrationClaim_StatusCheck(t *testing.T) {
 // claim, before and after the certificate is signed. The second read of the record is
 // the one after the signature.
 func TestRegistrationClaim_StatusChangesDuringCall(t *testing.T) {
-	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		signed bool
@@ -4668,7 +4654,6 @@ func (s unreadableStewardStore) RegisterSteward(ctx context.Context, record *bus
 }
 
 func TestRegistrationClaim_UnreadableRecord(t *testing.T) {
-	t.Parallel()
 	for name, failWrites := range map[string]bool{"the record exists": false, "it is not known if the record exists": true} {
 		t.Run(name, func(t *testing.T) {
 			env := newCloneEnv(t)
@@ -4685,7 +4670,6 @@ func TestRegistrationClaim_UnreadableRecord(t *testing.T) {
 }
 
 func TestRegistrationDeny_AfterStatusChange(t *testing.T) {
-	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-original", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	stewardID, entry := env.admitLocked(t, "steward-original")

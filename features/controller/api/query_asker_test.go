@@ -109,7 +109,6 @@ func TestQueryAsker_RolesAddUpAndRawKeepsToItsSet(t *testing.T) {
 }
 
 func TestQueryAsker_TheTenantOfTheRoleBoundsTheReach(t *testing.T) {
-	t.Parallel()
 	server := askerServer(t)
 	askingRole(t, server, asMSPA, "qa-parent", 60, true, "uptime")
 	askingRole(t, server, qaClient, "qa-below", 60, true, "uptime")
@@ -262,7 +261,6 @@ func TestQueryAsker_AnAgentAccountAsksLikeAPerson(t *testing.T) {
 }
 
 func TestQueryAsker_AStoreThatCannotBeReadGrantsNothing(t *testing.T) {
-	t.Parallel()
 	for _, table := range []string{"rbac_query_sets", "rbac_roles", "rbac_role_assignments"} {
 		server, db := trippedNode(t, askerServer(t))
 		askingRole(t, server, asMSPA, "qa-tripped", 60, true, "uptime")
@@ -296,7 +294,6 @@ func assertOverLimit(t *testing.T, server *Server, asker *queryAsker) {
 }
 
 func TestAdmitQuestion_NodesShareTheCountOfEachAccount(t *testing.T) {
-	t.Parallel()
 	nodeA := askerServer(t)
 	nodeB := secondNode(t, nodeA)
 	counters := pkgtesting.SetupTestRateCounterStore()

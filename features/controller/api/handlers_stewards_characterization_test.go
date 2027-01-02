@@ -167,7 +167,6 @@ func TestHandlersStewardsChar_List_InvalidFilter_400(t *testing.T) {
 }
 
 func TestHandlersStewardsChar_List_FilterBeforePagination(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	rec := handlersstewardsCharListAs(server, "status=bogus&limit=0", handlersstewardsCharRoot())
 
@@ -176,7 +175,6 @@ func TestHandlersStewardsChar_List_FilterBeforePagination(t *testing.T) {
 }
 
 func TestHandlersStewardsChar_List_PaginationErrors_400(t *testing.T) {
-	t.Parallel()
 	for name, query := range map[string]string{
 		"offset without limit": "offset=1",
 		"limit not a number":   "limit=abc",
@@ -336,7 +334,6 @@ func TestHandlersStewardsChar_UpdateConfig_RootWithoutCrossing_Challenged(t *tes
 }
 
 func TestHandlersStewardsChar_UpdateConfig_BodyErrors_400(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name        string
 		contentType string
@@ -491,7 +488,6 @@ func TestHandlersStewardsChar_Logs_MissingID_400(t *testing.T) {
 }
 
 func TestHandlersStewardsChar_Logs_InvalidParameters_400(t *testing.T) {
-	t.Parallel()
 	cases := map[string]string{
 		"tail over 1000":    "tail=1001",
 		"tail zero":         "tail=0",
@@ -514,7 +510,6 @@ func TestHandlersStewardsChar_Logs_InvalidParameters_400(t *testing.T) {
 }
 
 func TestHandlersStewardsChar_Logs_ValidParameterBoundaries_PassValidation(t *testing.T) {
-	t.Parallel()
 	for name, query := range map[string]string{
 		"tail 1":       "tail=1",
 		"tail 1000":    "tail=1000",

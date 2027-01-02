@@ -674,7 +674,6 @@ func TestPermissionAssurance_TriggerCreateUpdate_Registry(t *testing.T) {
 // or removing automation is a de-escalation), still need a Strong session, and a create that is
 // answered with a step-up challenge stores nothing.
 func TestPermissionAssurance_TriggerManage_ExemptRoutesNeedNoTap(t *testing.T) {
-	t.Parallel()
 	server, router, mgr := triggerGateFixture(t)
 	perms := []string{"trigger:manage", "trigger:create", "workflow:execute"}
 	human := triggerGatePrincipal("strong-user", session.AssuranceStrong, perms...)

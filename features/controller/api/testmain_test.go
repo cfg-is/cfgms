@@ -13,17 +13,12 @@ import (
 	"testing"
 
 	pkgtestutil "github.com/cfgis/cfgms/pkg/testutil"
-	"github.com/cfgis/cfgms/pkg/version"
 )
 
 // testDataDirName is the default data directory of the controller configuration,
 // relative to the package directory. It exists after the run when a test built a
 // server without a data directory of its own.
 const testDataDirName = "data"
-
-// TestLauncherVersion is the version of the launcher that every steward client in
-// the test process runs below.
-const TestLauncherVersion = "v1.0.0"
 
 // machineProgramData is ProgramData as the test process started with it.
 var machineProgramData, machineHasProgramData = os.LookupEnv("ProgramData")
@@ -33,8 +28,8 @@ var machineProgramData, machineHasProgramData = os.LookupEnv("ProgramData")
 func MachineProgramData() (string, bool) { return machineProgramData, machineHasProgramData }
 
 func TestMain(m *testing.M) {
-	// Each test builds and drops a whole server over a live heap of a few ten megabytes,
-	// so at the default rate the collector runs many times a second.
+	// Each test builds and drops a whole server. At the default rate 14 % of the CPU time
+	// of a run went to the collector (profile in Issue #7714).
 	debug.SetGCPercent(400)
 
 	if _, err := os.Lstat(testDataDirName); !os.IsNotExist(err) {
@@ -64,20 +59,6 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "provision api test ProgramData: %v\n", err)
 		cleanup()
 		os.Exit(1)
-	}
-
-	// A steward client reads its launcher's version from the environment. The launcher
-	// rollout flows run their stewards below a launcher of this version.
-	for name, value := range map[string]string{
-		version.EnvStewardLauncherManaged: "1",
-		version.EnvLauncherVersion:        TestLauncherVersion,
-	} {
-		if err := os.Setenv(name, value); err != nil {
-			fmt.Fprintf(os.Stderr, "set %s: %v\n", name, err)
-			_ = os.RemoveAll(programData)
-			cleanup()
-			os.Exit(1)
-		}
 	}
 
 	// A synthetic frontend build: without one setupRouter does not route "/" and logs

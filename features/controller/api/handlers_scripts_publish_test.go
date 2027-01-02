@@ -121,7 +121,6 @@ func (f *scriptPublishFixture) publishAudit(t *testing.T, tenant string) []*busi
 }
 
 func TestScriptPublish_CreatesScriptAndWritesOneAuditEvent(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	rec := f.publishIn(t, runMSP, publishInput("hello", "1.0.0", silentBody))
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
@@ -152,7 +151,6 @@ func TestScriptPublish_CreatesScriptAndWritesOneAuditEvent(t *testing.T) {
 }
 
 func TestScriptPublish_VersionsRouteIDRulesAndIdenticalRepublish(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	p := f.operator(runMSP)
 	target := publishPath + "/hello/versions"
@@ -182,7 +180,6 @@ func TestScriptPublish_VersionsRouteIDRulesAndIdenticalRepublish(t *testing.T) {
 }
 
 func TestScriptPublish_LowerVersionAfterHigherKeepsLatest(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	require.Equal(t, http.StatusCreated, f.publishIn(t, runMSP, publishInput("hello", "1.1.0", silentBody)).Code)
 	require.Equal(t, http.StatusCreated, f.publishIn(t, runMSP, publishInput("hello", "1.0.0", silentBody+"# older\n")).Code)
@@ -193,7 +190,6 @@ func TestScriptPublish_LowerVersionAfterHigherKeepsLatest(t *testing.T) {
 }
 
 func TestScriptPublish_PermissionPresenceAndChannelRefusals(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	body := rawJSON(t, publishInput("hello", "1.0.0", silentBody))
 
@@ -243,7 +239,6 @@ func TestScriptPublish_PermissionPresenceAndChannelRefusals(t *testing.T) {
 }
 
 func TestScriptPublish_TenantIsolationAndNoTenantArgument(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	in := publishInput("hello", "1.0.0", silentBody)
 
@@ -275,7 +270,6 @@ func TestScriptPublish_TenantIsolationAndNoTenantArgument(t *testing.T) {
 }
 
 func TestScriptPublish_NoTenantRefused(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	p := f.operator(runMSP)
 	req := withPrincipal(httptest.NewRequest(http.MethodPost, publishPath,
@@ -288,7 +282,6 @@ func TestScriptPublish_NoTenantRefused(t *testing.T) {
 }
 
 func TestScriptPublish_DifferentContentForExistingVersionRefused(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	require.Equal(t, http.StatusCreated, f.publishIn(t, runMSP, publishInput("hello", "1.0.0", silentBody)).Code)
 
@@ -300,7 +293,6 @@ func TestScriptPublish_DifferentContentForExistingVersionRefused(t *testing.T) {
 }
 
 func TestScriptPublish_WriterRefusalsStoreNothing(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	signer, other := newEvalSigner(t), newEvalSigner(t)
 
@@ -336,7 +328,6 @@ func TestScriptPublish_WriterRefusalsStoreNothing(t *testing.T) {
 }
 
 func TestScriptPublish_AuditFailureStoresNothing(t *testing.T) {
-	t.Parallel()
 	t.Run("stopped audit manager", func(t *testing.T) {
 		f := newScriptPublishFixture(t)
 		require.NoError(t, f.srv.auditManager.Stop(context.Background()))
@@ -374,7 +365,6 @@ func useAppendFailingAuditManager(t *testing.T, srv *Server) {
 
 // A running audit manager whose store cannot write must still refuse the publish.
 func TestScriptPublish_AuditStoreWriteFailureStoresNothing(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	useAppendFailingAuditManager(t, f.srv)
 	rec := f.publishIn(t, runMSP, publishInput("hello", "1.0.0", silentBody))
@@ -384,7 +374,6 @@ func TestScriptPublish_AuditStoreWriteFailureStoresNothing(t *testing.T) {
 }
 
 func TestScriptPublish_BodyShapeAndSize(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	p := f.operator(runMSP)
 	good := rawJSON(t, publishInput("hello", "1.0.0", silentBody))
@@ -412,7 +401,6 @@ func TestScriptPublish_BodyShapeAndSize(t *testing.T) {
 }
 
 func TestScriptPublish_UnwiredWriterAnswers503(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	f.srv.SetScriptRepository(nil)
 	rec := f.publishIn(t, runMSP, publishInput("hello", "1.0.0", silentBody))
@@ -424,7 +412,6 @@ func TestScriptPublish_UnwiredWriterAnswers503(t *testing.T) {
 // into the root tenant's own library only, and a script well above the default JSON
 // string cap passes.
 func TestScriptPublish_RootAdminThroughRouterWritesRootLibraryOnly(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	cert := makeSelfSignedAdminCert(t, f.srv)
 	content := "#!/bin/bash\n" + strings.Repeat("# padding line to make the script large\n", 6000) + "echo hi\n"
@@ -491,7 +478,6 @@ func scriptOfSize(t *testing.T, n int) string {
 // JSON string cap of the whole router and is stored; one byte more is the writer's
 // INVALID_SCRIPT, not a middleware refusal.
 func TestScriptPublish_ContentLimitThroughRouter(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	cert := makeSelfSignedAdminCert(t, f.srv)
 
@@ -513,7 +499,6 @@ func TestScriptPublish_ContentLimitThroughRouter(t *testing.T) {
 // tenant whose policy trusts the key (library mode signed), is approved for a grant
 // run: its run's script list shows the published version approved.
 func TestScriptPublish_SignedScriptApprovedForGrantRun(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	signer := newEvalSigner(t)
 	f.trustKeys(t, runMSP, signer)
@@ -560,7 +545,6 @@ func TestScriptPublish_SignedScriptApprovedForGrantRun(t *testing.T) {
 // Publishing approves nothing: in approve mode the run's script list shows the
 // published version pending, and in signed mode with an untrusted key not approved.
 func TestScriptPublish_ApprovesNothing(t *testing.T) {
-	t.Parallel()
 	t.Run("approve mode", func(t *testing.T) {
 		f := newScriptPublishFixture(t)
 		f.setMode(t, runMSP, ApprovalModeApprove)
@@ -639,7 +623,6 @@ func (c writeFailStore) GetConfig(ctx context.Context, key *cfgconfig.ConfigKey)
 // writes a failure event that carries the response code: this request stored
 // nothing, so the log never ends on a success with nothing stored.
 func TestScriptPublish_StoreFailureAfterAuditWritesFailureEvent(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	failing, err := script.NewTenantScriptRepository(writeFailStore{ConfigStore: f.cs, name: "boom", scope: "1.0.0"})
 	require.NoError(t, err)
@@ -667,7 +650,6 @@ func TestScriptPublish_StoreFailureAfterAuditWritesFailureEvent(t *testing.T) {
 // PUBLISH_INCOMPLETE and writes no failure event, because the pre-store success
 // event is true. An identical re-publish then finishes the publish.
 func TestScriptPublish_LatestFailureAnswersPublishIncomplete(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	healed := &atomic.Bool{}
 	failing, err := script.NewTenantScriptRepository(writeFailStore{ConfigStore: f.cs, name: "boom", scope: "latest", healed: healed})
@@ -727,7 +709,6 @@ func (c raceStore) GetConfig(ctx context.Context, key *cfgconfig.ConfigKey) (*cf
 // pre-store event and its write, the answer is 200 created:false and a follow-up
 // success event with outcome already_stored says this request stored nothing.
 func TestScriptPublish_ConcurrentIdenticalPublishWritesAlreadyStored(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	in := publishInput("race", "1.0.0", silentBody)
 	require.Equal(t, http.StatusCreated, f.publishIn(t, runOther, in).Code)
@@ -765,7 +746,6 @@ func TestScriptPublish_ConcurrentIdenticalPublishWritesAlreadyStored(t *testing.
 // A version write that landed and then returned an error completes the publish:
 // 201 created:true, and no failure event says nothing was stored.
 func TestScriptPublish_StoreErrorAfterWriteCompletesPublish(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	failing, err := script.NewTenantScriptRepository(writeFailStore{ConfigStore: f.cs, name: "landed", scope: "1.0.0", landed: &atomic.Bool{}})
 	require.NoError(t, err)
@@ -790,7 +770,6 @@ func TestScriptPublish_StoreErrorAfterWriteCompletesPublish(t *testing.T) {
 // 500 PUBLISH_OUTCOME_UNKNOWN with no store text, and no follow-up event claims
 // either outcome.
 func TestScriptPublish_OutcomeUnknownWritesNoFailureEvent(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	failing, err := script.NewTenantScriptRepository(writeFailStore{
 		ConfigStore: f.cs, name: "unknown", scope: "1.0.0", landed: &atomic.Bool{}, failReadAfterLanding: true,
@@ -813,7 +792,6 @@ func TestScriptPublish_OutcomeUnknownWritesNoFailureEvent(t *testing.T) {
 // the latest write then fails, the answer is 500 PUBLISH_INCOMPLETE and a follow-up
 // success event with outcome already_stored says this request stored nothing.
 func TestScriptPublish_ConcurrentIdenticalIncompleteWritesAlreadyStored(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	in := publishInput("race", "1.0.0", silentBody)
 	require.Equal(t, http.StatusCreated, f.publishIn(t, runOther, in).Code)
@@ -857,7 +835,6 @@ func TestScriptPublish_ConcurrentIdenticalIncompleteWritesAlreadyStored(t *testi
 // the submitted version (the store returned another record) answers
 // PUBLISH_INCOMPLETE and writes no record; a matching one writes the record.
 func TestScriptPublish_PublicationRecordBindsTheSubmittedVersion(t *testing.T) {
-	t.Parallel()
 	f := newScriptPublishFixture(t)
 	ctx := context.Background()
 	rec := f.publishIn(t, runMSP, publishInput("bound", "1.0.0", silentBody))

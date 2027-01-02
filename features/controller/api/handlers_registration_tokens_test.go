@@ -109,7 +109,13 @@ func setupTestServerWithTokenStore(t *testing.T) (*Server, registration.Store) {
 		nil,      // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
-	closeServerWithTest(t, server)
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Close(closeCtx); err != nil {
+			t.Errorf("server.Close: %v", err)
+		}
+	})
 
 	return server, tokenStore
 }
@@ -1032,7 +1038,6 @@ func findAuditEntryByAction(t *testing.T, entries []*business.AuditEntry, action
 // handlers_registration_test.go.
 
 func TestCreateRegistrationToken_EmitsAuditEvent(t *testing.T) {
-	t.Parallel()
 	server, _ := setupTestServerWithTokenStore(t)
 	ctx := context.Background()
 

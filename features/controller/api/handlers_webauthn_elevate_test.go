@@ -164,7 +164,6 @@ func TestStepUpBegin_NoCredentials_409(t *testing.T) {
 }
 
 func TestStepUpBegin_Success_200(t *testing.T) {
-	t.Parallel()
 	server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
 
 	credID := []byte("elevate-begin-cred-id")
@@ -249,7 +248,6 @@ func TestStepUpFinish_SessionExpired_400(t *testing.T) {
 }
 
 func TestStepUpFinish_Throttled_429(t *testing.T) {
-	t.Parallel()
 	server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
 
 	credID := []byte("throttle-test-cred")
@@ -273,7 +271,6 @@ func TestStepUpFinish_Throttled_429(t *testing.T) {
 // TestStepUpFinish_SignCountClone verifies that a response with a non-advancing sign count
 // is rejected when either the stored or response count is nonzero.
 func TestStepUpFinish_SignCountClone_400(t *testing.T) {
-	t.Parallel()
 	server, username := setupWebAuthnServer(t, svAuthRPID, []string{svAuthOrigin})
 
 	// Decode the NoneES256 authentication spec vector bytes.
@@ -332,7 +329,6 @@ func TestStepUpFinish_SignCountClone_400(t *testing.T) {
 // handleStepUpBegin always sets VerificationRequired; this test verifies the
 // cryptographic verification path, which is the same regardless of the UV policy.
 func TestStepUpFinish_Success(t *testing.T) {
-	t.Parallel()
 	server, username := setupWebAuthnServer(t, svAuthRPID, []string{svAuthOrigin})
 
 	// Initialize a real webSessionManager so webSessionManager.Elevate can succeed.
@@ -494,7 +490,6 @@ func stepUpRaceFixture(t *testing.T) (*Server, string, *racingSecretStore, *Prin
 }
 
 func TestStepUpFinish_CredentialRemovedDuringAssertion_Refused(t *testing.T) {
-	t.Parallel()
 	server, username, rs, principal, sessID, body := stepUpRaceFixture(t)
 	rs.fireOnList = 1 // the handler's own account read
 	rs.hook = func() {
@@ -508,7 +503,6 @@ func TestStepUpFinish_CredentialRemovedDuringAssertion_Refused(t *testing.T) {
 }
 
 func TestStepUpFinish_AccountDisabledDuringAssertion_Refused(t *testing.T) {
-	t.Parallel()
 	server, username, rs, principal, sessID, body := stepUpRaceFixture(t)
 	rs.fireOnList = 1
 	rs.hook = func() {
@@ -522,7 +516,6 @@ func TestStepUpFinish_AccountDisabledDuringAssertion_Refused(t *testing.T) {
 }
 
 func TestStepUpFinish_SwapKeepsLosing_RefusedAfterOneRetry(t *testing.T) {
-	t.Parallel()
 	server, username, rs, principal, sessID, body := stepUpRaceFixture(t)
 	rs.casAlwaysLoss = true
 

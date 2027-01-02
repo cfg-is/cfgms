@@ -132,7 +132,6 @@ type throttleSite struct {
 }
 
 func TestClientIPKey_HandlerThrottleSites(t *testing.T) {
-	t.Parallel()
 	sites := []throttleSite{
 		{
 			name:   "passkey login finish",

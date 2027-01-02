@@ -43,7 +43,6 @@ func TestVerifyAssertion_ValidWithoutCallerOrExpiry(t *testing.T) {
 }
 
 func TestVerifyAssertion_Refusals(t *testing.T) {
-	t.Parallel()
 	t.Run("key not registered to the account", func(t *testing.T) {
 		f := newWebAuthnActionFixture(t)
 		env := coreEnvelope(t)
@@ -88,7 +87,6 @@ func TestVerifyAssertion_Refusals(t *testing.T) {
 }
 
 func TestVerifyAssertion_StillVerifiesAfterCredentialSignsAgain(t *testing.T) {
-	t.Parallel()
 	f := newWebAuthnActionFixture(t)
 	content, err := operatorpayload.ActionContent(testAction())
 	require.NoError(t, err)

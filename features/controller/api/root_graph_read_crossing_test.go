@@ -111,7 +111,6 @@ func rgDriftEIDs(t *testing.T, rec *httptest.ResponseRecorder) []string {
 // only root-owned entities to a boundary-subject root caller, then the client's
 // too after a crossing.
 func TestRootEntityListReads_CrossingBoundary(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	op := boundRootOperator("rg-list-op")
 
@@ -139,7 +138,6 @@ func TestRootEntityListReads_CrossingBoundary(t *testing.T) {
 // TestRootEntityKeyedReads_CrossingBoundary: every entity-keyed read of a client
 // entity is challenged without a crossing and served with one.
 func TestRootEntityKeyedReads_CrossingBoundary(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	window := "from=" + url.QueryEscape(time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)) +
 		"&to=" + url.QueryEscape(time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
@@ -180,7 +178,6 @@ func TestRootEntityKeyedReads_CrossingBoundary(t *testing.T) {
 // TestRootEntityEdges_DropClientEndpoint: an edge from a root entity to a client
 // entity is not returned to a root caller without a crossing.
 func TestRootEntityEdges_DropClientEndpoint(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	vars := map[string]string{"eid": rgRootEID}
 	path := "/api/v1/entities/" + rgRootEID + "/edges"
@@ -203,7 +200,6 @@ func TestRootEntityEdges_DropClientEndpoint(t *testing.T) {
 // TestFilterReadableNeighborhood drops a client-tenant neighbor and the edges that
 // touch it, whatever the provider returned.
 func TestFilterReadableNeighborhood(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	rootEID, err := egtypes.ParseEID(rgRootEID)
 	require.NoError(t, err)
@@ -270,7 +266,6 @@ func TestRootClusterReads_CrossingBoundary(t *testing.T) {
 // subtree (and a 404, never a challenge, outside it); an unrestricted certificate
 // admin keeps root breadth.
 func TestTenantAndCertAdminGraphReads_Unchanged(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 
 	t.Run("tenant-scoped MSP admin", func(t *testing.T) {
@@ -301,7 +296,6 @@ func TestTenantAndCertAdminGraphReads_Unchanged(t *testing.T) {
 // TestIntakeAssist_DropsClientEntityWithoutCrossing: intake candidates that live
 // in a client tenant are silently dropped for a boundary-subject root caller.
 func TestIntakeAssist_DropsClientEntityWithoutCrossing(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	reportEntityWithClaims(t, f.prov, "host:rg-intake-client", rgMSP, "rg-intake-client", "")
 	claims := `{"hostname":"rg-intake-client"}`
@@ -333,7 +327,6 @@ func stringsReader(s string) *strings.Reader { return strings.NewReader(s) }
 // WebSocket upgrade, for the watch of a client-tenant case and gets past the
 // authorization step once it holds a crossing.
 func TestCockpitWatch_RootCrossingBoundary(t *testing.T) {
-	t.Parallel()
 	server := seedRootTenant(t, wireCrossingStore(t, setupCockpitWatchServer(t, newWatchProbe(t))))
 	_, err := server.tenantManager.CreateTenant(context.Background(), &tenant.TenantRequest{ID: rgMSP, ParentID: testRootTenantID})
 	require.NoError(t, err)
@@ -361,7 +354,6 @@ func TestCockpitWatch_RootCrossingBoundary(t *testing.T) {
 // through edges with an unreadable one in the middle never discloses the client
 // entity, and still yields every readable edge once.
 func TestRootEntityEdges_PageTokenNeverNamesHiddenEndpoint(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	now := time.Now().UTC()
 	var obs []egtypes.Observation
@@ -466,7 +458,6 @@ func (f *rgFixture) edgeAuditEntries(t *testing.T, tenantID string) []*business.
 // stored, nothing audited) and, with one, stores the edge and audits it under the
 // owning tenant and root.
 func TestRootAssertEdge_CrossingBoundary(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	op := boundRootOperator("rg-assert-op")
 
@@ -495,7 +486,6 @@ func TestRootAssertEdge_CrossingBoundary(t *testing.T) {
 // TestRootAssertEdge_AuditFailureWritesNothing: when the audit event cannot be
 // recorded the edge is not written.
 func TestRootAssertEdge_AuditFailureWritesNothing(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	op := boundRootOperator("rg-assert-audit-op")
 	require.NoError(t, f.server.auditManager.Stop(context.Background()))
@@ -513,7 +503,6 @@ func TestRootAssertEdge_AuditFailureWritesNothing(t *testing.T) {
 // TestRootAssertEdge_NoPrincipalRefused: a request with no authenticated principal
 // ID is refused and nothing is stored.
 func TestRootAssertEdge_NoPrincipalRefused(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	op := boundRootOperator("")
 
@@ -527,7 +516,6 @@ func TestRootAssertEdge_NoPrincipalRefused(t *testing.T) {
 // client entity names the client eid in its detail, so a root caller gets it only
 // with a crossing on the client tenant.
 func TestRootTimeline_SameAsPeerCrossing(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	now := time.Now().UTC()
 	require.NoError(t, f.prov.ReportObservations(context.Background(), eginterfaces.ObservationBatch{
@@ -585,7 +573,6 @@ func rgDriftPage(t *testing.T, rec *httptest.ResponseRecorder) driftPage {
 // limit=1 sees each readable row exactly once and never a token naming an
 // uncrossed client entity.
 func TestListDrifted_BoundaryRootPaging(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	op := boundRootOperator("rg-page-op")
 	const otherTenant = "client-uncrossed"
@@ -619,7 +606,6 @@ func TestListDrifted_BoundaryRootPaging(t *testing.T) {
 // TestListDrifted_BoundaryRootLimitBoundsAllCuts: with crossings into two client
 // tenants each holding more rows than limit, one response holds at most limit rows.
 func TestListDrifted_BoundaryRootLimitBoundsAllCuts(t *testing.T) {
-	t.Parallel()
 	f := newRGFixture(t)
 	op := boundRootOperator("rg-cap-op")
 	const secondTenant = "client-second"

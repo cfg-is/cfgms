@@ -211,21 +211,35 @@ func observedTime(stored StoredSource, fragmentID string) time.Time {
 
 func osRow(a attributes, authority string) map[string]string {
 	// The gatherers report the family as "os" and the name apart from it.
-	// osquery reports the name as "os" and the distribution or family as
-	// "platform".
 	family, name := a["os"], a.first("os_name", "windows_caption")
+	version := a.first("os_version", "os_version_id", "windows_version", "version")
 	if authority == osqueryAuthority {
-		family, name = osqueryFamily(a["platform"]), a["os"]
+		family, name, version = osqueryOS(a)
 	}
 	return map[string]string{
 		"os":             family,
 		"name":           name,
-		"version":        a.first("os_version", "os_version_id", "windows_version", "version"),
+		"version":        version,
 		"kernel_version": a["kernel_version"],
 		"build":          a.first("os_build", "windows_build_number", "build"),
 		"hostname":       a["hostname"],
 		"domain_name":    a["domain_name"],
 	}
+}
+
+// osqueryOS returns the family, name and version of a device from the table os_version of
+// osquery, as the gatherers report them. osquery gives the name as "os" and the
+// distribution or family as "platform". On Windows its name starts with the maker and its
+// version has no update revision, which is a column of its own.
+func osqueryOS(a attributes) (family, name, version string) {
+	family, name, version = osqueryFamily(a["platform"]), a["os"], a["version"]
+	if family != "windows" {
+		return family, name, version
+	}
+	if version != "" && a["revision"] != "" {
+		version += "." + a["revision"]
+	}
+	return family, strings.TrimPrefix(name, "Microsoft "), version
 }
 
 // osqueryFamily returns the operating system family of an osquery platform,

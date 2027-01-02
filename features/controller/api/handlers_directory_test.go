@@ -230,7 +230,6 @@ var dirRead = []string{"directory:read"}
 // ---- permissions and parameter bounds ----
 
 func TestDirectory_ViewerRoleHasReadPermission_NonDirectoryRoleDoesNot(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.user(dirAuthA, "tenant-a", "u1", map[string]interface{}{"display_name": "Ann"})
 	assert.True(t, knownPermissions["directory:read"], "directory:read must be a grantable permission")
@@ -256,7 +255,6 @@ func TestDirectory_ViewerRoleHasReadPermission_NonDirectoryRoleDoesNot(t *testin
 }
 
 func TestDirectoryUsers_QueryParamBounds(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	key := f.key(dirRead, "tenant-a")
 	f.user(dirAuthA, "tenant-a", "u1", map[string]interface{}{"display_name": "Ann"})
@@ -298,7 +296,6 @@ func TestDirectoryUsers_QueryParamBounds(t *testing.T) {
 // ---- tenant scoping ----
 
 func TestDirectoryUsers_ListIsTenantScoped(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.user(dirAuthA, "tenant-a", "a-1", map[string]interface{}{"display_name": "Alice A"})
 	f.user(dirAuthA, "tenant-a", "a-2", map[string]interface{}{"display_name": "Alan A"})
@@ -328,7 +325,6 @@ func TestDirectoryUsers_ListIsTenantScoped(t *testing.T) {
 }
 
 func TestDirectoryUser_ByID_OtherTenant_404(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.user(dirAuthB, "tenant-b", "secret-user", map[string]interface{}{"display_name": "Bob B"})
 	f.group(dirAuthB, "tenant-b", "secret-group", map[string]interface{}{"display_name": "Secret"})
@@ -370,7 +366,6 @@ func stripTimestamp(t *testing.T, body string) string {
 }
 
 func TestDirectoryUsers_ExcludesHostLocalUsers(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.user(dirAuthA, "tenant-a", "dir-user", map[string]interface{}{"display_name": "Dir"})
 	f.user("m365:0f0e0d0c-0000-0000-0000-000000000001", "tenant-a", "cloud-user", map[string]interface{}{"display_name": "Cloud"})
@@ -395,7 +390,6 @@ func TestDirectoryUsers_ExcludesHostLocalUsers(t *testing.T) {
 // ---- listing: filters, paging, fields ----
 
 func TestDirectoryUsers_FiltersAndPaging(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.user(dirAuthA, "tenant-a", "u1", map[string]interface{}{"display_name": "Ann Lee", "mail": "ann@a.example", "enabled": true, "managed": true})
 	f.user(dirAuthA, "tenant-a", "u2", map[string]interface{}{"display_name": "Bo Lee", "sam_account_name": "blee", "enabled": false, "managed": false})
@@ -451,7 +445,6 @@ func TestDirectoryUsers_FiltersAndPaging(t *testing.T) {
 }
 
 func TestDirectoryUsers_ResponseFieldSet(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.user(dirAuthA, "tenant-a", "u0", map[string]interface{}{
 		"display_name": "Ann", "sam_account_name": "ann", "user_principal_name": "ann@a.example", "mail": "ann@a.example",
@@ -525,7 +518,6 @@ func TestDirectoryUsers_ResponseFieldSet(t *testing.T) {
 }
 
 func TestDirectoryUser_Show_StaleAndLastObserved(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.user(dirAuthA, "tenant-a", "u1", map[string]interface{}{"display_name": "Ann"})
 	rec := f.get(f.key(dirRead, "tenant-a"), "/api/v1/directory/users/ad/u1")
@@ -539,7 +531,6 @@ func TestDirectoryUser_Show_StaleAndLastObserved(t *testing.T) {
 }
 
 func TestDirectoryUser_AmbiguousIDAcrossDomains(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.user(dirAuthA, "tenant-a", "same", map[string]interface{}{"display_name": "In A"})
 	f.user("directory:c.example", "tenant-a", "same", map[string]interface{}{"display_name": "In C"})
@@ -553,7 +544,6 @@ func TestDirectoryUser_AmbiguousIDAcrossDomains(t *testing.T) {
 // ---- membership ----
 
 func TestDirectoryUser_GroupsOverflowReportsUnavailable(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	groups := make([]string, 150)
 	for i := range groups {
@@ -602,7 +592,6 @@ func TestDirectoryUser_GroupsOverflowReportsUnavailable(t *testing.T) {
 }
 
 func TestDirectoryUserGroups_300GroupsListed(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	groups := make([]string, 300)
 	for i := range groups {
@@ -651,7 +640,6 @@ func TestDirectoryUserGroups_300GroupsListed(t *testing.T) {
 }
 
 func TestDirectoryGroupMembers_60000MembersPagedFromStore(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.group(dirAuthA, "tenant-a", "big-group", map[string]interface{}{"display_name": "Everyone"})
 	const total, batchSize = 60000, 2000
@@ -702,7 +690,6 @@ func TestDirectoryGroupMembers_60000MembersPagedFromStore(t *testing.T) {
 }
 
 func TestDirectoryMembershipChanges_AddedAndRemovedAreReturned(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.group(dirAuthA, "tenant-a", "g1", map[string]interface{}{"display_name": "G1"})
 	key := f.key(dirRead, "tenant-a")
@@ -762,7 +749,6 @@ func TestDirectoryMembershipChanges_AddedAndRemovedAreReturned(t *testing.T) {
 }
 
 func TestDirectoryMembershipChanges_OtherTenantGroup_404(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.group(dirAuthB, "tenant-b", "bg", map[string]interface{}{"display_name": "B"})
 	f.batch(dirAuthB, []directory.Fragment{dirUserFrag("bu", "bg")})
@@ -778,7 +764,6 @@ func TestDirectoryMembershipChanges_OtherTenantGroup_404(t *testing.T) {
 }
 
 func TestDirectoryMembershipChanges_ParamBounds(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	f.group(dirAuthA, "tenant-a", "g1", nil)
 	key := f.key(dirRead, "tenant-a")
@@ -807,7 +792,6 @@ func TestDirectoryMembershipChanges_ParamBounds(t *testing.T) {
 // ---- no live calls ----
 
 func TestDirectoryRead_NeverCallsStewardOrGraph(t *testing.T) {
-	t.Parallel()
 	f := newDirFixture(t)
 	require.Nil(t, f.srv.commandPublisher, "the server under test has no command publisher")
 	f.user(dirAuthA, "tenant-a", "u1", map[string]interface{}{"display_name": "Ann"})

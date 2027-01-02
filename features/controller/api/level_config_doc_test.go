@@ -40,7 +40,6 @@ func readLevelConfigForTest(t *testing.T, server *Server, key *cfgconfig.ConfigK
 // Concurrent read-modify-writes of one level's document lose no update: each write
 // runs inside the store's atomic update, so every field each writer set survives.
 func TestModifyLevelConfig_ConcurrentWritesLoseNothing(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	key := stewardLevelConfigKey("level-config-tenant", "level-config-steward")
 

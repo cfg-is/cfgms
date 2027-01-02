@@ -271,7 +271,6 @@ func TestTriggers_PersistAcrossRestart(t *testing.T) {
 // trigger with a bearer credential persists, the credential lives in the secret
 // store, and the durable trigger record holds only a reference to it.
 func TestTriggers_WebhookCredentialInSecretStore(t *testing.T) {
-	t.Parallel()
 	server, router, _, triggerStore := triggerTenantFixtureWithStore(t)
 	caller := rootScopedPrincipal("root-operator-trig")
 

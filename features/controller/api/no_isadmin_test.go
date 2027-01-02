@@ -20,7 +20,6 @@ import (
 //
 // This runs as a CI-runnable check rather than a manual grep step.
 func TestNoIsAdminInGoSource(t *testing.T) {
-	t.Parallel()
 	repoRoot := findRepoRoot(t)
 
 	// grep -rn '\.IsAdmin\b' --include=*.go, then filter out _test.go and docs/.

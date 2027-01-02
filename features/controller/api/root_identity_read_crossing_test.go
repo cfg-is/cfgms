@@ -281,7 +281,6 @@ func identityListRoutes(fx *identityReadFixture) []identityListRoute {
 // reads: a boundary-subject root session sees only root-tenant records until an
 // active crossing covers the owning MSP.
 func TestRootIdentityReads_ListsRequireCrossing(t *testing.T) {
-	t.Parallel()
 	fx := newIdentityReadFixture(t)
 	for _, rt := range identityListRoutes(fx) {
 		t.Run(rt.name, func(t *testing.T) {
@@ -303,7 +302,6 @@ func TestRootIdentityReads_ListsRequireCrossing(t *testing.T) {
 // unrestricted certificate admin and a tenant-scoped MSP admin see what they saw
 // before.
 func TestRootIdentityReads_UnchangedForOtherCallers(t *testing.T) {
-	t.Parallel()
 	fx := newIdentityReadFixture(t)
 	for _, rt := range identityListRoutes(fx) {
 		switch rt.name {
@@ -389,7 +387,6 @@ func identityByIDRoutes(fx *identityReadFixture) []identityByIDRoute {
 // the boundary-subject root session gets the crossing challenge for a client
 // tenant's record and succeeds once a crossing is active.
 func TestRootIdentityReads_ByIDRequiresCrossing(t *testing.T) {
-	t.Parallel()
 	fx := newIdentityReadFixture(t)
 	for _, rt := range identityByIDRoutes(fx) {
 		t.Run(rt.name, func(t *testing.T) {
@@ -416,7 +413,6 @@ func TestRootIdentityReads_ByIDRequiresCrossing(t *testing.T) {
 // operator still reads their own account, passkeys, sessions and API keys, root's
 // records, and system roles with no crossing.
 func TestRootIdentityReads_OwnRecordsNeedNoCrossing(t *testing.T) {
-	t.Parallel()
 	fx := newIdentityReadFixture(t)
 	s := fx.server
 	op := boundRootOperator("own-records-op")
@@ -467,7 +463,6 @@ func TestRootIdentityReads_OwnRecordsNeedNoCrossing(t *testing.T) {
 // TestRootIdentityReads_CredentialRequestLists covers the two credential lists, whose
 // fixtures need the enrolment flow.
 func TestRootIdentityReads_CredentialRequestLists(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	server = seedRootTenant(t, wireCrossingStore(t, server))
 	ctx := context.Background()
@@ -524,7 +519,6 @@ func TestRootIdentityReads_CredentialRequestLists(t *testing.T) {
 // a signed fleet-wide trust artifact, is still served to a root caller and refused
 // to a tenant-scoped one.
 func TestRootIdentityReads_RevocationManifest(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	ensureSharedSigningCertificate(t, certMgr)
 
@@ -551,7 +545,6 @@ func TestRootIdentityReads_RevocationManifest(t *testing.T) {
 // with 500. Treating the unresolved certificate as unattributable would show a
 // client tenant's certificate past the crossing during a store outage.
 func TestRootIdentityReads_CertificateListOwnerLookupFault_FailsClosed(t *testing.T) {
-	t.Parallel()
 	server, certMgr, stewardStore, flatfileRoot := setupCertTestServerWithStewardStoreRoot(t)
 	server = seedRootTenant(t, wireCrossingStore(t, server))
 	ctx := context.Background()

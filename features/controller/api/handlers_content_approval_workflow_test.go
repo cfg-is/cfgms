@@ -170,7 +170,6 @@ func TestApproveWorkflow_WithTokenRecordsApprovalUnderOwnerAndAudits(t *testing.
 
 // [REQUIRED TEST] A presence token minted for one hash cannot approve another hash.
 func TestApproveWorkflow_TokenBoundToOtherHashRefused(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowApprovalFixture(t)
 	rec := f.tappedApprove(t, f.body("some-other-hash"), f.body(f.approvalHash()))
 	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
@@ -181,7 +180,6 @@ func TestApproveWorkflow_TokenBoundToOtherHashRefused(t *testing.T) {
 // [REQUIRED TEST] A body carrying a hash that differs from the stored version's hash is
 // refused and nothing is written.
 func TestApproveWorkflow_HashMismatchRefusedNothingWritten(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowApprovalFixture(t)
 	wrong := f.body("deadbeef")
 	rec := f.tappedApprove(t, wrong, wrong)
@@ -204,7 +202,6 @@ func TestApproveWorkflow_HashMismatchRefusedNothingWritten(t *testing.T) {
 }
 
 func TestApproveWorkflow_BodyWithoutApprovalHashRefused(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowApprovalFixture(t)
 	contentHash, _ := workflowApprovalHashOf(f.owner, f.vw)
 	b, _ := json.Marshal(ApproveWorkflowRequest{WorkflowID: "cleanup", Version: "1.0.0", ContentHash: contentHash})
@@ -250,7 +247,6 @@ func TestApproveWorkflow_APIKeyAndNonHumanPrincipalsRefused(t *testing.T) {
 }
 
 func TestApproveWorkflow_UnknownWorkflowOrVersionNotFound(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowApprovalFixture(t)
 	for _, req := range []ApproveWorkflowRequest{
 		{WorkflowID: "missing", Version: "1.0.0", ApprovalHash: "x"},
@@ -281,7 +277,6 @@ func TestApproveWorkflow_OtherTenantsWorkflowNotFound(t *testing.T) {
 }
 
 func TestApproveWorkflow_UnwiredReturnsUnavailable(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowApprovalFixture(t)
 	f.server.workflowHandler = nil
 	body := f.body(f.approvalHash())
@@ -316,7 +311,6 @@ func TestRevokeWorkflowApproval_EvaluatorReturnsPending(t *testing.T) {
 // An approval of a version that has since changed is bound to the old hash: the new
 // content reads as pending, and the old approval can still be withdrawn by its key.
 func TestApproveWorkflow_ChangedVersionIsPendingAndOldApprovalWithdrawable(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowApprovalFixture(t)
 	f.approve(t)
 	oldHash := f.approvalHash()
@@ -336,7 +330,6 @@ func TestApproveWorkflow_ChangedVersionIsPendingAndOldApprovalWithdrawable(t *te
 
 // [REQUIRED TEST] If the audit event cannot be written, approve and revoke change nothing.
 func TestApproveAndRevokeWorkflow_AuditFailureChangesNothing(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowApprovalFixture(t)
 
 	auditMgr := f.server.auditManager
@@ -356,7 +349,6 @@ func TestApproveAndRevokeWorkflow_AuditFailureChangesNothing(t *testing.T) {
 
 // A running audit manager whose store cannot write must refuse approve and revoke.
 func TestApproveWorkflow_AuditStoreWriteFailureChangesNothing(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowApprovalFixture(t)
 	auditMgr := f.server.auditManager
 	useAppendFailingAuditManager(t, f.server)
@@ -376,7 +368,6 @@ func TestApproveWorkflow_AuditStoreWriteFailureChangesNothing(t *testing.T) {
 }
 
 func TestListWorkflowApprovals_ShowsStateReasonAndHashes(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowApprovalFixture(t)
 	f.seed(t, testRootTenantID, "cleanup", "1.1.0")
 	list := func() WorkflowApprovalListResponse {
@@ -435,7 +426,6 @@ func TestListWorkflowApprovals_OtherTenantsWorkflowsNotListed(t *testing.T) {
 // nothing is stored or audited, and the list never shows it approved, even with an
 // approval record already stored for it.
 func TestApproveWorkflow_VersionWithoutOptInRefused(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowApprovalFixture(t)
 	f.vw.PreapprovedForAutomation = false
 	require.NoError(t, workflow.NewWorkflowStore(f.cs, f.owner).StoreWorkflow(context.Background(), f.vw))

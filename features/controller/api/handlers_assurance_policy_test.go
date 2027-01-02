@@ -246,7 +246,6 @@ func TestHandleSetAssurancePolicy_InvalidBody_Returns400(t *testing.T) {
 }
 
 func TestHandleSetAssurancePolicy_CrossTenantReturns403ForAPIKey(t *testing.T) {
-	t.Parallel()
 	apStore := newTestAssurancePolicyStore()
 	srv := newAssuranceTestServer(t, apStore, nil)
 	// Scoped API key for tenant-a — AssuranceMachine. assurance-policy:set requires

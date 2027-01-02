@@ -53,7 +53,6 @@ func newMigrationProgressFixture(t *testing.T) (*electFixture, *service.StewardS
 }
 
 func TestHandleGetSigningMigrationProgress_DeniesUnderprivilegedCallers(t *testing.T) {
-	t.Parallel()
 	f, _ := newMigrationProgressFixture(t)
 	_, _, err := f.nodes[0].ElectSharedSigningSerial(context.Background(), f.serials[0])
 	require.NoError(t, err)
@@ -77,7 +76,6 @@ func TestHandleGetSigningMigrationProgress_DeniesUnderprivilegedCallers(t *testi
 }
 
 func TestHandleGetSigningMigrationProgress_NotWired(t *testing.T) {
-	t.Parallel()
 	f := newElectFixture(t)
 	rec := httptest.NewRecorder()
 	f.server.handleGetSigningMigrationProgress(rec, migrationProgressRequest(strongRootPrincipal(), ctxkeys.NewRootScope()))
@@ -85,7 +83,6 @@ func TestHandleGetSigningMigrationProgress_NotWired(t *testing.T) {
 }
 
 func TestHandleGetSigningMigrationProgress_ConflictBeforeElection(t *testing.T) {
-	t.Parallel()
 	f, _ := newMigrationProgressFixture(t)
 	rec := httptest.NewRecorder()
 	f.server.handleGetSigningMigrationProgress(rec, migrationProgressRequest(strongRootPrincipal(), ctxkeys.NewRootScope()))
@@ -93,7 +90,6 @@ func TestHandleGetSigningMigrationProgress_ConflictBeforeElection(t *testing.T) 
 }
 
 func TestHandleGetSigningMigrationProgress_ReportsCountsAndBoundedList(t *testing.T) {
-	t.Parallel()
 	f, _ := newMigrationProgressFixture(t)
 	ctx := context.Background()
 	_, _, err := f.nodes[0].ElectSharedSigningSerial(ctx, f.serials[0])
@@ -123,7 +119,6 @@ func TestHandleGetSigningMigrationProgress_ReportsCountsAndBoundedList(t *testin
 }
 
 func TestHandleGetSigningMigrationProgress_CountsConfirmations(t *testing.T) {
-	t.Parallel()
 	f := newElectFixture(t)
 	acks, err := cert.NewFileSigningTrustAckStore(t.TempDir())
 	require.NoError(t, err)

@@ -167,7 +167,6 @@ func TestPlatformArch_FleetSelectorsAndStewardAPI(t *testing.T) {
 // steward that reported no cpu_arch or that the declaration cannot reach
 // (deregistered, revoked).
 func TestPlatformArch_LauncherRolloutCoverage(t *testing.T) {
-	t.Parallel()
 	t.Run("os and cpu_arch stewards need their platform approved", func(t *testing.T) {
 		f := newLauncherRolloutFixture(t)
 		svc := f.srv.controllerService
@@ -268,7 +267,6 @@ func paStewardBinaryServer(t *testing.T, tenantIDs ...string) (*Server, *testRol
 // tenant, not a steward: a tenant holding only the Windows steward is the
 // single-steward form.
 func TestPlatformArch_StewardBinaryRolloutCoverage(t *testing.T) {
-	t.Parallel()
 	t.Run("os and cpu_arch stewards need their platform approved", func(t *testing.T) {
 		const mixedTenant, winTenant = "tenant-a", "tenant-w"
 		server, rolloutStore, svc := paStewardBinaryServer(t, mixedTenant, winTenant)

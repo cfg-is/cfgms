@@ -187,7 +187,6 @@ func TestWorkflowVersionPermissions_GetReceivedThenPutEdited(t *testing.T) {
 }
 
 func TestWorkflowVersionPermissions_PutRefusals(t *testing.T) {
-	t.Parallel()
 	f := newManualRunFixture(t)
 	f.store(t, mrMSP, "promote", "1.0.0", haRoleStep("promote-vm"))
 	hash := wfPermsView(t, f.permsGet(t, wfEditor("reader", mrMSP), "promote", "1.0.0")).ApprovalHash
@@ -229,7 +228,6 @@ func TestWorkflowVersionPermissions_PutRefusals(t *testing.T) {
 // An edit made against one body is refused once the version holds another body, and
 // a list set for the old body counts for nothing on the new one.
 func TestWorkflowVersionPermissions_BoundToTheBodyItWasSetOn(t *testing.T) {
-	t.Parallel()
 	f := newManualRunFixture(t)
 	f.store(t, mrMSP, "promote", "1.0.0", haRoleStep("promote-vm"))
 	editor := wfEditor("editor", mrMSP, permWriteCfg)
@@ -251,7 +249,6 @@ func TestWorkflowVersionPermissions_BoundToTheBodyItWasSetOn(t *testing.T) {
 // A descendant that sees a version an ancestor shares down reads the owner's list
 // without who set it, and cannot set it.
 func TestWorkflowVersionPermissions_SharedDownIsReadOnly(t *testing.T) {
-	t.Parallel()
 	f := newShareFixture(t)
 	f.publishAndShare(t, mrMSP, "patch", "1.0.0", versionStep("1.0.0"))
 	setWorkflowPerms(t, f.cs, mrMSP, storedWorkflow(t, f.cs, mrMSP, "patch", "1.0.0"), permWfExecute)
@@ -287,7 +284,6 @@ func TestWorkflowVersionPermissions_PresenceGate(t *testing.T) {
 }
 
 func TestWorkflowVersionPermissions_AuditFailureFailsClosed(t *testing.T) {
-	t.Parallel()
 	f := newManualRunFixture(t)
 	f.store(t, mrMSP, "promote", "1.0.0")
 	hash := wfPermsView(t, f.permsGet(t, wfEditor("reader", mrMSP), "promote", "1.0.0")).ApprovalHash
@@ -301,7 +297,6 @@ func TestWorkflowVersionPermissions_AuditFailureFailsClosed(t *testing.T) {
 // A manual run is refused before any step while the version's list lacks a step's
 // permission, and starts once a person put it on the list.
 func TestWorkflowVersionPermissions_ManualRunFollowsTheList(t *testing.T) {
-	t.Parallel()
 	f := newManualRunFixture(t)
 	f.store(t, mrMSP, "child", "1.0.0")
 	f.store(t, mrMSP, "parent", "1.0.0", workflow.Step{Name: "call-child", Type: workflow.StepTypeWorkflow,
@@ -346,7 +341,6 @@ func TestWorkflowVersionPermissions_PutIgnoresTenantParameter(t *testing.T) {
 
 // The GET says whether the caller may set the list; the edit audit names the content.
 func TestWorkflowVersionPermissions_EditableAndAuditedContent(t *testing.T) {
-	t.Parallel()
 	f := newShareFixture(t)
 	f.publishAndShare(t, mrMSP, "patch", "1.0.0", versionStep("1.0.0"))
 	owner := wfEditor("msp-admin", mrMSP)
@@ -375,7 +369,6 @@ func TestWorkflowVersionPermissions_EditableAndAuditedContent(t *testing.T) {
 // The five step permissions of Epic #6900 are permissions of the RBAC registry: an
 // editor who holds them puts them on a version's list, and one who does not is refused.
 func TestWorkflowVersionPermissions_NewStepPermissions(t *testing.T) {
-	t.Parallel()
 	ids := []string{"workflow:run-module", "workflow:call-external", "workflow:notify",
 		"workflow:create-approval", "cluster:write-policy"}
 	for _, id := range ids {

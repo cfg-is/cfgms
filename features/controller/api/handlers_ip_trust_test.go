@@ -318,7 +318,6 @@ func TestHandleRevokeIPTrust(t *testing.T) {
 }
 
 func TestHandleRevokeIPTrust_NoStore(t *testing.T) {
-	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	server, _ := newHandleRegisterServer(t, tokenStore, nil)
 

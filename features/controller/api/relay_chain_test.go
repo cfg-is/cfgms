@@ -180,7 +180,6 @@ echo "outside=$?"
 `
 
 func TestRelayChain_BashHelper_GrantBoundsTheCalls(t *testing.T) {
-	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("bash helper chain runs on Linux and macOS; the PowerShell chain covers Windows")
 	}
@@ -250,7 +249,6 @@ type fixedTerm uint64
 func (f fixedTerm) GetTerm() uint64 { return uint64(f) }
 
 func TestRelayChain_ResponseCarriesTheCurrentTerm(t *testing.T) {
-	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("uses the bash helper; the term is stamped by the handler on every platform and asserted on Linux and macOS")
 	}

@@ -99,7 +99,13 @@ func serverlifecycleCharNew(t *testing.T, o serverlifecycleCharOpts) (*Server, e
 	if err != nil {
 		return nil, err
 	}
-	closeServerWithTest(t, server)
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Close(closeCtx); err != nil {
+			t.Errorf("server.Close: %v", err)
+		}
+	})
 	return server, nil
 }
 
@@ -474,7 +480,6 @@ func TestServerlifecycleChar_Close_LiteralServerSkipsUnsetSweeps(t *testing.T) {
 }
 
 func TestServerlifecycleChar_Close_GoroutineTimeouts(t *testing.T) {
-	t.Parallel()
 	probe := serverlifecycleCharLiteral(true)
 	for _, st := range serverlifecycleCharStages(probe) {
 		t.Run(st.name, func(t *testing.T) {
@@ -488,7 +493,6 @@ func TestServerlifecycleChar_Close_GoroutineTimeouts(t *testing.T) {
 }
 
 func TestServerlifecycleChar_Close_FirstErrorWins(t *testing.T) {
-	t.Parallel()
 	s := serverlifecycleCharLiteral(true, "cleanup", "cli-login sweep", "webauthn sweep")
 	err := s.Close(serverlifecycleCharShortCtx(t))
 	require.Error(t, err)
@@ -498,7 +502,6 @@ func TestServerlifecycleChar_Close_FirstErrorWins(t *testing.T) {
 }
 
 func TestServerlifecycleChar_Close_WaitsForInFlightWork(t *testing.T) {
-	t.Parallel()
 	t.Run("break-glass notifications", func(t *testing.T) {
 		s := serverlifecycleCharLiteral(true)
 		s.crossingNotifyWG.Add(1)
@@ -597,7 +600,6 @@ func serverlifecycleCharBlockedHTTPServer(t *testing.T) *http.Server {
 }
 
 func TestServerlifecycleChar_Close_HTTPShutdownFailures(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name   string
 		attach func(*Server, *http.Server)
@@ -699,7 +701,6 @@ func TestServerlifecycleChar_Close_WithoutStartHasNoListeners(t *testing.T) {
 // the timeout instead of hanging, and the hard Stop released in the background
 // ends the RPC.
 func TestServerlifecycleChar_Close_DeliveryServerDrainTimeout(t *testing.T) {
-	t.Parallel()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	entered := make(chan struct{})

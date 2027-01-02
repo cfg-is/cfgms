@@ -164,7 +164,6 @@ func TestOperatorPayloadSignBegin_NoCredentials_409(t *testing.T) {
 }
 
 func TestOperatorPayloadSignBegin_MissingContent_400(t *testing.T) {
-	t.Parallel()
 	server, username := setupOperatorPayloadSignServer(t)
 	injectSignCredential(t, server, username, []byte("cred-1"), []byte("pubkey"), 0)
 	principal := &Principal{ID: testAccountID(t, server, username)}
@@ -360,7 +359,6 @@ func TestOperatorPayloadSignFinish_NoActiveSession_400(t *testing.T) {
 }
 
 func TestOperatorPayloadSignFinish_SessionExpired_400(t *testing.T) {
-	t.Parallel()
 	server, username := setupOperatorPayloadSignServer(t)
 	principal := &Principal{ID: testAccountID(t, server, username)}
 	server.operatorPayloadSignSessions.Store("sess", &operatorPayloadSignSession{
@@ -638,7 +636,6 @@ func TestOperatorPayloadSignFinish_ForgedKey_Rejected(t *testing.T) {
 // real ECDSA P-256 signature (no mocks), and re-confirms the [REQUIRED TEST] hash property
 // against the envelope returned by finish specifically (not just begin).
 func TestOperatorPayloadSignFinish_Success_EndToEnd(t *testing.T) {
-	t.Parallel()
 	server, username := setupOperatorPayloadSignServer(t)
 	credID := []byte("success-cred")
 	priv, pubKey := generateSyntheticCredential(t)
@@ -871,7 +868,6 @@ func TestOperatorPayloadSignBegin_UnknownExecutionContext_400NoSession(t *testin
 // TestOperatorPayloadSignFinish_AuditCarriesExecutionContext proves the completed-sign
 // audit event records the signed execution_context (empty recorded as an empty string).
 func TestOperatorPayloadSignFinish_AuditCarriesExecutionContext(t *testing.T) {
-	t.Parallel()
 	for _, ec := range []string{"logged_in_user", ""} {
 		t.Run("ctx="+ec, func(t *testing.T) {
 			server, username := setupOperatorPayloadSignServer(t)
@@ -916,7 +912,6 @@ func TestOperatorPayloadSignFinish_AuditCarriesExecutionContext(t *testing.T) {
 // TestOperatorPayloadSignBegin_LeavesOutRetiredStewards: the envelope never freezes a
 // deregistered or revoked steward, and naming one matches nothing.
 func TestOperatorPayloadSignBegin_LeavesOutRetiredStewards(t *testing.T) {
-	t.Parallel()
 	server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
 	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
 	injectSignCredential(t, server, username, []byte("reach-cred"), []byte("pubkey"), 0)

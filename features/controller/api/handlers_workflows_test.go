@@ -33,16 +33,18 @@ import (
 func newTestWorkflowHandler(t *testing.T) (*WorkflowHandler, cfgconfig.ConfigStore) {
 	t.Helper()
 
-	storageManager := pkgtesting.SetupTestStorage(t)
-	configStore := storageManager.GetConfigStore()
+	configStore := pkgtesting.SetupTestStorage(t).GetConfigStore()
+	return newWorkflowHandlerOn(configStore), configStore
+}
 
+// newWorkflowHandlerOn returns a handler whose workflows are in configStore.
+func newWorkflowHandlerOn(configStore cfgconfig.ConfigStore) *WorkflowHandler {
 	logger := logging.NewNoopLogger()
 	// Runs are held to the version's permission list in the same store, as in production.
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil,
 		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(configStore)))
 
-	handler := withStartCheck(NewWorkflowHandler(engine, configStore, nil, logger))
-	return handler, configStore
+	return withStartCheck(NewWorkflowHandler(engine, configStore, nil, logger))
 }
 
 // withStartCheck wires the one start check (Server.authorizeRunStart) on a handler built
@@ -1836,7 +1838,6 @@ func TestWorkflowHandler_ParseYAML_MalformedReturns400WithoutEcho(t *testing.T) 
 }
 
 func TestWorkflowHandler_ParseYAML_OversizeBodyReturns413(t *testing.T) {
-	t.Parallel()
 	h, _ := newTestWorkflowHandler(t)
 	router := newWorkflowRouter(h)
 
@@ -1871,7 +1872,6 @@ func TestWorkflowHandler_RenderYAML_BadInput(t *testing.T) {
 }
 
 func TestWorkflowHandler_YAMLEndpoints_WriteNothing(t *testing.T) {
-	t.Parallel()
 	h, _ := newTestWorkflowHandler(t)
 	router := newWorkflowRouter(h)
 
@@ -2168,7 +2168,6 @@ func scopedKeyPrincipal() *Principal {
 // no tap. (The tap to start is the route's presence gate, covered by
 // TestPermissionAssurance_WorkflowWriteExecute_FloorEnforced; the handler asks for none.)
 func TestWorkflowExecute_PublishedVersionQueuesScriptSteps(t *testing.T) {
-	t.Parallel()
 	for name, principal := range map[string]*Principal{"human session": strongHumanPrincipal(), "scoped API key": scopedKeyPrincipal()} {
 		t.Run(name, func(t *testing.T) {
 			f := newPublishedRunFixture(t)
@@ -2188,7 +2187,6 @@ func TestWorkflowExecute_PublishedVersionQueuesScriptSteps(t *testing.T) {
 // tampered Publication, or a Publication over another version's hash is refused before
 // any step runs, and nothing is queued.
 func TestWorkflowExecute_RefusedWithoutValidPublication(t *testing.T) {
-	t.Parallel()
 	f := newPublishedRunFixture(t)
 	f.store(t, "1.0.0", scriptSteps())
 	require.Equal(t, http.StatusOK, f.publish(t, "1.0.0").Code)
@@ -2234,7 +2232,6 @@ func TestWorkflowExecute_RefusedWithoutValidPublication(t *testing.T) {
 // [REQUIRED TEST] Editing a published workflow produces a version that cannot run its
 // script steps outside a grant until it is published again.
 func TestWorkflowExecute_EditedVersionNeedsPublishingAgain(t *testing.T) {
-	t.Parallel()
 	f := newPublishedRunFixture(t)
 	f.store(t, "1.0.0", scriptSteps())
 	require.Equal(t, http.StatusOK, f.publish(t, "1.0.0").Code)
@@ -2265,7 +2262,6 @@ func TestWorkflowExecute_EditedVersionNeedsPublishingAgain(t *testing.T) {
 // [REQUIRED TEST] The registration approval workflow with a script step is refused:
 // the hook names no version, so even a published version is never publication-verified.
 func TestWorkflowApprovalHook_ScriptStepIsRefused(t *testing.T) {
-	t.Parallel()
 	f := newPublishedRunFixture(t)
 	input := sampleInput()
 	input.Token.TenantID = publishTenant

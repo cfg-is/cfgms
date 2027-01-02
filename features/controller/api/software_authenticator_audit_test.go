@@ -129,7 +129,6 @@ func assertMarked(t *testing.T, events []*business.AuditEntry, wantSoftware bool
 // [REQUIRED TEST] Each use of a software credential writes exactly one event carrying
 // software_authenticator: true, the credential ID and the AAGUID.
 func TestSoftwareAuthenticatorAudit_SoftwareCredentialUseIsMarked(t *testing.T) {
-	t.Parallel()
 	for _, c := range auditCeremonies() {
 		t.Run(c.name, func(t *testing.T) {
 			f := newEnfFixture(t, true, true)
@@ -144,7 +143,6 @@ func TestSoftwareAuthenticatorAudit_SoftwareCredentialUseIsMarked(t *testing.T) 
 // [REQUIRED TEST] The same operations with a credential that does not carry the CFGMS
 // AAGUID record software_authenticator: false.
 func TestSoftwareAuthenticatorAudit_OtherCredentialUseIsMarkedFalse(t *testing.T) {
-	t.Parallel()
 	for _, c := range auditCeremonies() {
 		t.Run(c.name, func(t *testing.T) {
 			f := newEnfFixture(t, true, true)
@@ -159,7 +157,6 @@ func TestSoftwareAuthenticatorAudit_OtherCredentialUseIsMarkedFalse(t *testing.T
 // [REQUIRED TEST] A login whose assertion carries a bad signature still writes the
 // failure event, marked as a software authenticator.
 func TestSoftwareAuthenticatorAudit_FailedLoginIsMarked(t *testing.T) {
-	t.Parallel()
 	f := newEnfFixture(t, true, true)
 	rec := f.passkeyLoginWith(t, true, webauthntest.WithCorruptSignature())
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
@@ -172,7 +169,6 @@ func TestSoftwareAuthenticatorAudit_FailedLoginIsMarked(t *testing.T) {
 
 // A failed login by another credential still writes the failure event, marked false.
 func TestSoftwareAuthenticatorAudit_FailedLoginOtherCredentialIsMarkedFalse(t *testing.T) {
-	t.Parallel()
 	f := newEnfFixture(t, true, true)
 	rec := f.passkeyLoginWith(t, false, webauthntest.WithCorruptSignature())
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
@@ -184,7 +180,6 @@ func TestSoftwareAuthenticatorAudit_FailedLoginOtherCredentialIsMarkedFalse(t *t
 // [REQUIRED TEST] A use the policy refuses writes an event with software_authenticator:
 // true, the credential ID, the AAGUID and a denied outcome, for login and for sign finish.
 func TestSoftwareAuthenticatorAudit_PolicyRefusedUseIsDenied(t *testing.T) {
-	t.Parallel()
 	byName := map[string]auditCeremony{}
 	for _, c := range auditCeremonies() {
 		byName[c.name] = c
@@ -214,7 +209,6 @@ func TestSoftwareAuthenticatorAudit_PolicyRefusedUseIsDenied(t *testing.T) {
 // A refused software credential is a denial even when the same account holds a working
 // hardware credential, and the hardware credential's own use is not affected.
 func TestSoftwareAuthenticatorAudit_RefusalDoesNotMarkTheOtherCredential(t *testing.T) {
-	t.Parallel()
 	f := newEnfFixture(t, true, true)
 	enfFlagCleared.off(t, f)
 
@@ -226,7 +220,6 @@ func TestSoftwareAuthenticatorAudit_RefusalDoesNotMarkTheOtherCredential(t *test
 // The ceremonies that had no failure event record one for a failed or refused software
 // credential only, so what they record for other credentials does not change.
 func TestSoftwareAuthenticatorAudit_NewFailureEventsAreForSoftwareCredentialsOnly(t *testing.T) {
-	t.Parallel()
 	for _, name := range []string{"presence begin/finish", "step-up elevate", "workflow publish", "run-command dispatch"} {
 		t.Run(name, func(t *testing.T) {
 			var c auditCeremony
@@ -270,7 +263,6 @@ func TestSoftwareAuthenticatorAuditDetails(t *testing.T) {
 // An audit event for a credential that is not the account's carries no marker, so a
 // failed login with an unknown credential never claims one.
 func TestSoftwareAuthenticatorAudit_UnidentifiedCredentialIsNotMarked(t *testing.T) {
-	t.Parallel()
 	f := newEnfFixture(t, true, true)
 	f.softID = []byte("not-registered") // the assertion names a credential the account does not hold
 	rec := f.passkeyLoginWith(t, true)
@@ -282,7 +274,6 @@ func TestSoftwareAuthenticatorAudit_UnidentifiedCredentialIsNotMarked(t *testing
 // A step-up elevation with a bad signature records a failure for a software credential
 // (not a denial: the policy permits it) and nothing for any other credential.
 func TestSoftwareAuthenticatorAudit_StepUpBadSignature(t *testing.T) {
-	t.Parallel()
 	for _, soft := range []bool{true, false} {
 		t.Run(fmt.Sprintf("software=%v", soft), func(t *testing.T) {
 			f := newEnfFixture(t, true, true)

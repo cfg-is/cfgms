@@ -44,7 +44,6 @@ func findControllerRepoRoot(t *testing.T) string {
 // session or cookie principal — e.g. for audit correlation — would otherwise silently
 // widen principalHasCertifiedRootScope's gate with no failing test to catch it.
 func TestCertSerial_OnlySetByExtractAdminPrincipal(t *testing.T) {
-	t.Parallel()
 	repoRoot := findControllerRepoRoot(t)
 	apiDir := filepath.Join(repoRoot, "features", "controller", "api")
 
@@ -98,7 +97,6 @@ func TestCertSerial_OnlySetByExtractAdminPrincipal(t *testing.T) {
 // predicate's name across non-test source in this package. Exactly two are expected —
 // the func declaration and its one call site inside resolveGrantedMarkers.
 func TestPrincipalHasCertifiedRootScope_SingleCallSite(t *testing.T) {
-	t.Parallel()
 	repoRoot := findControllerRepoRoot(t)
 	apiDir := filepath.Join(repoRoot, "features", "controller", "api")
 	entries, err := os.ReadDir(apiDir)

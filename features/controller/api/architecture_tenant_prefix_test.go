@@ -101,7 +101,6 @@ func TestPathPrefixDetectionFiresOnSyntheticViolation(t *testing.T) {
 }
 
 func TestNoPathPrefixTenantScopeCheck(t *testing.T) {
-	t.Parallel()
 	root := findTenantPrefixRepoRoot(t)
 	var violations []string
 	for _, dir := range tenantPrefixScanDirs {

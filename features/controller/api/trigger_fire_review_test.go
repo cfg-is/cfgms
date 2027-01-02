@@ -55,7 +55,6 @@ func (f *triggerFireFixture) executionCount(t *testing.T) int {
 // TestTriggerFire_StaleNodeDecidesOnTheStoredTrigger: a node whose copy predates a
 // delete, disable or claim made on another node fires the trigger as stored now.
 func TestTriggerFire_StaleNodeDecidesOnTheStoredTrigger(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	f.publishVersion(t, delayVersion("2.0.0", "v2-step"))
@@ -118,7 +117,6 @@ func TestTriggerFire_StaleNodeDecidesOnTheStoredTrigger(t *testing.T) {
 // TestTriggerFire_DeletedOwnerCachedOnFiringNode: the owner's account record is gone
 // from the store while this node still caches it; the fire check reads the store.
 func TestTriggerFire_DeletedOwnerCachedOnFiringNode(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -150,7 +148,6 @@ func TestTriggerFire_DeletedOwnerCachedOnFiringNode(t *testing.T) {
 // TestTriggerFire_OwnerBackStartsANewAbsence: an owner missing, then present again, runs;
 // the next absence starts a new since and does not stop at once.
 func TestTriggerFire_OwnerBackStartsANewAbsence(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -180,7 +177,6 @@ func TestTriggerFire_OwnerBackStartsANewAbsence(t *testing.T) {
 // TestTriggerFire_NoAccountStoreIsUnavailableNotDeleted: without a durable account store
 // the owner cannot be read; that refuses without stopping.
 func TestTriggerFire_NoAccountStoreIsUnavailableNotDeleted(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -201,7 +197,6 @@ func TestTriggerFire_NoAccountStoreIsUnavailableNotDeleted(t *testing.T) {
 // TestTriggerFire_PinIsTheContent: a pinned version overwritten in place and published
 // again does not run until its owner pins it again.
 func TestTriggerFire_PinIsTheContent(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "original-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -225,7 +220,6 @@ func TestTriggerFire_PinIsTheContent(t *testing.T) {
 // TestTriggerFire_NoSetupAuthorizerMeansNoOwner: a trigger stored by a manager without
 // the set-up check has no owner and the fire check refuses it.
 func TestTriggerFire_NoSetupAuthorizerMeansNoOwner(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -243,7 +237,6 @@ func TestTriggerFire_NoSetupAuthorizerMeansNoOwner(t *testing.T) {
 // that is not root-scope owns a trigger in an MSP tenant; without a crossing the tenant
 // is dropped and the trigger is not stopped.
 func TestTriggerFire_RootTenantAccountHasNoStandingReach(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	rooted := f.person(t, "ts-rooted", testRootTenantID, false, setupPerms...)
@@ -260,7 +253,6 @@ func TestTriggerFire_RootTenantAccountHasNoStandingReach(t *testing.T) {
 // TestTriggerSetup_RootAgentOwnerRefused: set-up refuses an owner the fire check would
 // refuse at once, here a root agent account in the root tenant.
 func TestTriggerSetup_RootAgentOwnerRefused(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	rootPub := f.rootPublisher(t)
 	rootPub.publish(t, delayVersion("1.0.0", "root-step"))
@@ -328,7 +320,6 @@ func (p *rootPublishFixture) publish(t *testing.T, vw *workflow.VersionedWorkflo
 // of the pinned version on the owner's authority; once the trigger is disabled and the
 // changes are done, no fire starts.
 func TestTriggerFire_ConcurrentFiresAndChanges(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)

@@ -47,7 +47,6 @@ func wireSharedStewardStore(t *testing.T, server *Server) business.StewardStore 
 // persisted reasons, and a caller scoped to another tenant gets a 404 with no
 // reasons.
 func TestHandleGetSteward_HealthReasons(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	seedTenantTree(t, server)
 	st := wireSharedStewardStore(t, server)
@@ -81,7 +80,6 @@ func TestHandleGetSteward_HealthReasons(t *testing.T) {
 // TestHandleGetSteward_HealthReasons_PeerNode verifies two controller nodes
 // sharing a store return the same reasons for a steward attached to only one.
 func TestHandleGetSteward_HealthReasons_PeerNode(t *testing.T) {
-	t.Parallel()
 	nodeA := setupTestServer(t)
 	seedTenantTree(t, nodeA)
 	st := wireSharedStewardStore(t, nodeA)
@@ -112,7 +110,6 @@ func TestHandleGetSteward_HealthReasons_PeerNode(t *testing.T) {
 // TestHandleListStewards_HealthReasons covers all list branches: unfiltered
 // (node-local + durable overlay) and filtered, with tenant scoping.
 func TestHandleListStewards_HealthReasons(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	seedTenantTree(t, server)
 	st := wireSharedStewardStore(t, server)
@@ -169,7 +166,6 @@ func TestHandleListStewards_HealthReasons(t *testing.T) {
 // TestHandleFleetHealth_ReasonCounts verifies reason_counts is scoped to the
 // caller's tenants and counts each steward once per code.
 func TestHandleFleetHealth_ReasonCounts(t *testing.T) {
-	t.Parallel()
 	now := time.Now()
 	server := setupTestServer(t)
 	st := wireSharedStewardStore(t, server)

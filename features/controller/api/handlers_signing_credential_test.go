@@ -85,7 +85,6 @@ func bindSigningCredentialAdminCert(t *testing.T, server *Server, adminCert *x50
 }
 
 func TestHandleRequestSigningCredential_Success(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin")
@@ -153,7 +152,6 @@ func TestHandleRequestSigningCredential_Success(t *testing.T) {
 // request struct (SigningCredentialRequest) has no field capable of carrying one; this
 // asserts the actual response bytes contain no PEM private-key block.
 func TestHandleRequestSigningCredential_ResponseNeverCarriesPrivateKeyMaterial(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-2")
@@ -211,7 +209,6 @@ func TestHandleRequestSigningCredential_MachineAssurance403(t *testing.T) {
 // exact plumbing-bug signature isAuthorizedForTenant exists to catch (Issue #4316).
 // This must succeed (issue a credential) before the fix and be refused after.
 func TestHandleRequestSigningCredential_TenantScope_MismatchRejected(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "mismatched-admin")
@@ -241,7 +238,6 @@ func TestHandleRequestSigningCredential_TenantScope_MismatchRejected(t *testing.
 // contract (Issue #4316): a request reaching the handler with no TenantScope ever
 // established is refused, never treated as unrestricted root access.
 func TestHandleRequestSigningCredential_UnsetScope_Returns403(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "unset-scope-admin")
@@ -292,7 +288,6 @@ func TestHandleRequestSigningCredential_BasicAssuranceGetsStepUp(t *testing.T) {
 }
 
 func TestHandleRequestSigningCredential_NoPresenceTokenRejected(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-3")
@@ -311,7 +306,6 @@ func TestHandleRequestSigningCredential_NoPresenceTokenRejected(t *testing.T) {
 }
 
 func TestHandleRequestSigningCredential_MissingPublicKey_Returns400(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-4")
 
@@ -331,7 +325,6 @@ func TestHandleRequestSigningCredential_MissingPublicKey_Returns400(t *testing.T
 }
 
 func TestHandleRequestSigningCredential_InvalidJSON_Returns400(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-5")
 
@@ -348,7 +341,6 @@ func TestHandleRequestSigningCredential_InvalidJSON_Returns400(t *testing.T) {
 }
 
 func TestHandleRequestSigningCredential_RSAKeyRejected(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-6")
 
@@ -374,7 +366,6 @@ func TestHandleRequestSigningCredential_RSAKeyRejected(t *testing.T) {
 }
 
 func TestHandleRequestSigningCredential_WrongCurveRejected(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-7")
 
@@ -531,7 +522,6 @@ func auditEntriesByAction(t *testing.T, server *Server, action string) []*busine
 // successful issuance writes one high-severity security audit entry naming the
 // principal and the issued serial, with no PEM material.
 func TestHandleRequestSigningCredential_RecordsAuditEvent(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin")
 	accountID := bindSigningCredentialAdminCert(t, server, adminCert)
@@ -567,7 +557,6 @@ func TestHandleRequestSigningCredential_RecordsAuditEvent(t *testing.T) {
 // TestHandleRequestSigningCredential_Failure_RecordsNoAuditEvent: a refused request
 // produces no audit entry.
 func TestHandleRequestSigningCredential_Failure_RecordsNoAuditEvent(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin")
 	accountID := bindSigningCredentialAdminCert(t, server, adminCert)
@@ -587,7 +576,6 @@ func TestHandleRequestSigningCredential_Failure_RecordsNoAuditEvent(t *testing.T
 // certificate is issued: the certificate store is unchanged and nothing is audited. The
 // same request from an authenticated admin issues a credential and audits it.
 func TestHandleRequestSigningCredential_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin")
 	accountID := bindSigningCredentialAdminCert(t, server, adminCert)

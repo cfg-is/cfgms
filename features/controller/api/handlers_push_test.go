@@ -186,7 +186,6 @@ func TestHandleConfigPush_SucceedsOnAuthoritativeNode(t *testing.T) {
 // TestHandleConfigPush_MissingFields verifies that omitting any required field
 // returns 400 Bad Request with an informative error message.
 func TestHandleConfigPush_MissingFields(t *testing.T) {
-	t.Parallel()
 	tests := []struct {
 		name    string
 		payload push.StewardConfiguration
@@ -485,7 +484,6 @@ func newConfigStoreWriterProvider(t *testing.T, server *Server) *sqliteprovider.
 // for each targeted steward's EID, retrievable via GetDesiredState with the
 // config revision carried by the push.
 func TestHandleConfigPush_ConfigStoreWriterIngestsDesiredState(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 
 	p := newConfigStoreWriterProvider(t, server)
@@ -517,7 +515,6 @@ func TestHandleConfigPush_ConfigStoreWriterIngestsDesiredState(t *testing.T) {
 // swallowed (logged as a warning) and the push still returns 202 Accepted. The
 // failure is produced by a real closed-store provider, not a mock.
 func TestHandleConfigPush_ConfigStoreWriterFailureDoesNotBlock(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 
 	p, err := sqliteprovider.NewSQLiteEntityGraphProvider(filepath.Join(t.TempDir(), "eg.db"))
@@ -1245,7 +1242,6 @@ func TestHandleConfigPush_ExplicitTenantPrefix_OutsideSubtreeRejected(t *testing
 // reaching its steward and excluding a sibling sub-tenant under the same config
 // tenant.
 func TestHandleConfigPush_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
-	t.Parallel()
 	cp := &syncedControlPlane{}
 	server, _ := makePushServerWithStore(t, cp)
 	seedTenantTree(t, server)
@@ -1333,7 +1329,6 @@ func hasDesiredState(t *testing.T, graph *sqliteprovider.SQLiteEntityGraphProvid
 // tenant of each matched steward is decided, not only the config's label: the push is
 // refused as a whole, before anything is written or sent.
 func TestHandleConfigPush_RootWithoutCrossingRefusedForMatchedClientSteward(t *testing.T) {
-	t.Parallel()
 	for _, selector := range []string{"all", "root/all", "id:client"} {
 		t.Run(selector, func(t *testing.T) {
 			cp := &syncedControlPlane{}
@@ -1402,7 +1397,6 @@ func registerStewardMovedByPeer(t *testing.T, server *Server, store business.Ste
 // steward to a client tenant, so only its record names that tenant. The push is judged
 // on the record, and refused when the record cannot be read.
 func TestHandleConfigPush_StewardMovedThroughPeerNode(t *testing.T) {
-	t.Parallel()
 	tests := []struct {
 		name  string
 		setup func(*testing.T, *Server, business.StewardStore)
@@ -1456,7 +1450,6 @@ func TestHandleConfigPush_StewardMovedThroughPeerNode(t *testing.T) {
 // gives the recorded tenant, so each route that passes its matches to
 // authorizeFleetTargets judges a steward that moved through a peer node on it.
 func TestFleetQuery_StewardMovedThroughPeerNode(t *testing.T) {
-	t.Parallel()
 	server := wireCrossingStore(t, setupTestServer(t))
 	seedTenantTree(t, server)
 	store := newTestSQLiteStewardStoreAt(t, filepath.Join(t.TempDir(), "stewards.db"))
@@ -1477,7 +1470,6 @@ func TestFleetQuery_StewardMovedThroughPeerNode(t *testing.T) {
 // tenant that is judged is that of the steward the push would be sent to, not the one the
 // selector search saw.
 func TestHandleConfigPush_StewardMovedSinceSearchIsJudgedOnItsCurrentTenant(t *testing.T) {
-	t.Parallel()
 	cp := &syncedControlPlane{}
 	server, commandStore, _ := newPushBoundaryServer(t, cp)
 	moved := registerActiveSteward(t, server.controllerService, "moved-client", "client-1")
@@ -1500,7 +1492,6 @@ func TestHandleConfigPush_StewardMovedSinceSearchIsJudgedOnItsCurrentTenant(t *t
 // TestHandleConfigPush_RootWithCrossingReachesMatchedClientSteward proves that an active
 // crossing into the matched steward's tenant admits a config labelled with the root tenant.
 func TestHandleConfigPush_RootWithCrossingReachesMatchedClientSteward(t *testing.T) {
-	t.Parallel()
 	cp := &syncedControlPlane{}
 	server, _, graph := newPushBoundaryServer(t, cp)
 	rootSteward := registerActiveSteward(t, server.controllerService, "crossing-root", testRootTenantID)
@@ -1516,7 +1507,6 @@ func TestHandleConfigPush_RootWithCrossingReachesMatchedClientSteward(t *testing
 // matches only the root tenant's stewards needs no crossing, while a client steward that
 // the selector does not match is present.
 func TestHandleConfigPush_RootReachesOwnStewardsWithoutCrossing(t *testing.T) {
-	t.Parallel()
 	cp := &syncedControlPlane{}
 	server, _, graph := newPushBoundaryServer(t, cp)
 	rootSteward := registerActiveSteward(t, server.controllerService, "own-root", testRootTenantID)
@@ -1530,7 +1520,6 @@ func TestHandleConfigPush_RootReachesOwnStewardsWithoutCrossing(t *testing.T) {
 // TestHandleConfigPush_TenantCallerReachesChildTenants proves that a tenant-scoped caller
 // still reaches its own subtree, child tenants included, and nothing beside it.
 func TestHandleConfigPush_TenantCallerReachesChildTenants(t *testing.T) {
-	t.Parallel()
 	cp := &syncedControlPlane{}
 	server, _, graph := newPushBoundaryServer(t, cp)
 	mspSteward := registerActiveSteward(t, server.controllerService, "subtree-msp", "msp-a")
@@ -1808,7 +1797,6 @@ func TestHandleGetConfigPush_RouteRegistered(t *testing.T) {
 // TestHandleGetConfigPush_MissingPrincipal verifies that a request without an
 // authenticated principal returns 401 (after the push store nil-check passes).
 func TestHandleGetConfigPush_MissingPrincipal(t *testing.T) {
-	t.Parallel()
 	cp := &syncedControlPlane{}
 	server, pushStore := makePushServerWithStore(t, cp)
 
@@ -1921,7 +1909,6 @@ func TestHandleConfigPush_FleetQueryError_Returns500(t *testing.T) {
 //   - AssuranceBasic (admin) principal gets global read access regardless of the record's tenant.
 //   - AssuranceMachine (API key) principal sees only same-tenant records (404 otherwise).
 func TestGetConfigPush_AssuranceBoundary(t *testing.T) {
-	t.Parallel()
 	const recordTenant = "tenant-abc"
 
 	cases := []struct {
@@ -2072,7 +2059,6 @@ func TestDetachedAuditContext_KeepsValuesDropsCancellation(t *testing.T) {
 // TestHandleConfigPush_LeavesOutRetiredStewards: a push records no delivery for a
 // deregistered or revoked steward, while the lost one keeps its delivery record.
 func TestHandleConfigPush_LeavesOutRetiredStewards(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 	cp := &syncedControlPlane{}
 	server, commandStore := makePushServerWithCommandStore(t, cp)

@@ -88,7 +88,6 @@ func dropped(last *trigger.FireRecord) map[string]string {
 // TestTriggerScopeFire_Clients: clients runs in every active direct child, never in the
 // trigger's own tenant, drops a suspended client and includes a client added later.
 func TestTriggerScopeFire_Clients(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.addSuspendedClient3(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
@@ -113,7 +112,6 @@ func TestTriggerScopeFire_Clients(t *testing.T) {
 // TestTriggerScopeFire_OwnerReachShrinks: the owner's own reach shrinking (the account
 // moved to another tenant) drops no tenant of the scope and never stops the trigger.
 func TestTriggerScopeFire_OwnerReachShrinks(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -139,7 +137,6 @@ func TestTriggerScopeFire_OwnerReachShrinks(t *testing.T) {
 // TestTriggerScopeFire_TenantDeletedOrMoved: a named tenant deleted, or moved under
 // another MSP, after set-up is dropped and never run.
 func TestTriggerScopeFire_TenantDeletedOrMoved(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.addClient(t, "ts-client-1e", tsMSPA)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
@@ -165,7 +162,6 @@ func TestTriggerScopeFire_TenantDeletedOrMoved(t *testing.T) {
 // client left at fire refuses with no_target, never with an owner reason, and is not
 // stopped.
 func TestTriggerScopeFire_ClientsWithNoClientIsNoTarget(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -184,7 +180,6 @@ func TestTriggerScopeFire_ClientsWithNoClientIsNoTarget(t *testing.T) {
 // TestTriggerScopeFire_PayloadCannotWidenTheSet: tenants, scope and tenant_id keys in the
 // event data or the trigger's variables change nothing.
 func TestTriggerScopeFire_PayloadCannotWidenTheSet(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -204,7 +199,6 @@ func TestTriggerScopeFire_PayloadCannotWidenTheSet(t *testing.T) {
 // TestTriggerScopeFire_RenamedModeIsNotRun: a stored scope mode this release does not
 // know (the old name descendants) is refused, shown as stored, and never run as clients.
 func TestTriggerScopeFire_RenamedModeIsNotRun(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -220,7 +214,6 @@ func TestTriggerScopeFire_RenamedModeIsNotRun(t *testing.T) {
 // TestTriggerScopeFire_ChildListingErrorRefuses: a clients scope whose children cannot be
 // listed refuses with authorization_unavailable and does not stop.
 func TestTriggerScopeFire_ChildListingErrorRefuses(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -237,7 +230,6 @@ func TestTriggerScopeFire_ChildListingErrorRefuses(t *testing.T) {
 // its own tenant with its own run record sharing one fan-out id, and a complete fan-out
 // record readable through RunFanoutStore.
 func TestTriggerScopeFire_TenantsFanOut(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -307,7 +299,6 @@ func (e oneTenantRefusingEngine) ExecuteWorkflow(ctx context.Context, wf workflo
 // TestTriggerScopeFire_OneFailedStartDoesNotStopTheOthers: a failed start in one target
 // leaves the other running; the fire record and the fan-out record show both outcomes.
 func TestTriggerScopeFire_OneFailedStartDoesNotStopTheOthers(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -337,7 +328,6 @@ func TestTriggerScopeFire_OneFailedStartDoesNotStopTheOthers(t *testing.T) {
 // trigger.fire under the trigger's tenant only; each client run reports
 // workflow.run.finished under its own tenant.
 func TestTriggerScopeFire_AuditPerTargetAndDropped(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.addSuspendedClient3(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
@@ -396,7 +386,6 @@ func TestTriggerScopeFire_AuditPerTargetAndDropped(t *testing.T) {
 // client-1 and client-2, client-1's audit entries mention neither client-2 nor client-2's
 // execution; the full event is under the trigger's tenant.
 func TestTriggerScopeFire_AuditCopiesNameOnlyTheirTenant(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -439,7 +428,6 @@ func TestTriggerScopeFire_AuditCopiesNameOnlyTheirTenant(t *testing.T) {
 // TestTriggerScopeFire_FanoutRecordFailsClosed: a fan-out fire whose record has no store,
 // or whose first write fails, is refused with record_unavailable and starts nothing.
 func TestTriggerScopeFire_FanoutRecordFailsClosed(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -491,7 +479,6 @@ func (e panickingTenantEngine) ExecuteWorkflow(ctx context.Context, wf workflow.
 // TestTriggerScopeFire_PanicInOneStartIsAFailedTarget: a start that panics is recorded
 // as that target's failure; the other target runs and the records and audit complete.
 func TestTriggerScopeFire_PanicInOneStartIsAFailedTarget(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -533,7 +520,6 @@ func (ancestryFailingStore) IsTenantAncestor(context.Context, string, string) (b
 // fails refuses the whole fire (authorization_unavailable, no stop) instead of dropping
 // the tenant; nothing starts.
 func TestTriggerScopeFire_TreeReadErrorRefusesTheFire(t *testing.T) {
-	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)

@@ -110,7 +110,6 @@ func newFailableRevocationCertManager(t *testing.T) (*cert.Manager, *failableRev
 // one thing — IsRevoked now errors — and asserts both the principal extraction and
 // a real request through authenticationMiddleware are rejected.
 func TestExtractAdminPrincipal_RevocationCheckFailure_FailsClosed(t *testing.T) {
-	t.Parallel()
 	server, _ := setupCertBindingServer(t)
 
 	rec := postAccount(t, server, strongPrincipal(), AccountRequest{
@@ -172,7 +171,6 @@ func TestExtractAdminPrincipal_RevocationCheckFailure_FailsClosed(t *testing.T) 
 // report a revocation it never confirmed — the silent-divergence failure this story
 // exists to remove — so it returns 500 STORE_ERROR instead.
 func TestRevokeOrphanedCredential_RevocationCheckFailure_StoreError(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	certMgr, revStore := newFailableRevocationCertManager(t)
 	server.certManager = certMgr
@@ -209,7 +207,6 @@ func TestRevokeOrphanedCredential_RevocationCheckFailure_StoreError(t *testing.T
 // entry whose revocation state cannot be read is omitted rather than presented as a
 // live orphan an operator would then try to revoke. The list itself still succeeds.
 func TestListOrphanedCredentials_RevocationCheckFailure_SkipsEntry(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	certMgr, revStore := newFailableRevocationCertManager(t)
 	server.certManager = certMgr
@@ -253,7 +250,6 @@ func orphanListContainsSerial(list []OrphanedCredentialInfo, serial string) bool
 // the skip must not be permanent: the next sweep after the store recovers still
 // revokes the orphan.
 func TestSweepOrphanedCollectedCertificates_RevocationCheckFailure_SkipsEntry(t *testing.T) {
-	t.Parallel()
 	server := setupCollectTestServer(t)
 	certMgr, revStore := newFailableRevocationCertManager(t)
 	server.certManager = certMgr
@@ -294,7 +290,6 @@ func TestSweepOrphanedCollectedCertificates_RevocationCheckFailure_SkipsEntry(t 
 // were treated as "not revoked", a revoked operator signing certificate would keep
 // authorising fleet-wide command dispatch for the duration of the outage.
 func TestValidateCommandSignature_RevocationCheckFailure_FailsClosed(t *testing.T) {
-	t.Parallel()
 	server, _, _ := setupRunServer(t, nil)
 	certMgr, revStore := newFailableRevocationCertManager(t)
 	server.certManager = certMgr

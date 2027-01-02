@@ -99,7 +99,6 @@ func TestHandleCasesIntakeAssist_NoProvider_Returns503(t *testing.T) {
 }
 
 func TestHandleCasesIntakeAssist_EmptyClaims_Returns400(t *testing.T) {
-	t.Parallel()
 	srv, _ := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"case:intake-assist"})
 
@@ -113,7 +112,6 @@ func TestHandleCasesIntakeAssist_EmptyClaims_Returns400(t *testing.T) {
 }
 
 func TestHandleCasesIntakeAssist_MACAddrsAllEmpty_Returns400(t *testing.T) {
-	t.Parallel()
 	srv, _ := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"case:intake-assist"})
 
@@ -127,7 +125,6 @@ func TestHandleCasesIntakeAssist_MACAddrsAllEmpty_Returns400(t *testing.T) {
 }
 
 func TestHandleCasesIntakeAssist_InvalidJSON_Returns400(t *testing.T) {
-	t.Parallel()
 	srv, _ := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"case:intake-assist"})
 
@@ -141,7 +138,6 @@ func TestHandleCasesIntakeAssist_InvalidJSON_Returns400(t *testing.T) {
 }
 
 func TestHandleCasesIntakeAssist_NoPermission_Returns403(t *testing.T) {
-	t.Parallel()
 	srv, _ := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"entity:read"}) // wrong permission
 
@@ -155,7 +151,6 @@ func TestHandleCasesIntakeAssist_NoPermission_Returns403(t *testing.T) {
 }
 
 func TestHandleCasesIntakeAssist_MatchingEntity_ReturnsCandidate(t *testing.T) {
-	t.Parallel()
 	srv, p := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"case:intake-assist"})
 
@@ -176,7 +171,6 @@ func TestHandleCasesIntakeAssist_MatchingEntity_ReturnsCandidate(t *testing.T) {
 }
 
 func TestHandleCasesIntakeAssist_NoMatch_ReturnsEmptyList(t *testing.T) {
-	t.Parallel()
 	srv, _ := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"case:intake-assist"})
 
@@ -196,7 +190,6 @@ func TestHandleCasesIntakeAssist_NoMatch_ReturnsEmptyList(t *testing.T) {
 // an eid resolved by ResolveIdentity that lies outside the caller's tenant subtree
 // must be silently dropped from the response — not returned and not surfaced as an error.
 func TestHandleCasesIntakeAssist_CrossTenantEIDDropped(t *testing.T) {
-	t.Parallel()
 	srv, p := newIntakeTestServer(t)
 
 	// Entity owned by "other-tenant" — invisible to "test-tenant" callers.
@@ -224,7 +217,6 @@ func TestHandleCasesIntakeAssist_CrossTenantEIDDropped(t *testing.T) {
 // when ResolveIdentity returns eids from multiple tenants, only the eids owned by
 // the caller's tenant are included in the response.
 func TestHandleCasesIntakeAssist_MixedTenants_OnlyCallerEIDsReturned(t *testing.T) {
-	t.Parallel()
 	srv, p := newIntakeTestServer(t)
 
 	// Both entities share the same hostname claim; caller owns "test-tenant".
@@ -287,7 +279,6 @@ func postIntake(t *testing.T, srv *Server, apiKey string, claims eginterfaces.Id
 // returns a genuine failure and the handler must answer 500 without leaking the
 // underlying error text.
 func TestHandleCasesIntakeAssist_ResolveFailure_Returns500(t *testing.T) {
-	t.Parallel()
 	srv, p := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"case:intake-assist"})
 
@@ -306,7 +297,6 @@ func TestHandleCasesIntakeAssist_ResolveFailure_Returns500(t *testing.T) {
 // provider while GetEntity is served by a second, closed SQLite provider, so the
 // per-eid tenant check fails for a reason that is not not-found.
 func TestHandleCasesIntakeAssist_EntityAccessFailure_Returns500(t *testing.T) {
-	t.Parallel()
 	live := newTestEntityGraphProvider(t)
 	closed := newTestEntityGraphProvider(t)
 	require.NoError(t, closed.Close(), "closing provider to induce a real GetEntity failure")
@@ -332,7 +322,6 @@ func TestHandleCasesIntakeAssist_EntityAccessFailure_Returns500(t *testing.T) {
 // indexed multi-NIC host and hand a case:intake-assist principal a bulk
 // intra-tenant eid enumeration primitive (CWE-155).
 func TestHandleCasesIntakeAssist_WildcardMACClaim_Rejected(t *testing.T) {
-	t.Parallel()
 	srv, p := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"case:intake-assist"})
 
@@ -356,7 +345,6 @@ func TestHandleCasesIntakeAssist_WildcardMACClaim_Rejected(t *testing.T) {
 // metacharacter rejection for the remaining claim fields, and that over-long
 // values are rejected.
 func TestHandleCasesIntakeAssist_WildcardTextClaims_Rejected(t *testing.T) {
-	t.Parallel()
 	srv, _ := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"case:intake-assist"})
 
@@ -383,7 +371,6 @@ func TestHandleCasesIntakeAssist_WildcardTextClaims_Rejected(t *testing.T) {
 // predicates to the provider query, so an unbounded slice is a query-amplification
 // primitive.
 func TestHandleCasesIntakeAssist_TooManyMACs_Returns400(t *testing.T) {
-	t.Parallel()
 	srv, _ := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"case:intake-assist"})
 
@@ -402,7 +389,6 @@ func TestHandleCasesIntakeAssist_TooManyMACs_Returns400(t *testing.T) {
 // validation does not break the legitimate lookup: MAC notations that the entity
 // index actually stores are accepted and still resolve.
 func TestHandleCasesIntakeAssist_WellFormedMAC_ResolvesCandidate(t *testing.T) {
-	t.Parallel()
 	srv, p := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"case:intake-assist"})
 
@@ -452,7 +438,6 @@ func TestCaseIntakePermission_EnforcedOnRouteIsGrantable(t *testing.T) {
 // reach the endpoint. This test goes through handleCreateAPIKey so that gap fails
 // the suite.
 func TestHandleCreateAPIKey_AcceptsCaseIntakeAssist(t *testing.T) {
-	t.Parallel()
 	srv, p := newIntakeTestServer(t)
 
 	const tenantID = "test-tenant"
@@ -497,7 +482,6 @@ func TestHandleCreateAPIKey_AcceptsCaseIntakeAssist(t *testing.T) {
 
 // TestHandleCasesIntakeAssist_MachineSID_ResolvesCandidate verifies resolution by MachineSID claim.
 func TestHandleCasesIntakeAssist_MachineSID_ResolvesCandidate(t *testing.T) {
-	t.Parallel()
 	srv, p := newIntakeTestServer(t)
 	apiKey := NewTestKey(t, srv, []string{"case:intake-assist"})
 

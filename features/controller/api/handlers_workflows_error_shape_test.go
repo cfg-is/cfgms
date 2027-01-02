@@ -140,7 +140,6 @@ func TestWorkflowHandler_ExecutionReads_CarryNoStackTrace(t *testing.T) {
 // The grant-side execution reads (single and list) carry no stack trace either, live and
 // after a restart over the same execution store.
 func TestAutomationWorkflowRun_ExecutionReadsCarryNoStackTrace(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	execStore := pkgtesting.SetupTestStorage(t).GetWorkflowExecutionStore()
 	require.NotNil(t, execStore)

@@ -55,7 +55,6 @@ func checkEmailSenderAccess(path string, src []byte) []string {
 }
 
 func TestEmailSenderArchitecture_RealPackageHasNoFindings(t *testing.T) {
-	t.Parallel()
 	entries, err := os.ReadDir(".")
 	require.NoError(t, err)
 	checked := 0

@@ -434,7 +434,6 @@ func deleteRun(t *testing.T, server *Server, principal *Principal, runID string)
 // Before the fix the early tenantID=="" gate returned 401 before the admin-aware
 // logic ran.
 func TestRunCommand_AdminMTLSEmptyTenant_NotUnauthorized(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "infra-hyperv"}}
 	server, _, _ := setupRunServer(t, stewards)
 
@@ -457,7 +456,6 @@ func TestRunCommand_AdminMTLSEmptyTenant_NotUnauthorized(t *testing.T) {
 // and the signed envelope's target/nonce/expiry fields are forwarded to the steward
 // unmodified alongside the existing signature metadata.
 func TestRunCommandRequiresAndPreservesOperatorSignature(t *testing.T) {
-	t.Parallel()
 	const content = "hostname"
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "infra-hyperv"}}
 	server, _, queue := setupRunServer(t, stewards)
@@ -528,7 +526,6 @@ func TestRunCommand_NonAdminEmptyTenant_StillUnauthorized(t *testing.T) {
 // is driven through the real POST /runs/command path — same body, same handler, same
 // signing as the positive tests — and must be rejected.
 func TestRunCommand_AdminMarkerOnlyCredential_Rejected(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "infra-hyperv"}}
 	server, _, _ := setupRunServer(t, stewards)
 	admin := signingAdminPrincipal()
@@ -555,7 +552,6 @@ func TestRunCommand_AdminMarkerOnlyCredential_Rejected(t *testing.T) {
 // accepted by POST /runs/command. Together with the negative case above, this pins the
 // endpoint to the one credential type both other enforcement points now require.
 func TestRunCommand_PayloadSigningCredential_Accepted(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "infra-hyperv"}}
 	server, _, _ := setupRunServer(t, stewards)
 	admin := signingAdminPrincipal()
@@ -580,7 +576,6 @@ func TestRunCommand_PayloadSigningCredential_Accepted(t *testing.T) {
 // fixing only the POST gate would leave exec broken — the GET/DELETE handlers must
 // also admit admin principals. Before the full fix those handlers 401'd admins.
 func TestRunLifecycle_AdminMTLSEmptyTenant(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "infra-hyperv"}}
 	server, _, _ := setupRunServer(t, stewards)
 	admin := signingAdminPrincipal()
@@ -620,7 +615,6 @@ func TestRunLifecycle_AdminMTLSEmptyTenant(t *testing.T) {
 // TestGetRun_NonAdminCrossTenant_NotFound guards isolation: a tenant-scoped caller
 // cannot read another tenant's run (admin-aware ownership check must not weaken this).
 func TestGetRun_NonAdminCrossTenant_NotFound(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "tenant-a"}}
 	server, _, _ := setupRunServer(t, stewards)
 
@@ -915,7 +909,6 @@ func TestIsExactScriptVersion(t *testing.T) {
 }
 
 func TestPostRunCommand_TwoStewardFanout(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{
 		{ID: "cmd-dev-1", TenantID: "test-tenant"},
 		{ID: "cmd-dev-2", TenantID: "test-tenant"},
@@ -982,7 +975,6 @@ func TestPostRunCommand_MissingContent_ReturnsBadRequest(t *testing.T) {
 // tenant bound is rejected at submission. The signature being good is the whole
 // point: a bound that only stops malformed or unsigned requests is not a bound.
 func TestPostRunCommand_ExceedsBlastRadius_Rejected(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{
 		{ID: "blast-steward-1", TenantID: "test-tenant"},
 		{ID: "blast-steward-2", TenantID: "test-tenant"},
@@ -1024,7 +1016,6 @@ func TestPostRunCommand_ExceedsBlastRadius_Rejected(t *testing.T) {
 // tenant's default would have allowed the request — direct proof of root-to-leaf
 // inheritance, not just the raw cap.
 func TestPostRunCommand_ChildTenantNarrowerOverride_Enforced(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{
 		{ID: "child-steward-1", TenantID: "client-1"},
 		{ID: "child-steward-2", TenantID: "client-1"},
@@ -1069,7 +1060,6 @@ func TestPostRunCommand_ChildTenantNarrowerOverride_Enforced(t *testing.T) {
 // [REQUIRED TEST]: a rejected-for-blast-radius request still produces an audit
 // record naming it as a bound violation, not silently dropped from the trail.
 func TestPostRunCommand_RejectedBlastRadius_AuditedAsBoundViolation(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{
 		{ID: "audit-steward-1", TenantID: "test-tenant"},
 		{ID: "audit-steward-2", TenantID: "test-tenant"},
@@ -1349,7 +1339,6 @@ func TestAuthRunAccess_DoesNotConsultGlobalScope(t *testing.T) {
 // POST /api/v1/runs/command returns HTTP 400 with BANNED_PATTERN for each
 // prohibited command pattern (CLAUDE.md §Modules, execution path 3).
 func TestRunCommandSingle_RejectsBannedPattern_ControllerSide(t *testing.T) {
-	t.Parallel()
 	server, _, _ := setupRunServer(t, nil)
 	execPrincipal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
 
@@ -1392,7 +1381,6 @@ func TestRunCommandSingle_RejectsBannedPattern_ControllerSide(t *testing.T) {
 // POST /api/v1/runs/command returns HTTP 403 when the principal's tenant is
 // not a path-prefix of the target steward's tenant.
 func TestRunCommandSingle_RejectsCrossTenantSteward(t *testing.T) {
-	t.Parallel()
 	// Steward belongs to "msp-a" — not reachable from "test-tenant".
 	stewards := []fleet.StewardResult{
 		{ID: "steward-cross", TenantID: "msp-a"},
@@ -1447,7 +1435,6 @@ func (errorRunFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, error) 
 // the failure this AC guards against: a transient store outage would then look
 // to real users like a permissions problem instead of a service outage.
 func TestEnforceExecTenantScope_FleetQueryError_DeniesDistinguishablyFromForbidden(t *testing.T) {
-	t.Parallel()
 	server, _, _ := setupRunServer(t, nil)
 	server.fleetQuery = errorRunFleetQuery{}
 
@@ -1671,7 +1658,6 @@ func TestResolveMaxTargetsForTenant_FirstLookupFailure_ResolvesToDefault(t *test
 // resolution error as "reject everything" is not an acceptable fallback, per the
 // documented rationale resolveMaxTargetsForTenant restates (Issue #4099).
 func TestPostRunCommand_StorageErrorDuringBlastRadiusResolution_DoesNotFailClosed(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{
 		{ID: "err-steward-1", TenantID: "test-tenant"},
 		{ID: "err-steward-2", TenantID: "test-tenant"},
@@ -1846,7 +1832,6 @@ func TestHandleListRuns_EmptyList_NeverNull(t *testing.T) {
 // TestHandleListRuns_CrossTenantIsolation is the [REQUIRED TEST] verifying that a
 // principal in tenant A cannot see tenant B's runs.
 func TestHandleListRuns_CrossTenantIsolation(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{{ID: "s-1", TenantID: "tenant-a"}}
 	server, _, _ := setupRunServer(t, stewards)
 
@@ -2037,7 +2022,6 @@ var (
 // without an active crossing gets the crossing challenge, exactly as config push
 // does, and no run is created.
 func TestRunCommand_RootScopedWithoutCrossing_Challenged(t *testing.T) {
-	t.Parallel()
 	server, manager, _ := setupCrossingRunServer(t, []fleet.StewardData{runStewardMSP})
 	rec := postRunWithPrincipal(t, server.handlePostRunCommand, "/api/v1/runs/command",
 		boundRootScopedPrincipal("root-operator-run"), signedCommandBody(t, server, "root-operator-run", "id:steward-msp", []string{"steward-msp"}))
@@ -2050,7 +2034,6 @@ func TestRunCommand_RootScopedWithoutCrossing_Challenged(t *testing.T) {
 // TestRunCommand_RootScopedSelector_Challenged: a fleet selector for /runs/command
 // reaching an uncrossed client tenant is refused whole.
 func TestRunCommand_RootScopedSelector_Challenged(t *testing.T) {
-	t.Parallel()
 	server, manager, _ := setupCrossingRunServer(t, []fleet.StewardData{runStewardRoot, runStewardMSP})
 	rec := postRunWithPrincipal(t, server.handlePostRunCommand, "/api/v1/runs/command",
 		boundRootScopedPrincipal("root-operator-run"), signedCommandBody(t, server, "root-operator-run", "all", []string{"steward-root", "steward-msp"}))
@@ -2063,7 +2046,6 @@ func TestRunCommand_RootScopedSelector_Challenged(t *testing.T) {
 // steward's tenant the run is dispatched to exactly the authorized steward, and the
 // targets are resolved once.
 func TestRunCommand_RootScopedWithCrossing_Allowed(t *testing.T) {
-	t.Parallel()
 	server, manager, counting := setupCrossingRunServer(t, []fleet.StewardData{runStewardMSP})
 	caller := boundRootScopedPrincipal("root-operator-run")
 	grantRunCrossing(t, server, caller.ID, "msp-run")
@@ -2086,7 +2068,6 @@ func TestRunCommand_RootScopedWithCrossing_Allowed(t *testing.T) {
 // value outside 1s-60m is a 400 stating the range, an in-range value reaches
 // QueuedExecution.Timeout, and an absent value gets the 5m default.
 func TestPostRunCommand_Timeout(t *testing.T) {
-	t.Parallel()
 	const content = "hostname"
 	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "test-tenant"}}
 	principal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
@@ -2259,7 +2240,6 @@ func damageStoredRunScript(t *testing.T, store cfgconfig.ConfigStore, tenantID, 
 // it: the route answers 404 SCRIPT_NOT_FOUND and creates nothing, so a run never
 // executes a version the operator did not name.
 func TestPostRunScript_StoredRecordOfAnotherVersionIsNotRun(t *testing.T) {
-	t.Parallel()
 	server, manager, queue := setupRunServer(t, pinStewards())
 	store := pkgtesting.SetupTestStorage(t).GetConfigStore()
 	library, err := scriptmodule.NewTenantScriptRepository(store)
@@ -2287,7 +2267,6 @@ func TestPostRunScript_StoredRecordOfAnotherVersionIsNotRun(t *testing.T) {
 // 503 with a generic message that carries no stored content, tenant or error text,
 // never a server error. Every refusal creates nothing.
 func TestPostRunScript_DamagedRecordIs503_MissingIs404(t *testing.T) {
-	t.Parallel()
 	server, manager, queue := setupRunServer(t, pinStewards())
 	store := pkgtesting.SetupTestStorage(t).GetConfigStore()
 	library, err := scriptmodule.NewTenantScriptRepository(store)
@@ -2550,7 +2529,6 @@ func runJobDevices(t *testing.T, server *Server, manager *controllerrun.Manager,
 // run targets stewards in its descendant tenants, the same set fleet/resolve and
 // operator-payload sign/begin resolve for it, and never a sibling tenant's.
 func TestPostRunCommand_ParentTenantTargetsChildTenantSteward(t *testing.T) {
-	t.Parallel()
 	server, manager, queue := setupSubtreeRunServer(t)
 	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
 
@@ -2570,7 +2548,6 @@ func TestPostRunCommand_ParentTenantTargetsChildTenantSteward(t *testing.T) {
 // selector matches no steward is refused with NO_TARGETS_MATCHED, and no run, job or
 // queue entry is created.
 func TestPostRun_NoMatchingSteward_RefusedAndNothingCreated(t *testing.T) {
-	t.Parallel()
 	server, manager, queue := setupSubtreeRunServer(t)
 	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
 
@@ -2591,7 +2568,6 @@ func TestPostRun_NoMatchingSteward_RefusedAndNothingCreated(t *testing.T) {
 // device reported the result of a command that left out the script's cfg API
 // scope reads back with the note saying so, and that no other job does.
 func TestGetRunJobs_NoteSaysTheScriptRanWithoutAPIAccess(t *testing.T) {
-	t.Parallel()
 	stewards := []fleet.StewardResult{
 		{ID: "device-locked", TenantID: "test-tenant"}, {ID: "device-open", TenantID: "test-tenant"},
 	}
@@ -2692,7 +2668,6 @@ func startedRun(t *testing.T, manager *controllerrun.Manager, rec *httptest.Resp
 // is not connected to this node, and none for the lost one, which the answer names. The
 // queue entry carries the whole signed target list, or the steward could not verify it.
 func TestPostRunCommand_SkipOffline(t *testing.T) {
-	t.Parallel()
 	server, manager, queue, ids := setupFleetStatusRunServer(t, business.StewardStatusActive, business.StewardStatusLost)
 
 	data, devices := startedRun(t, manager, postSkipOfflineCommand(t, server, ids, true))
@@ -2734,7 +2709,6 @@ func dispatchAuditDetails(t *testing.T, server *Server, tenantID string) map[str
 // TestPostRunCommand_WithoutSkipOffline: absent or false, an offline steward gets a job as
 // before and the answer has no skipped_offline.
 func TestPostRunCommand_WithoutSkipOffline(t *testing.T) {
-	t.Parallel()
 	for name, skip := range map[string]interface{}{"absent": nil, "false": false} {
 		t.Run(name, func(t *testing.T) {
 			server, manager, queue, ids := setupFleetStatusRunServer(t, business.StewardStatusActive, business.StewardStatusLost)
@@ -2752,7 +2726,6 @@ func TestPostRunCommand_WithoutSkipOffline(t *testing.T) {
 // TestPostRunCommand_SkipOffline_NothingToSkip: with no offline match every steward gets a
 // job and the answer has no skipped_offline. A tampered steward is not offline.
 func TestPostRunCommand_SkipOffline_NothingToSkip(t *testing.T) {
-	t.Parallel()
 	server, manager, _, ids := setupFleetStatusRunServer(t, business.StewardStatusActive, business.StewardStatusTampered)
 
 	data, devices := startedRun(t, manager, postSkipOfflineCommand(t, server, ids, true))
@@ -2764,7 +2737,6 @@ func TestPostRunCommand_SkipOffline_NothingToSkip(t *testing.T) {
 // TestPostRunCommand_SkipOffline_AllOffline: when every matched steward is offline the run
 // is refused and nothing is created; a selector that matches nothing keeps its own code.
 func TestPostRunCommand_SkipOffline_AllOffline(t *testing.T) {
-	t.Parallel()
 	server, manager, queue, ids := setupFleetStatusRunServer(t, business.StewardStatusLost,
 		business.StewardStatusDormant, business.StewardStatusArchived, business.StewardStatusRegistered)
 
@@ -2787,7 +2759,6 @@ func TestPostRunCommand_SkipOffline_AllOffline(t *testing.T) {
 // TestPostRunCommand_SkipOffline_RetiredStewardIsNotReported: a retired steward is no
 // target at all, so it is neither named nor counted as skipped.
 func TestPostRunCommand_SkipOffline_RetiredStewardIsNotReported(t *testing.T) {
-	t.Parallel()
 	server, manager, _, ids := setupFleetStatusRunServer(t, business.StewardStatusActive, business.StewardStatusLost,
 		business.StewardStatusDeregistered, business.StewardStatusRevoked)
 
@@ -2830,7 +2801,6 @@ func TestSkipOfflineRunTargets_EveryStatus(t *testing.T) {
 // authorized like any other match, so skip_offline does not get a root caller past the
 // tenant-crossing challenge.
 func TestPostRunCommand_SkipOffline_CrossingStillJudgesSkippedStewards(t *testing.T) {
-	t.Parallel()
 	lost := runStewardMSP
 	lost.Status = string(business.StewardStatusLost)
 	server, manager, _ := setupCrossingRunServer(t, []fleet.StewardData{runStewardRoot, lost})
@@ -2847,7 +2817,6 @@ func TestPostRunCommand_SkipOffline_CrossingStillJudgesSkippedStewards(t *testin
 // TestPostRunCommand_SkipOffline_WebAuthnNeedsNoManifestForSkipped: an offline steward for
 // which no roster manifest can be built does not refuse a run that leaves it out.
 func TestPostRunCommand_SkipOffline_WebAuthnNeedsNoManifestForSkipped(t *testing.T) {
-	t.Parallel()
 	f, p, ids := newWebAuthnRunFixture(t)
 	f.server.fleetQuery = &staticRunFleetQuery{results: []fleet.StewardResult{
 		{ID: ids[0], Status: string(business.StewardStatusActive)},
@@ -2924,7 +2893,6 @@ func seedOneStewardPerReach(t *testing.T, server *Server, tenantID string) (acti
 // TestPostRunCommand_All_LeavesOutRetiredStewards: a run to "all" has a job and a
 // queue entry for the active and the lost steward only.
 func TestPostRunCommand_All_LeavesOutRetiredStewards(t *testing.T) {
-	t.Parallel()
 	server, manager, queue := setupRunServer(t, nil)
 	useServerFleetQuery(server)
 	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
@@ -2943,7 +2911,6 @@ func TestPostRunCommand_All_LeavesOutRetiredStewards(t *testing.T) {
 // TestPostRunCommand_RetiredSteward_RunCompletesAndIDRefused: a deregistered steward
 // gets no job that would keep a run to "all" open, and naming it matches nothing.
 func TestPostRunCommand_RetiredSteward_RunCompletesAndIDRefused(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 	server, manager, queue := setupRunServer(t, nil)
 	useServerFleetQuery(server)

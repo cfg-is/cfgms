@@ -191,11 +191,11 @@ func (n *moduleStateNotifier) run(fn func()) {
 
 // SetModuleStateObserver registers fn, which is called when a change on the device can
 // have changed the result of CollectModuleFragments between two convergence passes:
-// after a targeted reconcile, whatever its result, and after a change event was
-// cached, also one for a resource that no configuration declares. A resource that
-// leaves monitoring is no such change. fn gets no value and may be called
-// when nothing changed. Several changes can lead to one call. fn runs on a
-// goroutine of its own. Call before StartMonitors.
+// after a targeted reconcile, whatever its result, after a follow-up read that
+// recorded another state, and after a change event was cached, also one for a resource
+// that no configuration declares. A resource that leaves monitoring is no such
+// change. fn gets no value and may be called when nothing changed. Several changes can
+// lead to one call. fn runs on a goroutine of its own. Call before StartMonitors.
 func (e *Executor) SetModuleStateObserver(fn func()) {
 	e.moduleState.mu.Lock()
 	e.moduleState.fn = fn
@@ -306,7 +306,8 @@ func (e *Executor) StartMonitors(ctx context.Context, resources []config.Resourc
 					// Cache the latest observed state BEFORE the non-blocking
 					// send, so even a shed event still refreshes the module
 					// DNA snapshot (Issue #2423).
-					if e.cacheMonitorState(evt) {
+					// The same goes for the follow-up reads.
+					if e.recordEvent(evt) {
 						seen[evt.ResourceID] = struct{}{}
 					}
 					// Non-blocking send: if the queue is full, shed this event.
@@ -386,11 +387,11 @@ func (e *Executor) stopMonitorEngine() {
 	e.monitorStop = nil
 	e.monitorEntries = nil
 	e.monitorFailures = nil
-	e.monitorMu.Unlock()
-
+	// Under the lock: who finds no entries must also find the engine stopped.
 	if stopCh != nil {
 		close(stopCh)
 	}
+	e.monitorMu.Unlock()
 
 	// Wait for all fan-in and event-loop goroutines to exit before closing
 	// monitor instances — no further ChangeEvents will be produced after Close().
@@ -413,7 +414,8 @@ func (e *Executor) stopMonitorEngine() {
 
 // monitorEventLoop reads ChangeEvents from the fan-in channel and dispatches
 // debounced targeted reconciles. Multiple events for the same resourceID within
-// the debounce window are coalesced into a single runTargetedReconcile call.
+// the debounce window are coalesced into a single runTargetedReconcile call. It also
+// does the follow-up reads of the events (followUpDelays).
 // Exits when ctx is cancelled or stopCh is closed.
 func (e *Executor) monitorEventLoop(ctx context.Context, events <-chan modules.ChangeEvent, stopCh <-chan struct{}, debounce time.Duration) {
 	// fireCh receives debounced resourceIDs after their timer window elapses.
@@ -434,12 +436,17 @@ func (e *Executor) monitorEventLoop(ctx context.Context, events <-chan modules.C
 		afterFuncWg.Wait()
 	}()
 
+	followUp := time.NewTimer(0)
+	defer followUp.Stop()
 	for {
+		e.armFollowUp(followUp)
 		select {
 		case <-ctx.Done():
 			return
 		case <-stopCh:
 			return
+		case <-followUp.C:
+			e.runDueFollowUp(ctx, stopCh, len(events)+len(fireCh))
 		case evt, ok := <-events:
 			if !ok {
 				return
@@ -452,11 +459,7 @@ func (e *Executor) monitorEventLoop(ctx context.Context, events <-chan modules.C
 				afterFuncWg.Add(1)
 				pending[resourceID] = time.AfterFunc(debounce, func() {
 					defer afterFuncWg.Done()
-					select {
-					case fireCh <- resourceID:
-					case <-ctx.Done():
-					case <-stopCh:
-					}
+					sendUnlessStopped(ctx, stopCh, fireCh, resourceID)
 				})
 			}
 			// Duplicate events within the window are coalesced — the existing
@@ -465,6 +468,14 @@ func (e *Executor) monitorEventLoop(ctx context.Context, events <-chan modules.C
 			delete(pending, resourceID)
 			e.runTargetedReconcile(ctx, stopCh, resourceID)
 		}
+	}
+}
+
+func sendUnlessStopped(ctx context.Context, stopCh <-chan struct{}, to chan<- string, resourceID string) {
+	select {
+	case to <- resourceID:
+	case <-ctx.Done():
+	case <-stopCh:
 	}
 }
 
@@ -508,6 +519,16 @@ func (e *Executor) dropReconciledDetails(resourceID string, before *monitorSnaps
 		_, read := recorded[resourceID][field]
 		return read
 	})
+}
+
+// recordEvent keeps what an event says: its state, or, when it has none, that the
+// resource must be read again. It returns true when a state was cached.
+func (e *Executor) recordEvent(evt modules.ChangeEvent) bool {
+	if evt.Details == nil {
+		e.moduleDNA.scheduleFollowUps(evt.ResourceID, time.Now())
+		return false
+	}
+	return e.cacheMonitorState(evt)
 }
 
 // cacheMonitorState stores the latest ChangeEvent Details snapshot for a
@@ -569,6 +590,11 @@ type ModuleDNASnapshot struct {
 	authority map[string]string // resourceID → module bundle name
 	reads     uint64            // counts the calls of set
 	readOf    map[string]uint64 // resourceID → reads at its last set
+
+	// followUps holds when a resource is read again after a change event, in order
+	// and never empty. It is here so that a restart of the monitors or a new
+	// Executor keeps it.
+	followUps map[string][]time.Time
 }
 
 // NewModuleDNASnapshot returns an empty shared module-DNA store.
@@ -577,6 +603,7 @@ func NewModuleDNASnapshot() *ModuleDNASnapshot {
 		snap:      make(map[string]map[string]interface{}),
 		authority: make(map[string]string),
 		readOf:    make(map[string]uint64),
+		followUps: make(map[string][]time.Time),
 	}
 }
 
@@ -593,6 +620,11 @@ func (s *ModuleDNASnapshot) set(resourceID, bundleName string, attrs map[string]
 
 func (s *ModuleDNASnapshot) prune(keep map[string]struct{}) {
 	s.mu.Lock()
+	for id := range s.followUps {
+		if _, ok := keep[id]; !ok {
+			delete(s.followUps, id)
+		}
+	}
 	for id := range s.snap {
 		if _, ok := keep[id]; !ok {
 			delete(s.snap, id)
@@ -748,17 +780,19 @@ func (e *Executor) RunTargetedReconcile(ctx context.Context, resourceID string) 
 // An optional monitorReconcileObserver is called when ChangesApplied is true;
 // standalone mode registers DNA refresh logic there (Issue #2435).
 func (e *Executor) runTargetedReconcile(ctx context.Context, stopCh <-chan struct{}, resourceID string) {
-	select {
-	case <-ctx.Done():
-		return
-	case <-stopCh:
-		return
-	default:
+	e.reconcileMonitored(ctx, stopCh, resourceID, true)
+}
+
+// reconcileMonitored is runTargetedReconcile. It reports whether ExecuteResource ran.
+// countFailure false leaves a failure out of the budget of the resource, so that the
+// follow-up reads of one event do not use it up.
+func (e *Executor) reconcileMonitored(ctx context.Context, stopCh <-chan struct{}, resourceID string, countFailure bool) bool {
+	if stopped(ctx, stopCh) {
+		return false
 	}
 
-	// Resolve resourceID → resource from the retained monitorEntry slice.
+	resource, monitored := e.monitoredResource(resourceID)
 	e.monitorMu.Lock()
-	entries := e.monitorEntries
 	observer := e.monitorReconcileObserver
 	failures := e.monitorFailures[resourceID]
 	e.monitorMu.Unlock()
@@ -768,36 +802,37 @@ func (e *Executor) runTargetedReconcile(ctx context.Context, stopCh <-chan struc
 		// (recordReconcileOutcome) — nothing further to log on every subsequent
 		// no-op fire, which would just reproduce the same log-spam problem this
 		// guard exists to stop.
-		return
+		return false
 	}
 
-	for _, entry := range entries {
-		if entry.resourceID == resourceID {
-			if resourceDeclaredAbsent(entry.resource) {
-				e.logger.Info("Skipping targeted reconcile: resource's declared state is absent",
-					"resource", logging.SanitizeLogValue(entry.resource.Name),
-					"resource_id", logging.SanitizeLogValue(resourceID))
-				return
-			}
-			e.logger.Info("Running targeted reconcile for monitored resource",
-				"resource", logging.SanitizeLogValue(entry.resource.Name),
-				"resource_id", logging.SanitizeLogValue(resourceID))
-			before := e.monitorSnapshotOf(resourceID)
-			result := e.ExecuteResource(ctx, entry.resource)
-			e.recordReconcileOutcome(resourceID, result.Status)
-			if result.ChangesApplied {
-				e.dropReconciledDetails(resourceID, before)
-			}
-			e.moduleState.notify()
-			if result.ChangesApplied && observer != nil {
-				observer(ctx, resourceID)
-			}
-			return
-		}
+	if !monitored {
+		e.logger.Info("Monitor event for unmanaged resource (not in cfg, skipping)",
+			"resource_id", logging.SanitizeLogValue(resourceID))
+		return false
+	}
+	if resourceDeclaredAbsent(resource) {
+		e.logger.Info("Skipping targeted reconcile: resource's declared state is absent",
+			"resource", logging.SanitizeLogValue(resource.Name),
+			"resource_id", logging.SanitizeLogValue(resourceID))
+		return false
 	}
 
-	e.logger.Info("Monitor event for unmanaged resource (not in cfg, skipping)",
+	e.logger.Info("Running targeted reconcile for monitored resource",
+		"resource", logging.SanitizeLogValue(resource.Name),
 		"resource_id", logging.SanitizeLogValue(resourceID))
+	before := e.monitorSnapshotOf(resourceID)
+	result := e.ExecuteResource(ctx, resource)
+	if countFailure || !isReconcileFailure(result.Status) {
+		e.recordReconcileOutcome(resourceID, result.Status)
+	}
+	if result.ChangesApplied {
+		e.dropReconciledDetails(resourceID, before)
+	}
+	e.moduleState.notify()
+	if result.ChangesApplied && observer != nil {
+		observer(ctx, resourceID)
+	}
+	return true
 }
 
 // isReconcileFailure reports whether status represents a targeted reconcile

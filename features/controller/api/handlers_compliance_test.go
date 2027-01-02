@@ -99,7 +99,6 @@ func storeDNAPair(t *testing.T, egp eginterfaces.EntityGraphProvider, deviceID, 
 // ── handleGetStewardCompliance ────────────────────────────────────────────────
 
 func TestHandleGetStewardCompliance(t *testing.T) {
-	t.Parallel()
 	t.Run("503 when data provider unavailable", func(t *testing.T) {
 		// No data provider wired — all compliance handlers must return 503.
 		server := setupTestServer(t)
@@ -284,7 +283,6 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 // A steward this node loaded as lost and that connected to a peer node since is active in
 // its durable record: both compliance routes show it active, not lost.
 func TestHandleGetStewardCompliance_LostEntryOnAPeerNodeIsNotLost(t *testing.T) {
-	t.Parallel()
 	server, _ := setupComplianceTestServer(t)
 	store := pkgtesting.SetupTestStorage(t).GetStewardStore()
 	server.stewardStore = store
@@ -309,7 +307,6 @@ func TestHandleGetStewardCompliance_LostEntryOnAPeerNodeIsNotLost(t *testing.T) 
 }
 
 func TestHandleGetStewardCompliance_TenantIsolation(t *testing.T) {
-	t.Parallel()
 	t.Run("tenant-A caller gets 404 for tenant-B steward", func(t *testing.T) {
 		server, _ := setupComplianceTestServer(t)
 		apiKey := NewEphemeralTestKey(t, server, []string{"steward:read-compliance"}, "tenant-a", 5*time.Minute)
@@ -371,7 +368,6 @@ func TestHandleGetStewardCompliance_TenantIsolation(t *testing.T) {
 // ── handleGetStewardComplianceReport ─────────────────────────────────────────
 
 func TestHandleGetStewardComplianceReport(t *testing.T) {
-	t.Parallel()
 	t.Run("503 when data provider unavailable", func(t *testing.T) {
 		server := setupTestServer(t)
 		require.NoError(t, server.controllerService.RegisterSteward("s1", "test-tenant", "addr-1", "online"))
@@ -481,7 +477,6 @@ func TestHandleGetStewardComplianceReport(t *testing.T) {
 }
 
 func TestHandleGetStewardComplianceReport_TenantIsolation(t *testing.T) {
-	t.Parallel()
 	t.Run("tenant-A caller gets 404 for tenant-B steward report", func(t *testing.T) {
 		server, _ := setupComplianceTestServer(t)
 
@@ -514,7 +509,6 @@ func TestHandleGetStewardComplianceReport_TenantIsolation(t *testing.T) {
 // ── handleGetComplianceSummary ────────────────────────────────────────────────
 
 func TestHandleGetComplianceSummary(t *testing.T) {
-	t.Parallel()
 	t.Run("503 when data provider unavailable", func(t *testing.T) {
 		server := setupTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"compliance:read-summary"})
@@ -634,7 +628,6 @@ func TestHandleGetComplianceSummary(t *testing.T) {
 }
 
 func TestHandleGetComplianceSummary_TenantIsolation(t *testing.T) {
-	t.Parallel()
 	// [REQUIRED TEST]: a tenant-A caller hitting /api/v1/compliance/summary never
 	// sees tenant-B's by_tenant entry, even when no tenant_id param is supplied.
 	t.Run("tenant-A caller never sees tenant-B data in by_tenant", func(t *testing.T) {
@@ -714,7 +707,6 @@ func TestHandleGetComplianceSummary_TenantIsolation(t *testing.T) {
 }
 
 func TestHandleGetTenantComplianceDevices(t *testing.T) {
-	t.Parallel()
 	get := func(server *Server, key, path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("GET", path, nil)
 		req.Header.Set("X-API-Key", key)
@@ -929,7 +921,6 @@ func fleetCompliance(t *testing.T, server *Server) (ComplianceSummaryResponse, m
 }
 
 func TestCompliance_LastRun(t *testing.T) {
-	t.Parallel()
 	wantList := []ResourceNotAppliedResponse{{Resource: runResource, Module: "file", Reason: runReason}}
 
 	t.Run("a failed resource is not compliant and is named", func(t *testing.T) {
@@ -1201,7 +1192,6 @@ func TestCompliance_LastRun(t *testing.T) {
 // TestGetSteward_ComplianceGate: the steward detail shows the verdict only to a caller that
 // GET /stewards/{id}/compliance/report would answer, and otherwise the reason alone.
 func TestGetSteward_ComplianceGate(t *testing.T) {
-	t.Parallel()
 	failedRunServer := func(t *testing.T) (*Server, business.StewardStore) {
 		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
 		server, _ := runComplianceServer(t, store)

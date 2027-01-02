@@ -179,7 +179,6 @@ func (f *runSigFixture) queuedSignature(t *testing.T) *script.PersonRunSignature
 }
 
 func TestRunSignature_X509RunNowCarriesTheSignatureToTheQueue(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	env := f.envelope(f.signedContent(t, "1.0.0", "eu"))
 	req := f.x509Request(t, env)
@@ -209,7 +208,6 @@ func TestRunSignature_X509RunNowCarriesTheSignatureToTheQueue(t *testing.T) {
 }
 
 func TestRunSignature_WebAuthnRunNowCarriesTheSignatureAndManifest(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	req := f.webAuthnRequest(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
 
@@ -248,7 +246,6 @@ func (f *runSigFixture) runNowRequest(sig *RunSignatureRequest) ExecuteWorkflowR
 // one it is refused 400 RUN_SIGNATURE_REQUIRED and nothing starts, whether or not the
 // request carries a presence tap (a tap never stands in for the signature).
 func TestRunSignature_PersonRunNowRequiresOne(t *testing.T) {
-	t.Parallel()
 	for name, tap := range map[string]bool{"without a presence tap": false, "with a presence tap": true} {
 		t.Run(name, func(t *testing.T) {
 			f := newRunSigFixture(t)
@@ -263,7 +260,6 @@ func TestRunSignature_PersonRunNowRequiresOne(t *testing.T) {
 // The person's run signature is the run's one tap: a run now that carries a valid
 // one and no presence token starts, and the signature reaches the queue.
 func TestRunSignature_IsTheOneTap(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	req := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
 	exec := f.finished(t, f.executeWithTap(t, f.tech, f.name, f.runNowRequest(req), false))
@@ -274,7 +270,6 @@ func TestRunSignature_IsTheOneTap(t *testing.T) {
 // The presence tap is lifted only for a person's run now of a library script. Any
 // other workflow's execute still demands it from a person, and carries no signature.
 func TestRunSignature_OrdinaryWorkflowExecuteStillDemandsPresence(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	f.f.seed(t, "1.0.0")
 	rec := f.executeWithTap(t, f.tech, "publish-wf", ExecuteWorkflowRequest{}, false)
@@ -292,7 +287,6 @@ func TestRunSignature_OrdinaryWorkflowExecuteStillDemandsPresence(t *testing.T) 
 // principal on a channel that is not a person's (no signature can be required of
 // it) still needs the tap.
 func TestRunSignature_MachineAndOtherChannelsUnchanged(t *testing.T) {
-	t.Parallel()
 	t.Run("an API key", func(t *testing.T) {
 		f := newRunSigFixture(t)
 		key, err := f.srv.generateEphemeralKey("rsig-key", []string{"workflow:execute"}, time.Hour, publishTenant)
@@ -380,7 +374,6 @@ func TestValidateSignedRunRoutes(t *testing.T) {
 
 // Every refusal is answered before anything starts.
 func TestRunSignature_Refused(t *testing.T) {
-	t.Parallel()
 	cases := map[string]struct {
 		build  func(t *testing.T, f *runSigFixture) (*Principal, string, *RunSignatureRequest)
 		status int
@@ -471,7 +464,6 @@ func TestRunSignature_Refused(t *testing.T) {
 // A nonce is single-use, durably: the second run now with the same signature is
 // refused, and the claim is a stored record, not node memory.
 func TestRunSignature_NonceUsedOnce(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	req := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
 	exec := f.finished(t, f.runNow(t, f.tech, "1.0.0", "eu", req))
@@ -487,7 +479,6 @@ func TestRunSignature_NonceUsedOnce(t *testing.T) {
 }
 
 func TestRunSignature_ClaimPrunesExpiredNonces(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -517,7 +508,6 @@ func (f *runSigFixture) signBegin(t *testing.T, body OperatorPayloadSignBeginReq
 // envelope a person signs there is the one the execute route rebuilds, so the
 // assertion over it starts the run.
 func TestRunSignature_SignBeginBuildsTheLibraryRun(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	rec := f.signBegin(t, OperatorPayloadSignBeginRequest{Selector: f.selector,
 		LibraryRun: &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}})
@@ -543,7 +533,6 @@ func TestRunSignature_SignBeginBuildsTheLibraryRun(t *testing.T) {
 }
 
 func TestRunSignature_SignBeginRefusals(t *testing.T) {
-	t.Parallel()
 	lr := func(id, version string, params map[string]string) *OperatorPayloadSignLibraryRun {
 		return &OperatorPayloadSignLibraryRun{ScriptID: id, Version: version, Parameters: params}
 	}
@@ -594,7 +583,6 @@ func TestRunSignature_SignBeginRefusals(t *testing.T) {
 // script-run workflow. Every other caller and run is refused 403
 // RUN_SIGNATURE_NOT_ALLOWED before anything starts.
 func TestRunSignature_OnlyAPersonsRunNowMayCarryOne(t *testing.T) {
-	t.Parallel()
 	withChannel := func(f *runSigFixture, c AuthChannel) *Principal {
 		p := *f.tech
 		p.Channel = c
@@ -644,7 +632,6 @@ func TestRunSignature_OnlyAPersonsRunNowMayCarryOne(t *testing.T) {
 // resolves a script version on the execute route today, so admitRunSignature is
 // driven with the run it would be handed.
 func TestRunSignature_SharedOrFanoutRunMayNotCarryOne(t *testing.T) {
-	t.Parallel()
 	for name, mutate := range map[string]func(*manualRun){
 		"a shared run":    func(m *manualRun) { m.share = &workflow.WorkflowShare{} },
 		"a fan-out's run": func(m *manualRun) { m.fanoutID = "fan-1" },
@@ -678,7 +665,6 @@ func TestRunSignature_SharedOrFanoutRunMayNotCarryOne(t *testing.T) {
 // route holds its targets, for either proof: over the bound the run is refused 400
 // BLAST_RADIUS_EXCEEDED after the proof verifies, and nothing starts.
 func TestRunSignature_SignedTargetsHeldToTheTenantBound(t *testing.T) {
-	t.Parallel()
 	for name, proof := range map[string]func(f *runSigFixture, t *testing.T, env operatorpayload.Envelope) *RunSignatureRequest{
 		"x509":     (*runSigFixture).x509Request,
 		"webauthn": (*runSigFixture).webAuthnRequest,
@@ -713,7 +699,6 @@ func TestRunSignature_SignedTargetsHeldToTheTenantBound(t *testing.T) {
 // Without a run signature verifier (production wires one in SetWorkflowHandler) a
 // run signature is answered 503 and nothing starts.
 func TestRunSignature_NoVerifierIsUnavailable(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	f.srv.workflowHandler.runSignatures = nil
 	rec := f.runNow(t, f.tech, "1.0.0", "eu", f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu"))))
@@ -728,7 +713,6 @@ type noAtomicConfigStore struct{ cfgconfig.ConfigStore }
 
 // A nonce claim that cannot be decided is answered 503 and nothing starts.
 func TestRunSignature_NonceClaimFailureIsUnavailable(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	f.srv.workflowHandler.configStore = noAtomicConfigStore{f.cs}
 	req := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
@@ -783,7 +767,6 @@ func envelopeOf(t *testing.T, rec *httptest.ResponseRecorder) operatorpayload.En
 // rebuilds, the targets the selector resolves, a fresh server nonce and an expiry.
 // Signed, it starts the run with no presence tap, once.
 func TestRunSignature_EnvelopeIsSignedLocallyAndRunsOnce(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	body := OperatorPayloadSignBeginRequest{Selector: f.selector,
 		LibraryRun: &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}}
@@ -808,7 +791,6 @@ func TestRunSignature_EnvelopeIsSignedLocallyAndRunsOnce(t *testing.T) {
 }
 
 func TestRunSignature_EnvelopeRefusals(t *testing.T) {
-	t.Parallel()
 	lr := &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}
 	cases := map[string]struct {
 		req    OperatorPayloadSignBeginRequest
@@ -858,7 +840,6 @@ func TestRunSignature_EnvelopeRefusals(t *testing.T) {
 // binding set after the person signed changes the run: the signature no longer
 // verifies and nothing starts.
 func TestRunSignature_ControllerFilledParametersAreSignedByName(t *testing.T) {
-	t.Parallel()
 	bind := func(t *testing.T, f *runSigFixture) {
 		require.NoError(t, f.srv.storePrivilegeMetadata(context.Background(), publishTenant, rsigScriptID,
 			&ScriptPrivilegeMetadata{ParamPlatformBindings: map[string]string{"level": "hardware.tier"}}))
@@ -920,7 +901,6 @@ func topLevelCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 // with one 403 RUN_SIGNATURE_NOT_ALLOWED. An unbound admin certificate is refused by
 // the permission gate itself (it holds nothing).
 func TestRunSignature_EveryPersonChannelMustSign(t *testing.T) {
-	t.Parallel()
 	bearerNoAccount := func(f *runSigFixture) *Principal {
 		sess := &session.Session{PrincipalID: "cli-no-account", TenantID: publishTenant, Assurance: session.AssuranceStrong}
 		p := bearerSessionPrincipal(sess, nil, f.srv.bearerSessionScope(context.Background(), sess, nil, testRootTenantID))
@@ -984,7 +964,6 @@ func TestRunSignature_EveryPersonChannelMustSign(t *testing.T) {
 // execute with 400 INVALID_RUN_SIGNATURE, even though the proof verifies and every
 // device the run targets is signed; nothing starts and the nonce is not claimed.
 func TestRunSignature_SignedTargetsOutsideTheRunTenantAreRefused(t *testing.T) {
-	t.Parallel()
 	for name, extra := range map[string]string{"a device of another tenant": rwOtherDev, "an unknown device": "no-such-device"} {
 		t.Run(name, func(t *testing.T) {
 			f := newRunSigFixture(t)
@@ -1014,7 +993,6 @@ func (f *runSigFixture) envelopeAsIn(t *testing.T, p *Principal, query string, b
 // (?tenant=) with the selector all signs only the child's devices, on the envelope
 // route and on sign begin.
 func TestRunSignature_EnvelopeTargetsAreTheRunTenantsDevices(t *testing.T) {
-	t.Parallel()
 	lr := &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}
 	t.Run("envelope route", func(t *testing.T) {
 		f := newRunSigFixture(t)
@@ -1045,7 +1023,6 @@ func TestRunSignature_EnvelopeTargetsAreTheRunTenantsDevices(t *testing.T) {
 // tenant or naming another tenant, and admin DNA bindings that cannot be read (503
 // BINDINGS_UNAVAILABLE).
 func TestRunSignature_EnvelopeRefusalsMore(t *testing.T) {
-	t.Parallel()
 	lr := &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}
 	t.Run("a body that is not JSON", func(t *testing.T) {
 		f := newRunSigFixture(t)
@@ -1105,7 +1082,6 @@ func damageBindings(t *testing.T, f *runSigFixture) {
 // bindings that cannot be read (BINDINGS_UNAVAILABLE), no verifier and a nonce claim
 // that cannot be decided (SERVICE_UNAVAILABLE). Nothing starts.
 func TestRunSignature_UnavailableAnswersCarryACode(t *testing.T) {
-	t.Parallel()
 	t.Run("bindings that cannot be read", func(t *testing.T) {
 		f := newRunSigFixture(t)
 		req := f.x509Request(t, f.envelope(f.signedContent(t, "1.0.0", "eu")))
@@ -1136,7 +1112,6 @@ func TestRunSignature_UnavailableAnswersCarryACode(t *testing.T) {
 // permission's assurance floor is challenged to step up, as the execute would
 // challenge it, and gets no envelope.
 func TestRunSignature_LibraryRunNeedsTheExecuteAssurance(t *testing.T) {
-	t.Parallel()
 	f := newRunSigFixture(t)
 	weak := *f.tech
 	weak.Assurance = session.AssuranceBasic
@@ -1151,7 +1126,6 @@ func TestRunSignature_LibraryRunNeedsTheExecuteAssurance(t *testing.T) {
 // A library-run envelope for a selector on DNA leaves out a steward whose stored DNA cannot
 // be read, and the response reports it: the person signs for the named targets only.
 func TestRunSignature_EnvelopeReportsStewardWithUnreadDNA(t *testing.T) {
-	t.Parallel()
 	const unread = "rw-dev-child-unread"
 	f := newRunSigFixture(t)
 	f.srv.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: []fleet.StewardData{
@@ -1170,7 +1144,6 @@ func TestRunSignature_EnvelopeReportsStewardWithUnreadDNA(t *testing.T) {
 // tenant (fleet.OnlyReachable), as every other selector resolution for an action:
 // the selector all leaves them out, and naming one with id: matches nothing.
 func TestRunSignature_EnvelopeLeavesOutRetiredStewards(t *testing.T) {
-	t.Parallel()
 	lr := &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}
 	const deregistered, revoked = "rw-dev-child-deregistered", "rw-dev-child-revoked"
 	retiredFleet := func(t *testing.T) *runSigFixture {

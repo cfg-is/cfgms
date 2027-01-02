@@ -456,12 +456,12 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	if err := tm.registerTriggerWithHandler(ctx, trigger); err != nil {
 		// Clean up on registration failure
 		delete(tm.triggers, trigger.ID)
-		reason := notMadeRegisterFailed
+		record, reason := tm.recordNotMade, notMadeRegisterFailed
 		if delErr := tm.deleteTriggerFromStorage(ctx, trigger.ID); delErr != nil {
-			reason = "register_failed_not_undone"
+			record, reason = tm.recordNotUndone, notUndoneRegisterFailed
 			logger.ErrorCtx(ctx, "Failed to delete trigger from storage during cleanup", "trigger_id", logging.SanitizeLogValue(trigger.ID), "error", logging.SanitizeLogValue(delErr.Error()))
 		}
-		tm.recordNotMade(ctx, SetupActionCreate, trigger, nil, reason)
+		record(ctx, SetupActionCreate, trigger, nil, reason)
 		logger.ErrorCtx(ctx, "Failed to register trigger with handler",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
@@ -623,11 +623,11 @@ func (tm *TriggerManagerImpl) replaceTriggerLocked(ctx context.Context, base wri
 	tail, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupTailTimeout)
 	defer cancel()
 	if err := tm.installWrittenLocked(tail, trigger, w.inMemory); err != nil {
-		return tm.undoOrReportLocked(tail, w.action, base, trigger, applied, "register_failed_not_undone",
+		return tm.undoOrReportLocked(tail, w.action, base, trigger, applied, notUndoneRegisterFailed,
 			fmt.Errorf("failed to register trigger: %w", err))
 	}
 	if err := tm.recordSetupSuccess(tail, w.action, trigger, base.t); err != nil {
-		return tm.undoOrReportLocked(tail, w.action, base, trigger, applied, "audit_failed_not_undone", err)
+		return tm.undoOrReportLocked(tail, w.action, base, trigger, applied, notUndoneAuditFailed, err)
 	}
 	tm.dropReplacedRefs(tail, applied.prev, applied.written)
 	return nil
@@ -684,8 +684,7 @@ func (tm *TriggerManagerImpl) undoOrReportLocked(ctx context.Context, action Set
 		}
 		return cause
 	}
-	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: "trigger." + string(action), Trigger: written,
-		Previous: base.t, Settled: true, Result: SetupAuditFailure, Reason: reason})
+	tm.recordNotUndone(ctx, action, written, base.t, reason)
 	return errSetupUnaudited
 }
 

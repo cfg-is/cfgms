@@ -175,7 +175,6 @@ func TestRootAgentPermissions_TenantAccountIsNeverRootAgent(t *testing.T) {
 }
 
 func TestRootAgentPermissions_RefreshMatchesSessionScopeAndFollowsTheFlag(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 	server := setupTestServer(t)
 	acct := storeRootAccount(t, server, "agent-refresh", true)
@@ -223,7 +222,6 @@ func TestRootAgentPermissions_RefreshMatchesSessionScopeAndFollowsTheFlag(t *tes
 }
 
 func TestRootAgentPermissions_RestrictionIgnoresTheSettingAndTheCredential(t *testing.T) {
-	t.Parallel()
 	// The limit keys on the flag alone: a human credential on the account, or the
 	// root-agent setting being off, does not return the account to full admin.
 	server := setupTestServer(t)
@@ -377,7 +375,6 @@ func assertRootAgentRefusalDetails(t *testing.T, e *business.AuditEntry, reason 
 // came with an admin certificate: both refusals record the mtls channel and the
 // certificate's serial.
 func TestRootAgentRefusalAudit_AdminCertRecordsChannelAndSerial(t *testing.T) {
-	t.Parallel()
 	t.Run("permission outside the allowlist", func(t *testing.T) {
 		f := newFlaggedAgent(t, "audit-cert-perm")
 		peer := f.bindNewCert(t, "audit-cert-perm")
@@ -422,7 +419,6 @@ func TestRootAgentRefusalAudit_AdminCertRecordsChannelAndSerial(t *testing.T) {
 // session of a flagged account through the real router: both refusals record the
 // cfg_bearer channel and no certificate serial.
 func TestRootAgentRefusalAudit_SessionRecordsChannelWithoutSerial(t *testing.T) {
-	t.Parallel()
 	f := newAgentFixture(t)
 	bearer := f.agentBearer(t)
 

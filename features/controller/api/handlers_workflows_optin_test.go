@@ -132,7 +132,6 @@ func TestWorkflowHandler_AutomationOptIn_YAMLRoundTrip(t *testing.T) {
 // the flag is refused as pending. An update that flips the flag changes the canonical hash,
 // so the approval made for the earlier content no longer applies.
 func TestAutomationWorkflowRun_OptInThroughTheCreateRoute(t *testing.T) {
-	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	require.NoError(t, f.approvals.SetMode(context.Background(), runMSP, LibraryKindWorkflow, ApprovalModeApprove, "admin"))
 	h := NewWorkflowHandler(f.engine, f.trip, nil, logging.NewNoopLogger())

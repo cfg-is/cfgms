@@ -105,7 +105,6 @@ func decodeTenantReport(t *testing.T, rec *httptest.ResponseRecorder) tenantBill
 }
 
 func TestRootBillingReport_ShapeAndNoClientIdentity(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	labelA1, labelB1 := seedBillingReportTree(t, server)
 
@@ -156,7 +155,6 @@ func TestRootBillingReport_ShapeAndNoClientIdentity(t *testing.T) {
 }
 
 func TestRootBillingReport_ErrorBodiesLeakNothing(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBillingReportTree(t, server)
 
@@ -173,7 +171,6 @@ func TestRootBillingReport_ErrorBodiesLeakNothing(t *testing.T) {
 }
 
 func TestRootBillingReport_MSPAdminGets403BillingRootOnly(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBillingReportTree(t, server)
 
@@ -185,7 +182,6 @@ func TestRootBillingReport_MSPAdminGets403BillingRootOnly(t *testing.T) {
 }
 
 func TestRootBillingReport_LegacyCertificate(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBillingReportTree(t, server)
 
@@ -198,7 +194,6 @@ func TestRootBillingReport_LegacyCertificate(t *testing.T) {
 }
 
 func TestRootBillingReport_RootTenantBoundPrincipal(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBillingReportTree(t, server)
 
@@ -207,7 +202,6 @@ func TestRootBillingReport_RootTenantBoundPrincipal(t *testing.T) {
 }
 
 func TestRootBillingReport_NoAuditEvent(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBillingReportTree(t, server)
 	require.NotNil(t, server.auditManager)
@@ -227,7 +221,6 @@ func TestRootBillingReport_NoAuditEvent(t *testing.T) {
 }
 
 func TestTenantBillingReport_MSPIsolation(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	labelA1, _ := seedBillingReportTree(t, server)
 	adminA := mspAdminPrincipal("admin-a", "msp-a")
@@ -250,7 +243,6 @@ func TestTenantBillingReport_MSPIsolation(t *testing.T) {
 }
 
 func TestTenantBillingReport_ClientScopedSeesOnlyItself(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBillingReportTree(t, server)
 	_, err := server.tenantManager.CreateTenant(context.Background(), &tenant.TenantRequest{ID: "client-a2", Name: "Distinctive-Sibling-Zq5", ParentID: "msp-a"})
@@ -268,7 +260,6 @@ func TestTenantBillingReport_ClientScopedSeesOnlyItself(t *testing.T) {
 }
 
 func TestTenantBillingReport_RootScopedNeedsCrossing(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBillingReportTree(t, server)
 
@@ -279,7 +270,6 @@ func TestTenantBillingReport_RootScopedNeedsCrossing(t *testing.T) {
 }
 
 func TestRootScopedGetClientBelowWalledOffMSP_NoClientName(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	seedBillingReportTree(t, server)
 
@@ -291,7 +281,6 @@ func TestRootScopedGetClientBelowWalledOffMSP_NoClientName(t *testing.T) {
 }
 
 func TestBillingLabelIsNotATenantID(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	labelA1, _ := seedBillingReportTree(t, server)
 	root := rootScopedPrincipal("root-op-bill-4")
@@ -311,7 +300,6 @@ func TestBillingLabelIsNotATenantID(t *testing.T) {
 }
 
 func TestBillingReports_RootAndMSPAgree(t *testing.T) {
-	t.Parallel()
 	server := setupCrossingTestServer(t)
 	labelA1, _ := seedBillingReportTree(t, server)
 	root := rootScopedPrincipal("root-op-bill-5")

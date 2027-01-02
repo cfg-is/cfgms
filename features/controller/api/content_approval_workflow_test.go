@@ -96,7 +96,6 @@ func signWorkflowWith(t *testing.T, s evalSigner) func(string) *script.ScriptSig
 }
 
 func TestEvaluateWorkflow_StateTable(t *testing.T) {
-	t.Parallel()
 	signer := newEvalSigner(t)
 	other := newEvalSigner(t)
 
@@ -189,7 +188,6 @@ func TestEvaluateWorkflow_StateTable(t *testing.T) {
 }
 
 func TestEvaluateWorkflow_EditAfterPublicationIsUnapproved(t *testing.T) {
-	t.Parallel()
 	env := newWFEvalEnv(t)
 	env.setWFMode(ApprovalModeApprove)
 	vw := env.stagePublished(true)
@@ -213,7 +211,6 @@ func TestEvaluateWorkflow_EditAfterPublicationIsUnapproved(t *testing.T) {
 }
 
 func TestEvaluateWorkflow_OptInIsPartOfWhatPublicationCovers(t *testing.T) {
-	t.Parallel()
 	env := newWFEvalEnv(t)
 	vw := env.stagePublished(false)
 	vw.PreapprovedForAutomation = true
@@ -222,7 +219,6 @@ func TestEvaluateWorkflow_OptInIsPartOfWhatPublicationCovers(t *testing.T) {
 }
 
 func TestEvaluateWorkflow_CommentModeNeverApprovesWithoutOptIn(t *testing.T) {
-	t.Parallel()
 	env := newWFEvalEnv(t)
 	env.setWFMode(ApprovalModeComment)
 	d := env.evalWF(wfOwner, env.stage(false, nil), wfOwner)
@@ -234,7 +230,6 @@ func TestEvaluateWorkflow_CommentModeNeverApprovesWithoutOptIn(t *testing.T) {
 // A published, verified version without the opt-in is pending with the named reason,
 // which a caller is shown as it is.
 func TestEvaluateWorkflow_MissingOptInNamesWhatToAdd(t *testing.T) {
-	t.Parallel()
 	env := newWFEvalEnv(t)
 	d := env.evalWF(wfOwner, env.stagePublished(false), wfOwner)
 	assert.Equal(t, ContentDecisionPending, d.State)
@@ -245,7 +240,6 @@ func TestEvaluateWorkflow_MissingOptInNamesWhatToAdd(t *testing.T) {
 }
 
 func TestEvaluateWorkflow_PublishedWithoutOptInIsNotApprovedInAnyMode(t *testing.T) {
-	t.Parallel()
 	signer := newEvalSigner(t)
 	env := newWFEvalEnv(t)
 	env.keys[wfOwner] = []script.TrustedKeyEntry{signer.entry()}
@@ -260,7 +254,6 @@ func TestEvaluateWorkflow_PublishedWithoutOptInIsNotApprovedInAnyMode(t *testing
 }
 
 func TestEvaluateWorkflow_ScriptAndWorkflowSignaturesDoNotCrossVerify(t *testing.T) {
-	t.Parallel()
 	signer := newEvalSigner(t)
 	env := newWFEvalEnv(t)
 	env.setWFMode(ApprovalModeSigned)
@@ -298,7 +291,6 @@ func TestEvaluateWorkflow_ScriptAndWorkflowSignaturesDoNotCrossVerify(t *testing
 }
 
 func TestEvaluateWorkflow_ChildCopyGetsNoApprovalFromOwnersRecord(t *testing.T) {
-	t.Parallel()
 	env := newWFEvalEnv(t)
 	for _, m := range []ApprovalMode{ApprovalModeApprove, ApprovalModeSigned} {
 		env.setWFMode(m)
@@ -317,7 +309,6 @@ func TestEvaluateWorkflow_ChildCopyGetsNoApprovalFromOwnersRecord(t *testing.T) 
 }
 
 func TestEvaluateWorkflow_ChildCopyOfPublishedVersionIsDenied(t *testing.T) {
-	t.Parallel()
 	env := newWFEvalEnv(t)
 	vw := env.stagePublished(true)
 	copied := *vw
@@ -326,7 +317,6 @@ func TestEvaluateWorkflow_ChildCopyOfPublishedVersionIsDenied(t *testing.T) {
 }
 
 func TestEvaluateWorkflow_ModeAndKeysAreTheOwners(t *testing.T) {
-	t.Parallel()
 	signer := newEvalSigner(t)
 	env := newWFEvalEnv(t)
 	require.NoError(t, env.store.SetMode(context.Background(), wfChild, LibraryKindWorkflow, ApprovalModeComment, "admin"))
@@ -338,7 +328,6 @@ func TestEvaluateWorkflow_ModeAndKeysAreTheOwners(t *testing.T) {
 }
 
 func TestEvaluateWorkflow_FailsClosed(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 	env := newWFEvalEnv(t)
 	vw := env.stage(true, nil)
@@ -434,7 +423,6 @@ func TestEvaluateWorkflow_FailsClosed(t *testing.T) {
 }
 
 func TestEvaluateWorkflow_WritesAndSendsNothing(t *testing.T) {
-	t.Parallel()
 	signer := newEvalSigner(t)
 	env := newWFEvalEnv(t)
 	env.keys[wfOwner] = []script.TrustedKeyEntry{signer.entry()}
@@ -459,7 +447,6 @@ func TestEvaluateWorkflow_WritesAndSendsNothing(t *testing.T) {
 }
 
 func TestEvaluateWorkflow_SignedDecisionIsStableAcrossStorageRoundTrip(t *testing.T) {
-	t.Parallel()
 	signer := newEvalSigner(t)
 	env := newWFEvalEnv(t)
 	env.setWFMode(ApprovalModeSigned)

@@ -154,7 +154,6 @@ func withVars(r *http.Request, vars map[string]string) *http.Request {
 // TestHandleUploadInstallerArtifact_ValidInput verifies a PUT with valid platform/arch
 // stores the artifact and returns 200 with platform, arch, size, and checksum.
 func TestHandleUploadInstallerArtifact_ValidInput(t *testing.T) {
-	t.Parallel()
 	server, _ := setupTestServerWithBlobStore(t)
 
 	content := []byte("fake-installer-content")
@@ -236,7 +235,6 @@ func TestHandleUploadInstallerArtifact_NoTenantScope(t *testing.T) {
 // while no root tenant resolves. The same signed upload for the root tenant is accepted
 // and the public download serves it.
 func TestHandleUploadInstallerArtifact_RootTenantOnly(t *testing.T) {
-	t.Parallel()
 	content := []byte("signed-installer-bytes")
 	const path = "/api/v1/installer/artifacts/linux/amd64"
 	setup := func(t *testing.T) (*Server, blob.BlobStore) {
@@ -447,7 +445,6 @@ func TestHandleDeleteInstallerArtifact_InvalidPlatform(t *testing.T) {
 
 // TestHandleDeleteInstallerArtifact_InvalidArch verifies that an unknown arch returns 400.
 func TestHandleDeleteInstallerArtifact_InvalidArch(t *testing.T) {
-	t.Parallel()
 	server, _ := setupTestServerWithBlobStore(t)
 
 	req := httptest.NewRequest(http.MethodDelete, "/api/v1/installer/artifacts/linux/mips", nil)
@@ -821,7 +818,6 @@ func TestHandleDownloadInstallPackage_WithoutCA(t *testing.T) {
 // TestInstallPackageReadme_NamesWhatInstallNeeds downloads the package for each platform
 // and checks that its README names what the package lacks and what an install needs.
 func TestInstallPackageReadme_NamesWhatInstallNeeds(t *testing.T) {
-	t.Parallel()
 	download := func(t *testing.T, platform string, withCA bool) map[string][]byte {
 		t.Helper()
 		server, store := setupTestServerWithBlobStore(t)
@@ -1161,7 +1157,6 @@ func downloadInstaller(server *Server, platform, arch string) *httptest.Response
 // public download serves only the positional root tenant's artifacts. An artifact
 // stored under a different tenant that happens to be named "root" is never served.
 func TestHandleDownloadInstallPackage_NoLegacyRootNamespace(t *testing.T) {
-	t.Parallel()
 	const linuxArtifact = "installer/linux-amd64/cfgms-steward-amd64"
 
 	t.Run("root tenant's own artifact is served", func(t *testing.T) {
@@ -1287,7 +1282,6 @@ func TestInstallerArtifact_UploadAuditedWhenMetadataReReadFails(t *testing.T) {
 // without a valid publisher signature is refused with 400, audited as one failure,
 // and never stored.
 func TestHandleUploadInstallerArtifact_RefusesUnverifiedSignatures(t *testing.T) {
-	t.Parallel()
 	content := []byte("installer-bytes")
 	_, otherPriv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -1449,7 +1443,6 @@ func TestHandleUploadInstallerArtifact_NoActor_Returns401(t *testing.T) {
 // empty ID, an installer delete is refused with 401: the stored blob stays and nothing
 // is audited. The same request from a principal with an ID deletes it.
 func TestHandleDeleteInstallerArtifact_NoActor_Returns401(t *testing.T) {
-	t.Parallel()
 	server, store := setupTestServerWithBlobStore(t)
 	auditMgr, err := audit.NewManager(pkgtesting.SetupTestStorage(t).GetAuditStore(), "controller")
 	require.NoError(t, err)

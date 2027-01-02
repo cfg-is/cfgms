@@ -196,7 +196,6 @@ func TestLibraryMode_APIKeyAndGrantPrincipalsRefused(t *testing.T) {
 }
 
 func TestLibraryMode_AuditFailureLeavesModeUnchanged(t *testing.T) {
-	t.Parallel()
 	f := newLibraryModeFixture(t)
 	p := libraryModeAdmin()
 	require.Equal(t, http.StatusOK, f.do(http.MethodPut, "script", `{"mode":"approve"}`, p, true).Code)
@@ -219,7 +218,6 @@ func TestLibraryMode_AuditFailureLeavesModeUnchanged(t *testing.T) {
 
 // A running audit manager whose store cannot write must refuse the mode change.
 func TestLibraryMode_AuditStoreWriteFailureLeavesModeUnchanged(t *testing.T) {
-	t.Parallel()
 	f := newLibraryModeFixture(t)
 	p := libraryModeAdmin()
 	require.Equal(t, http.StatusOK, f.do(http.MethodPut, "script", `{"mode":"approve"}`, p, true).Code)
@@ -257,7 +255,6 @@ func TestLibraryMode_UnwiredStoreIs503(t *testing.T) {
 // this file reaches the mode only through ContentApprovalStore.SetMode and never
 // names the namespace.
 func TestLibraryMode_OnlyStoreWritesMode(t *testing.T) {
-	t.Parallel()
 	for _, c := range []string{"PUT", "POST", "PATCH", "DELETE"} {
 		t.Run(c, func(t *testing.T) {
 			f := newLibraryModeFixture(t)

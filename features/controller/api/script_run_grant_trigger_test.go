@@ -105,7 +105,6 @@ func (f *srgFixture) setupRefusal(t *testing.T, version string) string {
 }
 
 func TestScriptRunGrantTrigger_SetUpAndFireInCommentMode(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	f.setMode(t, ApprovalModeComment)
 	f.publishScript(t, "1.1.0", "#!/bin/bash\n"+srgHeader+"echo probe\n")
@@ -121,7 +120,6 @@ func TestScriptRunGrantTrigger_SetUpAndFireInCommentMode(t *testing.T) {
 }
 
 func TestScriptRunGrantTrigger_ApproveModeNeedsTheApprovalRecord(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	f.setMode(t, ApprovalModeApprove)
 	f.publishScript(t, "1.1.0", "#!/bin/bash\n"+srgHeader+"echo probe\n")
@@ -137,7 +135,6 @@ func TestScriptRunGrantTrigger_ApproveModeNeedsTheApprovalRecord(t *testing.T) {
 }
 
 func TestScriptRunGrantTrigger_MissingHeaderIsRefusedAndNamed(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	f.setMode(t, ApprovalModeComment)
 	f.publishScript(t, "1.1.0", "#!/bin/bash\necho probe\n")
@@ -155,7 +152,6 @@ func TestScriptRunGrantTrigger_MissingHeaderIsRefusedAndNamed(t *testing.T) {
 // A revocation of what the publisher (here also the trigger's owner) set up ends the
 // person's publication of the script version: the next fire is refused as not verified.
 func TestScriptRunGrantTrigger_FireRefusedOnceThePublisherSetUpsAreRevoked(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	f.setMode(t, ApprovalModeComment)
 	f.publishScript(t, "1.1.0", "#!/bin/bash\n"+srgHeader+"echo probe\n")
@@ -169,7 +165,6 @@ func TestScriptRunGrantTrigger_FireRefusedOnceThePublisherSetUpsAreRevoked(t *te
 // In approve mode the approval record is what lets the version run under the grant: once
 // it is revoked after set-up, the next fire is refused as not approved, nothing queued.
 func TestScriptRunGrantTrigger_FireRefusedOnceTheApprovalRecordIsRevoked(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	f.setMode(t, ApprovalModeApprove)
 	f.publishScript(t, "1.1.0", "#!/bin/bash\n"+srgHeader+"echo probe\n")
@@ -201,7 +196,6 @@ func (f *srgFixture) publishSigned(t *testing.T, version, content string, sig *s
 // version; without one it falls back to the approval record, which a tapped publish is
 // not.
 func TestScriptRunGrantTrigger_SignedMode(t *testing.T) {
-	t.Parallel()
 	content := "#!/bin/bash\n" + srgHeader + "echo probe\n"
 
 	t.Run("a signature under the trusted keys sets up and fires", func(t *testing.T) {
@@ -231,7 +225,6 @@ func TestScriptRunGrantTrigger_SignedMode(t *testing.T) {
 // A header that carries a cfgms- line that is not the declaration is not valid: set-up
 // is refused with the generic reason, and the header text never reaches the caller.
 func TestScriptRunGrantTrigger_InvalidHeaderIsRefusedWithoutEchoingIt(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	f.setMode(t, ApprovalModeComment)
 	// The publish route refuses such a header; a library written another way can hold one.
@@ -252,7 +245,6 @@ func TestScriptRunGrantTrigger_InvalidHeaderIsRefusedWithoutEchoingIt(t *testing
 
 // A cmd script's refusal names the line in cmd's comment syntax.
 func TestScriptRunGrantTrigger_CmdScriptNamesTheREMLine(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	f.setMode(t, ApprovalModeComment)
 	in := rwPublishInputOf("cmd-probe", "1.0.0", "@echo off\r\necho probe\r\n")
@@ -273,7 +265,6 @@ func TestScriptRunGrantTrigger_CmdScriptNamesTheREMLine(t *testing.T) {
 // grant run's step pins the approval hash of the version the trigger pinned and queues
 // nothing for another.
 func TestScriptRunGrantTrigger_ATargetLibraryCopyIsNotRun(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	f.setMode(t, ApprovalModeComment)
 	f.publishScript(t, "1.1.0", "#!/bin/bash\n"+srgHeader+"echo probe\n")
@@ -312,7 +303,6 @@ func TestScriptRunGrantTrigger_ATargetLibraryCopyIsNotRun(t *testing.T) {
 // workflow of the ancestor's script version, so the relay scope is the script version's
 // list plus the script basic set.
 func TestScriptRunGrantTrigger_AncestorHeldScriptRunsWithItsOwner(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	ctx := context.Background()
 	const id = "root-probe"
@@ -375,7 +365,6 @@ func TestScriptRunGrantTrigger_AncestorHeldScriptRunsWithItsOwner(t *testing.T) 
 }
 
 func TestEvaluateWorkflow_ScriptRunWithoutResolverIsDenied(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	f.setMode(t, ApprovalModeComment)
 	f.publishScript(t, "1.1.0", "#!/bin/bash\n"+srgHeader+"echo probe\n")
@@ -404,7 +393,6 @@ func TestEvaluateWorkflow_ScriptRunWithoutResolverIsDenied(t *testing.T) {
 }
 
 func TestEvaluate_MissingHeaderReasonNamesTheLinePerShell(t *testing.T) {
-	t.Parallel()
 	f := newSRGFixture(t)
 	ev, err := NewContentApprovalEvaluator(f.approvals, NewConfigServiceTrustedKeyResolver(f.srv.configService))
 	require.NoError(t, err)
@@ -453,7 +441,6 @@ func approveNote(t *testing.T, f *scriptApprovalFixture, id string, shell script
 }
 
 func TestApproveScript_NoteNamesTheMissingHeaderLine(t *testing.T) {
-	t.Parallel()
 	f := newScriptApprovalFixture(t)
 
 	note := approveNote(t, f, "silent", script.ShellBash, "#!/bin/bash\necho cleanup\n")
@@ -470,7 +457,6 @@ func TestApproveScript_NoteNamesTheMissingHeaderLine(t *testing.T) {
 
 // An invalid header is named as invalid; the header text stays out of the answer.
 func TestApproveScript_NoteForAnInvalidHeaderEchoesNothing(t *testing.T) {
-	t.Parallel()
 	f := newScriptApprovalFixture(t)
 
 	note := approveNote(t, f, "invalid", script.ShellBash, "#!/bin/bash\n# cfgms-preapproved: sometimes-secret\necho cleanup\n")
@@ -481,7 +467,6 @@ func TestApproveScript_NoteForAnInvalidHeaderEchoesNothing(t *testing.T) {
 
 // A stored workflow without the automation opt-in is refused naming what to add.
 func TestTriggerGrant_StoredWorkflowRefusalNamesTheOptIn(t *testing.T) {
-	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)

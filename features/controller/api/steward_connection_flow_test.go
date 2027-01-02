@@ -258,7 +258,6 @@ func startSecondNode(t *testing.T, cfg *controllerConfig.Config) connectionFlowA
 
 // A firewall drops the transport port while HTTPS works, and is then corrected.
 func TestStewardConnectionFlow_PortDoesNotAnswer(t *testing.T) {
-	t.Parallel()
 	ctrl, cfg, admin, reg := startConnectionFlow(t)
 	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
 	relay := startFlowRelay(t, reg.TransportAddress)
@@ -298,7 +297,6 @@ func TestStewardConnectionFlow_PortDoesNotAnswer(t *testing.T) {
 // The controller advertises a name that does not resolve. The same identity connects
 // once it dials the right address.
 func TestStewardConnectionFlow_WrongAdvertisedAddress(t *testing.T) {
-	t.Parallel()
 	var port string
 	ctrl, _, admin, reg := startConnectionFlow(t, func(cfg *controllerConfig.Config) {
 		var err error

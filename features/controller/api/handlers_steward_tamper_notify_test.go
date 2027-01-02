@@ -107,7 +107,6 @@ func listDirect(t *testing.T, server *Server, query string) map[string]StewardIn
 }
 
 func TestHandleStewardTamperAlarm_TransitionsAuditsAndNotifiesOnce(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	smtp := newEmailTestSMTPServer(t)
 	attachEmail(t, f.server, smtp)
@@ -133,7 +132,6 @@ func TestHandleStewardTamperAlarm_TransitionsAuditsAndNotifiesOnce(t *testing.T)
 }
 
 func TestHandleStewardTamperAlarm_NotConfigured_StillTransitionsAndAudits(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	require.Nil(t, f.server.platformEmailNotifier())
 	id := f.steward(t, "tamper-nc", "msp-a", business.StewardStatusActive)
@@ -147,7 +145,6 @@ func TestHandleStewardTamperAlarm_NotConfigured_StillTransitionsAndAudits(t *tes
 }
 
 func TestHandleStewardTamperAlarm_NoContacts(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	attachEmail(t, f.server, newEmailTestSMTPServer(t))
 	id := f.steward(t, "tamper-nc2", "msp-a", business.StewardStatusActive)
@@ -160,7 +157,6 @@ func TestHandleStewardTamperAlarm_NoContacts(t *testing.T) {
 }
 
 func TestHandleStewardTamperAlarm_SourceStates(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	for _, tc := range []struct {
 		status business.StewardStatus
@@ -189,7 +185,6 @@ func TestHandleStewardTamperAlarm_SourceStates(t *testing.T) {
 }
 
 func TestHandleStewardTamperAlarm_UnknownTamperCodeDoesNotTransition(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	id := f.steward(t, "tamper-unknown", "msp-a", business.StewardStatusActive)
 
@@ -202,7 +197,6 @@ func TestHandleStewardTamperAlarm_UnknownTamperCodeDoesNotTransition(t *testing.
 }
 
 func TestHandleStewardTamperAlarm_AlarmRestoreRealarmInsideCooldown(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	smtp := newEmailTestSMTPServer(t)
 	attachEmail(t, f.server, smtp)
@@ -223,7 +217,6 @@ func TestHandleStewardTamperAlarm_AlarmRestoreRealarmInsideCooldown(t *testing.T
 }
 
 func TestNotifyStewardTamper_ConcurrentAlarmsSendOnce(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	smtp := newEmailTestSMTPServer(t)
 	attachEmail(t, f.server, smtp)
@@ -265,7 +258,6 @@ func TestNotifyStewardTamper_ConcurrentAlarmsSendOnce(t *testing.T) {
 }
 
 func TestHandleStewardTamperAlarm_AuditWriteFailureDoesNotBlockTransition(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	id := f.steward(t, "tamper-audit-fail", "msp-a", business.StewardStatusActive)
 	// A stopped audit manager refuses every write.
@@ -282,7 +274,6 @@ func TestHandleStewardTamperAlarm_AuditWriteFailureDoesNotBlockTransition(t *tes
 }
 
 func TestHandleStewardTamperAlarm_HealthyReasonsDoNothing(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	id := f.steward(t, "tamper-healthy", "msp-a", business.StewardStatusActive)
 	f.server.HandleStewardTamperAlarm(context.Background(), id, nil)
@@ -341,7 +332,6 @@ func TestStewardTamperAlarm_RealControlPlaneHeartbeat(t *testing.T) {
 }
 
 func TestTamperedSteward_RESTVisibility(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	key := NewEphemeralTestKey(t, f.server, []string{"steward:read", "steward:list"}, "msp-a", 5*time.Minute)
 
@@ -415,7 +405,6 @@ func TestTamperedSteward_RESTVisibility(t *testing.T) {
 }
 
 func TestTamperedSteward_CodesReadBackAreCappedAndSanitized(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	key := NewEphemeralTestKey(t, f.server, []string{"steward:read", "steward:list"}, "msp-a", 5*time.Minute)
 	id := f.steward(t, "rest-caps", "msp-a", business.StewardStatusTampered)
@@ -442,7 +431,6 @@ func TestTamperedSteward_CodesReadBackAreCappedAndSanitized(t *testing.T) {
 }
 
 func TestTamperCodes_AuditEventOfAnotherTenantIsIgnored(t *testing.T) {
-	t.Parallel()
 	f := newTamperFixture(t)
 	id := f.steward(t, "rest-xtenant", "msp-a", business.StewardStatusTampered)
 	require.NoError(t, f.server.auditManager.RecordEvent(context.Background(),

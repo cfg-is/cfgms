@@ -82,7 +82,6 @@ func seedBillingStewards(t *testing.T, st business.StewardStore) {
 }
 
 func TestAggregateBilling_InvariantAndIsolation(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	st := seedBillingTree(t, server)
 	seedBillingStewards(t, st)
@@ -138,7 +137,6 @@ func TestAggregateBilling_InvariantAndIsolation(t *testing.T) {
 }
 
 func TestAggregateBilling_RootScopeAndTenantlessAccountsCountNowhere(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	seedBillingTree(t, server)
 	seedBillingAccount(t, server, "root-scoped", "", true, false)
@@ -158,7 +156,6 @@ func TestAggregateBilling_RootScopeAndTenantlessAccountsCountNowhere(t *testing.
 }
 
 func TestBillingMetrics_JSONHasOnlyCountKeysAndNoIdentifiers(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	st := seedBillingTree(t, server)
 	seedSteward(t, st, &business.StewardRecord{
@@ -195,7 +192,6 @@ func TestBillingMetrics_JSONHasOnlyCountKeysAndNoIdentifiers(t *testing.T) {
 }
 
 func TestRollupTenantCounts_ReadsStewardsOnce(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	st := seedBillingTree(t, server)
 	seedBillingStewards(t, st)
@@ -211,7 +207,6 @@ func TestRollupTenantCounts_ReadsStewardsOnce(t *testing.T) {
 }
 
 func TestHandleListTenants_DeviceCountEqualsBillingEndpointCount(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	st := seedBillingTree(t, server)
 	seedBillingStewards(t, st)
@@ -230,7 +225,6 @@ func TestHandleListTenants_DeviceCountEqualsBillingEndpointCount(t *testing.T) {
 }
 
 func TestHandleListTenants_ScopedDeviceCountsUnchanged(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	st := seedBillingTree(t, server)
 	seedBillingStewards(t, st)
@@ -249,7 +243,6 @@ func TestHandleListTenants_ScopedDeviceCountsUnchanged(t *testing.T) {
 }
 
 func TestSubtreeDeviceCounts_HiddenTenantExcludedFromVisibleAncestor(t *testing.T) {
-	t.Parallel()
 	server := setupTestServer(t)
 	st := seedBillingTree(t, server)
 	seedBillingStewards(t, st)

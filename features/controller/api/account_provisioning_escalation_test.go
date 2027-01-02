@@ -66,7 +66,6 @@ func requireEscalationRefused(t *testing.T, server *Server, rec *httptest.Respon
 }
 
 func TestAccounts_PutReset_RefusedForAccountHoldingPermissionCallerLacks(t *testing.T) {
-	t.Parallel()
 	server := ekShapeServer(t)
 	before := escalationPersonTarget(t, server, "privileged-person", "certificate:rotate")
 	caller := escalationCaller("client-1", "account:update")
@@ -79,7 +78,6 @@ func TestAccounts_PutReset_RefusedForAccountHoldingPermissionCallerLacks(t *test
 // The permissions the body sets are the ones checked: a reset that also lowers the
 // account to permissions the caller holds is a reset of that lower account.
 func TestAccounts_PutReset_ChecksPermissionsAfterTheUpdate(t *testing.T) {
-	t.Parallel()
 	server := ekShapeServer(t)
 	escalationPersonTarget(t, server, "lowered-person", "certificate:rotate")
 	caller := escalationCaller("client-1", "account:update", "steward:list")
@@ -92,7 +90,6 @@ func TestAccounts_PutReset_ChecksPermissionsAfterTheUpdate(t *testing.T) {
 }
 
 func TestAccounts_PutReset_CallerHoldingEveryPermissionSucceeds(t *testing.T) {
-	t.Parallel()
 	server := ekShapeServer(t)
 	escalationPersonTarget(t, server, "peer-person", "certificate:rotate")
 	caller := escalationCaller("client-1", "account:update", "certificate:rotate")
@@ -109,7 +106,6 @@ func TestAccounts_PutReset_CallerHoldingEveryPermissionSucceeds(t *testing.T) {
 // A PUT that changes no credential is not a provisioning: it is checked only for the
 // permissions it names (the account's other permissions are not the caller's to hold).
 func TestAccounts_PutWithoutProvisioning_IsNotCheckedForStoredPermissions(t *testing.T) {
-	t.Parallel()
 	server := ekShapeServer(t)
 	escalationPersonTarget(t, server, "disable-target", "certificate:rotate")
 	caller := escalationCaller("client-1", "account:update")
@@ -121,7 +117,6 @@ func TestAccounts_PutWithoutProvisioning_IsNotCheckedForStoredPermissions(t *tes
 }
 
 func TestAccounts_PutEnrollmentRequest_RefusedForAgentHoldingPermissionCallerLacks(t *testing.T) {
-	t.Parallel()
 	server := ekShapeServer(t)
 	before := escalationAgentTarget(t, server, "privileged-agent", "steward:list", "certificate:rotate")
 	require.NotNil(t, before.ApprovedKey)
@@ -139,7 +134,6 @@ func TestAccounts_PutEnrollmentRequest_RefusedForAgentHoldingPermissionCallerLac
 }
 
 func TestAccounts_PutEnrollmentRequest_CallerHoldingEveryPermissionSucceeds(t *testing.T) {
-	t.Parallel()
 	server := ekShapeServer(t)
 	escalationAgentTarget(t, server, "peer-agent", "steward:list", "certificate:rotate")
 	caller := escalationCaller("msp-a", "account:update", "steward:list", "certificate:rotate")
@@ -155,7 +149,6 @@ func TestAccounts_PutEnrollmentRequest_CallerHoldingEveryPermissionSucceeds(t *t
 // The check runs after the scope check: a caller outside the account's tenant gets the
 // 404 it gets for any account out of its reach, never a 403 naming a stored permission.
 func TestAccounts_PutProvisioning_OutOfScopeCallerGets404(t *testing.T) {
-	t.Parallel()
 	server := ekShapeServer(t)
 	person := escalationPersonTarget(t, server, "scoped-person", "certificate:rotate")
 	agent := escalationAgentTarget(t, server, "scoped-agent", "certificate:rotate")
@@ -182,7 +175,6 @@ func TestAccounts_PutProvisioning_OutOfScopeCallerGets404(t *testing.T) {
 // an implicit-admin caller may provision a credential for it, and the refusal names no
 // permission.
 func TestAccounts_Provisioning_RootScopeAccountNeedsImplicitAdmin(t *testing.T) {
-	t.Parallel()
 	server := ekShapeServer(t)
 	target := storeRootAccount(t, server, "root-human", false)
 	injectCredential(t, server, "root-human", []byte("root-human-passkey"))
@@ -215,7 +207,6 @@ func TestAccounts_Provisioning_RootScopeAccountNeedsImplicitAdmin(t *testing.T) 
 // A root agent account signs in with the root-agent set: a caller that holds the whole
 // set may approve its key; one missing a member may not.
 func TestAccounts_PutEnrollmentRequest_RootAgentAccountChecksRootAgentSet(t *testing.T) {
-	t.Parallel()
 	server := ekShapeServer(t)
 	storeRootAccount(t, server, "root-agent-x", true)
 	before := ekStored(t, server, "root-agent-x")
@@ -262,7 +253,6 @@ func TestAccounts_PutEnrollmentRequest_RootAgentAccountChecksRootAgentSet(t *tes
 // --- A re-key never re-approves the credential it resets (Epic #6825) ---
 
 func TestAccounts_Rekey_RefusesTheCredentialBeingReset(t *testing.T) {
-	t.Parallel()
 	routes := []struct {
 		name string
 		send func(env *enrollKeyEnv, text string) (int, string)

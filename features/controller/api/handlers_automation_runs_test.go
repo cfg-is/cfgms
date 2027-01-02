@@ -202,7 +202,6 @@ func codeOf(t *testing.T, rec *httptest.ResponseRecorder) string {
 }
 
 func TestAutomationRunBegin_RefusesTenantOutsideGrantSubtree(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	for _, outside := range []string{runOther, testRootTenantID, "no-such-tenant"} {
 		rec := f.begin(f.cred, outside, "ticket-1")
@@ -216,7 +215,6 @@ func TestAutomationRunBegin_RefusesTenantOutsideGrantSubtree(t *testing.T) {
 }
 
 func TestAutomationRunBegin_ValidatesBody(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	long := strings.Repeat("a", automationEventFieldMaxLen+1)
 	cases := []struct {
@@ -248,7 +246,6 @@ func TestAutomationRunBegin_RequiresGrantPrincipal(t *testing.T) {
 // [REQUIRED TEST] A run is bound to that tenant only: a call for a descendant of
 // the run tenant is refused.
 func TestAutomationRun_BoundToRunTenantOnly(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 
@@ -289,7 +286,6 @@ func TestAutomationRun_BoundToRunTenantOnly(t *testing.T) {
 // client-1 by a handler through the context scope, the context tenant id and the
 // Principal object in context.
 func TestAutomationRun_HandlerSeesRunTenantThroughEveryView(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 	require.Equal(t, http.StatusOK, f.probeRun(f.cred, runID).Code)
@@ -377,7 +373,6 @@ func TestAutomationRun_EveryRouteRefusesWithoutAValidRun(t *testing.T) {
 }
 
 func TestAutomationRun_RunIdComesFromThePathOnly(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 	bogus := strings.Repeat("0", 32)
@@ -404,7 +399,6 @@ func TestAutomationRun_RunIdComesFromThePathOnly(t *testing.T) {
 // [REQUIRED TEST] A second begin for the same event reference with a different
 // tenant is refused; the open-run cap and the begin rate limit refuse the excess.
 func TestAutomationRunBegin_EventBindingCapAndRate(t *testing.T) {
-	t.Parallel()
 	t.Run("event bound to its first tenant", func(t *testing.T) {
 		f := newRunFixture(t)
 		f.beginOK(t, f.cred, runClient1, "ticket-1")
@@ -470,7 +464,6 @@ func TestAutomationRunBegin_EventBindingCapAndRate(t *testing.T) {
 // [REQUIRED TEST] Revoking the grant makes its open run refuse on the next call,
 // and EndRunsForGrant ends all open runs of a grant.
 func TestAutomationRun_RevokeAndEndRunsForGrant(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 	require.Equal(t, http.StatusOK, f.probeRun(f.cred, runID).Code)
@@ -550,7 +543,6 @@ func TestAutomationRunEnd_EndsOnceAndAudits(t *testing.T) {
 // with the credential; every accepted call writes an audit event with grant, run,
 // tenant and event ref.
 func TestAutomationRun_Audit(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-audit")
 	require.Equal(t, http.StatusOK, f.probeRun(f.cred, runID).Code)
@@ -622,7 +614,6 @@ func TestAutomationRun_AuditSanitizesCallerText(t *testing.T) {
 // [REQUIRED TEST] A route registered under the /api/v1/automation/runs/{run_id}/
 // prefix without the registration helper is refused for a grant principal.
 func TestAutomationRun_UnregisteredRouteUnderRunPrefixIsRefused(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 	var ran bool
@@ -640,7 +631,6 @@ func TestAutomationRun_UnregisteredRouteUnderRunPrefixIsRefused(t *testing.T) {
 // [REQUIRED TEST] Every route registered through registerAutomationRoute is behind
 // requireAutomationRun and is in the route table.
 func TestAutomationRun_RegisteredRoutesAreWrappedAndInTheTable(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 
 	table := automationRouteTable()
@@ -711,7 +701,6 @@ func TestAutomationRun_NoGrantStoreIs503(t *testing.T) {
 }
 
 func TestAutomationRunStore_ArtifactsAreScopedToTheirRun(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	runA := f.beginOK(t, f.cred, runClient1, "art-1")
 	runB := f.beginOK(t, f.cred, runClient1, "art-2")
@@ -757,7 +746,6 @@ func TestAutomationRunStore_Construction(t *testing.T) {
 }
 
 func TestAutomationRunBinding_Expiry(t *testing.T) {
-	t.Parallel()
 	f := newRunFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 	b, err := f.srv.automationRunStore().Get(context.Background(), runMSP, runID)

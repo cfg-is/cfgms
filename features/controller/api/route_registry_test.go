@@ -493,7 +493,6 @@ func TestRouteTableParity(t *testing.T) {
 // causes the parent to backtrack and try the next route — so registration order among
 // the extracted files does not affect correctness.
 func TestLiveDispatchAmbiguousPrefixes(t *testing.T) {
-	t.Parallel()
 	s := setupRouteTestServer(t)
 
 	type routeCheck struct {

@@ -69,7 +69,6 @@ func manualRunCases() map[string]manualRunCase {
 // with 409 WORKFLOW_PUBLICATION_NOT_VERIFIED and a denied workflow.run under the run
 // tenant naming version_not_verified.
 func TestManualRun_PublicationThatNoLongerVerifiesIsRefused(t *testing.T) {
-	t.Parallel()
 	breaks := map[string]func(t *testing.T, f *shareFixture){
 		"signer's set-up revoked": func(t *testing.T, f *shareFixture) {
 			revokeSetUpOf(t, f.srv, f.publisher(t, mrMSP).username)
@@ -124,7 +123,6 @@ func TestManualRun_PublicationThatNoLongerVerifiesIsRefused(t *testing.T) {
 // stored without a publication (a person runs it with their own tap) still runs, as an
 // unpublished version always has.
 func TestManualRun_PublisherAccessChangeKeepsTheVersionRunnable(t *testing.T) {
-	t.Parallel()
 	for runName, rc := range manualRunCases() {
 		t.Run(runName, func(t *testing.T) {
 			f := newShareFixture(t)
@@ -166,7 +164,6 @@ func TestManualStartRefusal_SharedAndOwnVersionAnswerApart(t *testing.T) {
 // refused (start_refused) by the start check, with no execution, and each target tenant
 // records a denied workflow.run naming version_not_verified.
 func TestFanout_PublicationThatNoLongerVerifiesRefusesEveryTarget(t *testing.T) {
-	t.Parallel()
 	f := newShareFixture(t)
 	f.publishedReport(t)
 	op := mrOperator("op", mrMSP)

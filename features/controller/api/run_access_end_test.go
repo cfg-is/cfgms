@@ -68,7 +68,7 @@ func newAccessFixture(t *testing.T) *accessFixture {
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
 	a := &accessFixture{triggerFireFixture: f, dbPath: filepath.Join(t.TempDir(), "runs.db"), qstore: script.NewInMemoryQueueStore(),
-		state: newRelayStewardState(t)}
+		state: newRelayStewardStateOn(t, storageOf(t, f.server).GetStewardStore())}
 	cs := f.server.PrivilegeStore()
 	var err error
 	a.library, err = script.NewTenantScriptRepository(cs)
@@ -295,7 +295,6 @@ func (a *accessFixture) origins(t *testing.T) map[string]accessOrigin {
 // TestRunAccessEnds_WhenTheRunReportsDone: the steward's completion ends the grant; a
 // relay call after it is refused.
 func TestRunAccessEnds_WhenTheRunReportsDone(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	origin := a.origins(t)["person disabled"].origin
@@ -317,7 +316,6 @@ func TestRunAccessEnds_WhenTheRunReportsDone(t *testing.T) {
 // timeout; a relay call after it is refused. The device lock sweep, which ends the
 // grant for good, then frees the device.
 func TestRunAccessEnds_WhenItsTimeoutPasses(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	origin := a.origins(t)["person disabled"].origin
@@ -363,7 +361,6 @@ func (a *accessFixture) servedWithinTimeout(t *testing.T, origin business.RunOri
 // TestRunAccessEnds_WhenTheSendFails: a command that could not be sent leaves no usable
 // grant; a relay call for it is refused.
 func TestRunAccessEnds_WhenTheSendFails(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	origin := a.origins(t)["person disabled"].origin
@@ -383,7 +380,6 @@ func TestRunAccessEnds_WhenTheSendFails(t *testing.T) {
 // is cancelled, no grant is created, nothing reaches the steward, and the job records
 // why. An entry of a live origin on the same fixture is sent.
 func TestRunAccessEnds_RevokedWhileQueued(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	for name, c := range a.origins(t) {
@@ -424,7 +420,6 @@ func TestRunAccessEnds_RevokedWhileQueued(t *testing.T) {
 // command follows the one execute_script, its entry stays dispatched, and the steward's
 // later report is still recorded.
 func TestRunAccessEnds_RevokedWhileRunning(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	for name, c := range a.origins(t) {
@@ -459,7 +454,6 @@ func TestRunAccessEnds_RevokedWhileRunning(t *testing.T) {
 // relay handler over the same files) a revoked origin is still refused and a live one
 // still served, for a running run's relay and for a queued run's dispatch.
 func TestRunAccessEnds_ControllerRestartDuringARun(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	cases := a.origins(t)
@@ -496,7 +490,6 @@ func TestRunAccessEnds_ControllerRestartDuringARun(t *testing.T) {
 // origins were recorded) is refused and ended; an origin check that cannot be made
 // answers 503 and keeps the grant; an unwired check answers 503.
 func TestRunAccessEnds_RelayFailsClosed(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	device := a.device(t)
@@ -561,7 +554,6 @@ func (a *accessFixture) holdNextStep(t *testing.T) (wait, release func()) {
 // through the real fire path), a person's run and a grant's run. The run ends cancelled
 // with the reason, which names no tenant.
 func TestRunAccessEnds_RevokedRunStopsBeforeItsNextStep(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	a.publishVersion(t, twoStepVersion("2.0.0"))
@@ -661,7 +653,6 @@ func TestRunAccessEnds_SetWorkflowHandlerWiresTheStepCheck(t *testing.T) {
 // the command already running on one steward is refused on the relay (its grant ends)
 // and the command still queued for the other steward is cancelled and never sent.
 func TestRunAccessEnds_RunNowOfAScriptRevoked(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	f := newRunWorkflowFixture(t)
 	vs, err := f.f.library.GetForTenant(publishTenant, rwScriptID, "1.0.0")
@@ -724,7 +715,6 @@ func TestRunAccessEnds_RunNowOfAScriptRevoked(t *testing.T) {
 // a command that was running stays refused on the relay, and one that was queued is
 // cancelled when it is dispatched, even when no check ran while it was revoked.
 func TestRunAccessEnds_RevocationIsPermanent(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	ctx := context.Background()
@@ -820,7 +810,6 @@ func TestRunAccessEnds_RevocationIsPermanent(t *testing.T) {
 // live only while that person does; a key with no tenant of its own records the run
 // tenant its start admitted and reaches only that tenant while the run is live.
 func TestRunAccessEnds_RunNowByAnotherPersonAndATenantlessKey(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	ctx := context.Background()
@@ -864,7 +853,6 @@ func TestRunAccessEnds_RunNowByAnotherPersonAndATenantlessKey(t *testing.T) {
 // disabled it); a run now by a caller with no account or key record names a run-now
 // person that is not known, so the run is never live.
 func TestRunAccessEnds_ReEnableIsStampedAndAnUnrecordedRunNowCallerFailsClosed(t *testing.T) {
-	t.Parallel()
 	ciReportOnFailure(t)
 	a := newAccessFixture(t)
 	ctx := context.Background()

@@ -33,7 +33,6 @@ func parseServerCert(t *testing.T, c *cert.Certificate) (serial string, dns []st
 }
 
 func TestGetServerCertificate_ReissuesWhenDNSNamesChange(t *testing.T) {
-	t.Parallel()
 	s := setupTestServerWithCertMgr(t, newServerCertTestManager(t))
 	s.cfg.Certificate.EnableCertManagement = true
 	s.cfg.Certificate.Server.DNSNames = []string{"a.test"}
@@ -60,7 +59,6 @@ func TestGetServerCertificate_ReissuesWhenDNSNamesChange(t *testing.T) {
 }
 
 func TestGetServerCertificate_ReusesCoveringCertificate(t *testing.T) {
-	t.Parallel()
 	s := setupTestServerWithCertMgr(t, newServerCertTestManager(t))
 	s.cfg.Certificate.EnableCertManagement = true
 	s.cfg.Certificate.Server.DNSNames = []string{"a.test", "b.test"}
@@ -85,7 +83,6 @@ func TestGetServerCertificate_ReusesCoveringCertificate(t *testing.T) {
 }
 
 func TestGetServerCertificate_ReissuesWhenIPAddressesChange(t *testing.T) {
-	t.Parallel()
 	s := setupTestServerWithCertMgr(t, newServerCertTestManager(t))
 	s.cfg.Certificate.EnableCertManagement = true
 	s.cfg.Certificate.Server.DNSNames = []string{"a.test"}
@@ -105,7 +102,6 @@ func TestGetServerCertificate_ReissuesWhenIPAddressesChange(t *testing.T) {
 }
 
 func TestGetServerCertificate_ManagementDisabledKeepsCertificate(t *testing.T) {
-	t.Parallel()
 	s := setupTestServerWithCertMgr(t, newServerCertTestManager(t))
 	s.cfg.Certificate.EnableCertManagement = true
 	s.cfg.Certificate.Server.DNSNames = []string{"a.test"}
@@ -124,7 +120,6 @@ func TestGetServerCertificate_ManagementDisabledKeepsCertificate(t *testing.T) {
 }
 
 func TestMissingCertificateSANs(t *testing.T) {
-	t.Parallel()
 	s := setupTestServerWithCertMgr(t, newServerCertTestManager(t))
 	s.cfg.Certificate.EnableCertManagement = true
 	s.cfg.Certificate.Server.DNSNames = []string{"a.test"}
@@ -142,7 +137,6 @@ func TestMissingCertificateSANs(t *testing.T) {
 
 // A null certificate.server section means the default names, as a missing one does.
 func TestGetServerCertificate_NullServerSectionUsesDefaultNames(t *testing.T) {
-	t.Parallel()
 	s := setupTestServerWithCertMgr(t, newServerCertTestManager(t))
 	s.cfg.Certificate.EnableCertManagement = true
 	s.cfg.Certificate.Server = nil

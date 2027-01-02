@@ -84,7 +84,6 @@ func electRequest(principal *Principal, scope ctxkeys.TenantScope, body string) 
 }
 
 func TestHandleElectSigningCert_DeniesUnderprivilegedCallers(t *testing.T) {
-	t.Parallel()
 	f := newElectFixture(t)
 	body := `{"serial":"` + f.serials[0] + `"}`
 
@@ -109,7 +108,6 @@ func TestHandleElectSigningCert_DeniesUnderprivilegedCallers(t *testing.T) {
 }
 
 func TestHandleElectSigningCert_RejectsBadInput(t *testing.T) {
-	t.Parallel()
 	f := newElectFixture(t)
 
 	rec := httptest.NewRecorder()
@@ -128,7 +126,6 @@ func TestHandleElectSigningCert_RejectsBadInput(t *testing.T) {
 }
 
 func TestHandleElectSigningCert_ElectsOnceAndNeverOverrides(t *testing.T) {
-	t.Parallel()
 	f := newElectFixture(t)
 
 	rec := httptest.NewRecorder()
@@ -165,7 +162,6 @@ func TestHandleElectSigningCert_ElectsOnceAndNeverOverrides(t *testing.T) {
 }
 
 func TestHandleElectSigningCert_ConcurrentElectionsProduceOneCursor(t *testing.T) {
-	t.Parallel()
 	f := newElectFixture(t)
 
 	var wg sync.WaitGroup
@@ -193,7 +189,6 @@ func TestHandleElectSigningCert_ConcurrentElectionsProduceOneCursor(t *testing.T
 }
 
 func TestHandleElectSigningCert_RefusesRevokedSerial(t *testing.T) {
-	t.Parallel()
 	f := newElectFixture(t)
 	require.NoError(t, f.nodes[0].Revoke(f.serials[0]))
 

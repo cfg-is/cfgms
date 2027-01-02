@@ -32,7 +32,6 @@ import (
 // (handlers_workflows.go's wrapper-registered routes) is either compliant or
 // annotated with a real reason, not grandfathered in by name.
 func TestHandlersConsumeCallerScope(t *testing.T) {
-	t.Parallel()
 	repoRoot := findScopeRepoRoot(t)
 	pkgDir := filepath.Join(repoRoot, "features", "controller", "api")
 

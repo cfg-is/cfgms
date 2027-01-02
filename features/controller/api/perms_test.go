@@ -232,7 +232,6 @@ func TestScriptVersionPermissions_PutAndGetEdited(t *testing.T) {
 }
 
 func TestScriptVersionPermissions_PutRefusals(t *testing.T) {
-	t.Parallel()
 	f := newPermsFixture(t)
 	vs := f.publish(t, permsMSP, "s1", "1.0.0")
 	hash := script.ScriptApprovalHash(permsMSP, vs)
@@ -356,7 +355,6 @@ func TestScriptVersionPermissions_AncestorOwnedVersion(t *testing.T) {
 }
 
 func TestScriptVersionPermissions_AuditFailureFailsClosed(t *testing.T) {
-	t.Parallel()
 	f := newPermsFixture(t)
 	vs := f.publish(t, permsMSP, "s1", "1.0.0")
 	useAppendFailingAuditManager(t, f.srv)
@@ -374,7 +372,6 @@ func TestScriptVersionPermissions_AuditFailureFailsClosed(t *testing.T) {
 
 // Only a person sets a list: an API key or other non-human channel is refused.
 func TestScriptVersionPermissions_NonHumanRefused(t *testing.T) {
-	t.Parallel()
 	f := newPermsFixture(t)
 	vs := f.publish(t, permsMSP, "s1", "1.0.0")
 	key := person("key-m", permsMSP, permRead)
@@ -404,7 +401,6 @@ func TestScriptVersionPermissions_PresenceGate(t *testing.T) {
 // namespace or calls the compare-and-set (library sync, share and import never do;
 // git sync names the prefix only to refuse a binding into it).
 func TestContentPermissionRecordsHaveOneWriter(t *testing.T) {
-	t.Parallel()
 	root, err := filepath.Abs("../../..")
 	require.NoError(t, err)
 	var writers []string
@@ -443,7 +439,6 @@ func TestContentPermissionRecordsHaveOneWriter(t *testing.T) {
 // step, the basic set only for an entry that is not a workflow step. A received
 // script or workflow version contributes only the basic set.
 func TestContentAPIScope_FromThePinnedVersionsLists(t *testing.T) {
-	t.Parallel()
 	f := newPermsFixture(t)
 	ctx := context.Background()
 	edited := f.publish(t, permsMSP, "s1", "1.0.0")
@@ -507,7 +502,6 @@ func TestContentAPIScope_FromThePinnedVersionsLists(t *testing.T) {
 // run route) has no workflow version whose list was checked: it gets the script
 // basic set, whatever its script version's list holds.
 func TestContentAPIScope_NonStepEntryGetsBasicSetOnly(t *testing.T) {
-	t.Parallel()
 	f := newPermsFixture(t)
 	vs := f.publish(t, permsMSP, "s1", "1.0.0")
 	setScriptPerms(t, f.cs, permsMSP, vs, "workflow:execute", permRead)

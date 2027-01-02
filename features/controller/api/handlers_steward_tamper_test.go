@@ -115,7 +115,6 @@ func decodeTamperData(t *testing.T, rec *httptest.ResponseRecorder, out interfac
 }
 
 func TestTamperRestore_ReturnsToActiveAndReleasesLatch(t *testing.T) {
-	t.Parallel()
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-tamper", cloneTenant, cloneDeviceA, 0)
 
@@ -153,7 +152,6 @@ func TestTamperRestore_NeverHeartbeatedReturnsToRegistered(t *testing.T) {
 // A tampered steward that connected and has not sent a heartbeat yet is restored as one
 // that connected, so it is not shown as never connected.
 func TestTamperRestore_ConnectedBeforeFirstHeartbeatReturnsToActive(t *testing.T) {
-	t.Parallel()
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-first", cloneTenant, cloneDeviceA, -1)
 	env.server.controllerService.SetStewardStore(env.steward)
@@ -195,7 +193,6 @@ func isTamperCodeForTest(code string) bool {
 }
 
 func TestTamperRestore_FaultWindow(t *testing.T) {
-	t.Parallel()
 	const code = types.ReasonCodeTamperDataDir
 	t.Run("stale heartbeat does not block", func(t *testing.T) {
 		env := newTamperEnv(t)
@@ -215,7 +212,6 @@ func TestTamperRestore_FaultWindow(t *testing.T) {
 // is not a tamper code, so the restore is accepted; a recent tamper.data_dir is
 // still refused.
 func TestTamperRestore_FaultClearedHeartbeat(t *testing.T) {
-	t.Parallel()
 	require.False(t, isTamperCodeForTest("tamper.locked"), "tamper.locked must not be a tamper code")
 	t.Run("tamper.locked only is restored", func(t *testing.T) {
 		env := newTamperEnv(t)
@@ -262,7 +258,6 @@ func TestTamperRestore_OfflineSteward_ReleasedOnNextConnect(t *testing.T) {
 }
 
 func TestTamperBan_RevokesSerialsAndStatus(t *testing.T) {
-	t.Parallel()
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-ban", cloneTenant, cloneDeviceA, 0, "tamper.binary_modified")
 	serials := env.issueClientCerts(t, "s-ban", 2)
@@ -312,7 +307,6 @@ type nopSender struct{}
 func (nopSender) SendMsg(interface{}) error { return nil }
 
 func TestTamperBan_DoesNotBanLockedCopy(t *testing.T) {
-	t.Parallel()
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-old", cloneTenant, cloneDeviceA, 0)
 	env.addTampered(t, "s-copy", cloneTenant, cloneDeviceB, 0)
@@ -333,7 +327,6 @@ func TestTamperBan_DoesNotBanLockedCopy(t *testing.T) {
 }
 
 func TestTamperBan_StickyForRegistrationAndRefresh(t *testing.T) {
-	t.Parallel()
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-sticky", cloneTenant, cloneDeviceA, 0)
 	env.issueClientCerts(t, "s-sticky", 1)
@@ -368,7 +361,6 @@ func TestTamperBan_StickyForRegistrationAndRefresh(t *testing.T) {
 }
 
 func TestTamperVerbs_RefuseNonTamperedAndOtherTenant(t *testing.T) {
-	t.Parallel()
 	verbs := map[string]func(*Server) http.HandlerFunc{
 		"restore": func(s *Server) http.HandlerFunc { return s.handleRestoreTamperedSteward },
 		"ban":     func(s *Server) http.HandlerFunc { return s.handleBanTamperedSteward },
@@ -390,7 +382,6 @@ func TestTamperVerbs_RefuseNonTamperedAndOtherTenant(t *testing.T) {
 }
 
 func TestTamperVerbs_ParallelCallsExactlyOneWins(t *testing.T) {
-	t.Parallel()
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-race", cloneTenant, cloneDeviceA, 0)
 	env.issueClientCerts(t, "s-race", 1)

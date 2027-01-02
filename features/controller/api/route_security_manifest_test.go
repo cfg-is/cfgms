@@ -138,7 +138,6 @@ func validateRoutePolicy(policy routeSecurityPolicy) error {
 }
 
 func TestEveryHTTPRouteHasSecurityClassification(t *testing.T) {
-	t.Parallel()
 	s := setupRouteTestServer(t)
 	router := s.router
 

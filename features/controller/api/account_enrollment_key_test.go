@@ -150,7 +150,6 @@ func ekAuditDetails(t *testing.T, server *Server, action string) map[string]inte
 }
 
 func TestApprovedEnrollmentKey_Matches(t *testing.T) {
-	t.Parallel()
 	// A real registration yields the COSE key the stored credential carries.
 	server, username := setupWebAuthnServer(t, aaguidRPID, []string{aaguidOrigin})
 	other := [16]byte{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
@@ -192,7 +191,6 @@ func TestApprovedEnrollmentKey_Matches(t *testing.T) {
 }
 
 func TestAccounts_CreateWithEnrollmentRequest_ApprovesKeyNoLink(t *testing.T) {
-	t.Parallel()
 	// The logger is injected at construction (a later assignment races the sweeps).
 	logs := &captureAllLogger{}
 	server := setupTestServerWithLogger(t, logs)
@@ -272,7 +270,6 @@ func TestAccounts_CreateWithoutRequest_AuditsNoKey(t *testing.T) {
 }
 
 func TestAccounts_CreateWithEnrollmentRequest_Refusals(t *testing.T) {
-	t.Parallel()
 	admin := testAdminPrincipal()
 
 	t.Run("tampered request is 400", func(t *testing.T) {
@@ -366,7 +363,6 @@ func TestAccounts_CreateWithEnrollmentRequest_Refusals(t *testing.T) {
 }
 
 func TestAccounts_Upsert_PendingKeyKeptAndNoLink(t *testing.T) {
-	t.Parallel()
 	server := ekServer(t)
 	admin := testAdminPrincipal()
 	text, parsed := ekRequest(t, ekRPID, "agent-u")
@@ -396,7 +392,6 @@ func TestAccounts_Upsert_PendingKeyKeptAndNoLink(t *testing.T) {
 // refused and keeps the key; one with a new request replaces the key and audits both
 // fingerprints. No link is minted either way.
 func TestAccounts_Upsert_ResetOfPendingKeyAccount(t *testing.T) {
-	t.Parallel()
 	server := ekServer(t)
 	text, parsed := ekRequest(t, ekRPID, "agent-x")
 	ekApprove(t, server, "agent-x", text)
@@ -426,7 +421,6 @@ func TestAccounts_Upsert_ResetOfPendingKeyAccount(t *testing.T) {
 
 // A create that approves a new key over a pending one audits both fingerprints.
 func TestAccounts_ApprovingOverPendingKeyAuditsReplacedKey(t *testing.T) {
-	t.Parallel()
 	server := ekServer(t)
 	first, firstParsed := ekRequest(t, ekRPID, "agent-y")
 	ekApprove(t, server, "agent-y", first)
@@ -450,7 +444,6 @@ func TestAccounts_ApprovingOverPendingKeyAuditsReplacedKey(t *testing.T) {
 // another tenant or to root scope drops the pending key and mints no enrollment link:
 // the administrator approves a request again in the new place.
 func TestAccounts_Upsert_MoveDropsPendingKey(t *testing.T) {
-	t.Parallel()
 	admin := testAdminPrincipal()
 	for name, move := range map[string]AccountRequest{
 		"another tenant": {TenantID: "client-1"},
@@ -491,7 +484,6 @@ func TestAccounts_Upsert_MoveDropsPendingKey(t *testing.T) {
 }
 
 func TestAccounts_ReplacingPendingKeyNeutralisesLink(t *testing.T) {
-	t.Parallel()
 	server := ekServer(t)
 	ekApprove(t, server, "agent-p", "")
 	require.True(t, enrollmentLinkOutstanding(ekStored(t, server, "agent-p")))
@@ -507,7 +499,6 @@ func TestAccounts_ReplacingPendingKeyNeutralisesLink(t *testing.T) {
 }
 
 func TestAccounts_PutResetReplacesKeyOtherPutKeepsIt(t *testing.T) {
-	t.Parallel()
 	server := ekServer(t)
 	admin := testAdminPrincipal()
 	text, _ := ekRequest(t, ekRPID, "agent-m")
@@ -537,7 +528,6 @@ func TestAccounts_PutResetReplacesKeyOtherPutKeepsIt(t *testing.T) {
 }
 
 func TestAccounts_GetAndListShowEnrollmentKey(t *testing.T) {
-	t.Parallel()
 	server := ekServer(t)
 	admin := testAdminPrincipal()
 	text, parsed := ekRequest(t, ekRPID, "agent-g")
@@ -570,7 +560,6 @@ func TestAccounts_GetAndListShowEnrollmentKey(t *testing.T) {
 
 // An expired approval is still shown, with its expiry, until it is revoked or replaced.
 func TestAccounts_GetShowsExpiredEnrollmentKey(t *testing.T) {
-	t.Parallel()
 	server := ekServer(t)
 	text, _ := ekRequest(t, ekRPID, "agent-e")
 	ekApprove(t, server, "agent-e", text)
@@ -597,7 +586,6 @@ func base64URL(b []byte) string {
 }
 
 func TestAccounts_RevokeEnrollmentKey(t *testing.T) {
-	t.Parallel()
 	admin := testAdminPrincipal()
 
 	t.Run("success clears the key in the store and audits", func(t *testing.T) {
@@ -655,7 +643,6 @@ func TestAccounts_RevokeEnrollmentKey(t *testing.T) {
 
 // The router applies the JSON validation middleware, which the direct handler calls skip.
 func TestAccounts_EnrollmentKey_ThroughRouter(t *testing.T) {
-	t.Parallel()
 	server := ekServer(t)
 	text, parsed := ekRequest(t, ekRPID, "router-agent")
 
@@ -758,7 +745,6 @@ func ekRequireUnchanged(t *testing.T, server *Server, username string, before *a
 }
 
 func TestAccounts_ResetWithoutRequestRefusedForAgentAccounts(t *testing.T) {
-	t.Parallel()
 	const username = "agent-shape"
 	for _, shape := range ekAgentShapes {
 		t.Run("PUT/"+shape.name, func(t *testing.T) {
@@ -806,7 +792,6 @@ func TestAccounts_ResetWithoutRequestRefusedForAgentAccounts(t *testing.T) {
 // The refusal runs after the scope check: a caller who may not touch the account gets
 // the answer it gets for any account out of its reach, not the 409.
 func TestAccounts_ResetWithoutRequestRefusalIsNoExistenceOracle(t *testing.T) {
-	t.Parallel()
 	server := ekShapeServer(t)
 	ekAgentShapes[0].build(t, server, "agent-o")
 	before := ekStored(t, server, "agent-o")
@@ -825,7 +810,6 @@ func TestAccounts_ResetWithoutRequestRefusalIsNoExistenceOracle(t *testing.T) {
 
 // A refused reset leaves the account's live sessions alone: nothing was reset.
 func TestAccounts_ResetWithoutRequestRefusalKeepsSessions(t *testing.T) {
-	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	loginRec := doPasskeyLogin(t, srv, username, "")
 	require.Equal(t, http.StatusOK, loginRec.Code, "login body: %s", loginRec.Body.String())
@@ -842,7 +826,6 @@ func TestAccounts_ResetWithoutRequestRefusalKeepsSessions(t *testing.T) {
 // An upsert without reset of a flagged account with no credential and no approved key
 // mints no link and neutralises the residual one; the rest of the upsert lands.
 func TestAccounts_UpsertOfFlaggedAccountMintsNoLink(t *testing.T) {
-	t.Parallel()
 	server := ekShapeServer(t)
 	ekAgentShapes[0].build(t, server, "agent-f")
 	require.True(t, enrollmentLinkOutstanding(ekStored(t, server, "agent-f")), "the residual link")
@@ -867,7 +850,6 @@ func TestAccounts_UpsertOfFlaggedAccountMintsNoLink(t *testing.T) {
 // sessions are revoked and the audit records the approval. Once the flag is set again
 // the agent registers the new key through the approved-key route.
 func TestAccounts_PutResetWithEnrollmentRequestRekeysAgent(t *testing.T) {
-	t.Parallel()
 	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
 	require.Equal(t, http.StatusCreated, env.register().Code)
 	require.True(t, env.stored().hasSoftwareCredential())
@@ -928,7 +910,6 @@ func TestAccounts_PutResetWithEnrollmentRequestRekeysAgent(t *testing.T) {
 }
 
 func TestAccounts_PutEnrollmentRequest(t *testing.T) {
-	t.Parallel()
 	admin := testAdminPrincipal()
 	t.Run("without reset on an enrolled account is 409", func(t *testing.T) {
 		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())

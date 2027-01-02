@@ -215,7 +215,6 @@ func TestLossDigest_SortedAndFixedForEmptySet(t *testing.T) {
 }
 
 func TestRepair_ConnectedSteward_SendsSignedRequest(t *testing.T) {
-	t.Parallel()
 	env := newRepairEnv(t)
 	env.addTampered(t, "s-rep-conn", cloneTenant, cloneDeviceA, time.Second)
 
@@ -241,7 +240,6 @@ func TestRepair_ConnectedSteward_SendsSignedRequest(t *testing.T) {
 }
 
 func TestRepair_OfflineSteward_WaitsAndIsSentOnConnect(t *testing.T) {
-	t.Parallel()
 	env := newRepairEnv(t)
 	env.addTampered(t, "s-rep-off", cloneTenant, cloneDeviceA, time.Second)
 	env.sender.setErr(errors.New("steward not connected"))
@@ -269,7 +267,6 @@ func TestRepair_OfflineSteward_WaitsAndIsSentOnConnect(t *testing.T) {
 }
 
 func TestRepair_PendingRequestIsNotSentAfterFailureCancelOrRestore(t *testing.T) {
-	t.Parallel()
 	env := newRepairEnv(t)
 	env.addTampered(t, "s-rep-end", cloneTenant, cloneDeviceA, time.Second)
 	env.sender.setErr(errors.New("offline"))
@@ -292,7 +289,6 @@ func TestRepair_PendingRequestIsNotSentAfterFailureCancelOrRestore(t *testing.T)
 }
 
 func TestRepair_LossGate(t *testing.T) {
-	t.Parallel()
 	const logs, history = controlplaneTypes.ReasonCodeRepairLossLocalLogs, controlplaneTypes.ReasonCodeRepairLossActionHistory
 
 	for name, approval := range map[string][]string{
@@ -346,7 +342,6 @@ func TestRepair_LossGate(t *testing.T) {
 }
 
 func TestRepair_RefusedForUnknownScopeAndStatus(t *testing.T) {
-	t.Parallel()
 	env := newRepairEnv(t)
 	env.addTampered(t, "s-scope", cloneTenant, cloneDeviceA, time.Second)
 	assert.Equal(t, http.StatusNotFound, env.postRepair("s-scope", "tenant-other", nil).Code, "outside the caller's tenant scope")
@@ -367,7 +362,6 @@ func TestRepair_RefusedForUnknownScopeAndStatus(t *testing.T) {
 }
 
 func TestRepair_RoleWithoutPermissionGets403AndRegistryListsIt(t *testing.T) {
-	t.Parallel()
 	env := newRepairEnv(t)
 	env.addTampered(t, "s-perm", cloneTenant, cloneDeviceA, time.Second)
 	for name, h := range map[string]http.HandlerFunc{"POST": env.server.handleRepairTamperedSteward, "GET": env.server.handleGetTamperRepair} {
@@ -388,7 +382,6 @@ func TestRepair_RoleWithoutPermissionGets403AndRegistryListsIt(t *testing.T) {
 }
 
 func TestRepair_ParallelWithBan_ExactlyOneWins(t *testing.T) {
-	t.Parallel()
 	for i := 0; i < 5; i++ {
 		env := newRepairEnv(t)
 		env.addTampered(t, "s-race", cloneTenant, cloneDeviceA, time.Second)
@@ -421,7 +414,6 @@ func TestRepair_ParallelWithBan_ExactlyOneWins(t *testing.T) {
 }
 
 func TestRepair_NewRequestCancelsPreviousUnresolved(t *testing.T) {
-	t.Parallel()
 	env := newRepairEnv(t)
 	env.addTampered(t, "s-twice", cloneTenant, cloneDeviceA, time.Second)
 	first := env.requestRepair(t, "s-twice", nil)
@@ -444,7 +436,6 @@ func TestRepair_NewRequestCancelsPreviousUnresolved(t *testing.T) {
 }
 
 func TestRepair_GetDerivesStateFromAuditEvents(t *testing.T) {
-	t.Parallel()
 	env := newRepairEnv(t)
 	env.addTampered(t, "s-states", cloneTenant, cloneDeviceA, time.Second)
 	assert.Equal(t, http.StatusNotFound, env.getRepair("s-states", cloneTenant).Code, "no repair requested yet")
@@ -498,7 +489,6 @@ func TestRepair_GetDerivesStateFromAuditEvents(t *testing.T) {
 }
 
 func TestRepair_NonceEntryHoldsExpiryPrincipalAndDigest(t *testing.T) {
-	t.Parallel()
 	// The nonce entry holds the expiry, the approving principal and the loss digest.
 	env := newRepairEnv(t)
 	env.addTampered(t, "s-entry", cloneTenant, cloneDeviceA, time.Second)

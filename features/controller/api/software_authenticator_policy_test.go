@@ -196,7 +196,6 @@ func TestSoftwareAuthenticatorPermitted_Decision(t *testing.T) {
 // (TestEnrollmentLink_RefusesAgentEnrollment), so it has no rows here; the same matrix
 // runs on the approved-key route in TestEnrollKey_PolicyGates (handlers_webauthn_test.go).
 func TestSoftwareAuthenticatorPolicy_RefusedAtRegistration(t *testing.T) {
-	t.Parallel()
 	tests := []struct {
 		name   string
 		listed []string
@@ -253,7 +252,6 @@ func TestSoftwareAuthenticatorPolicy_RefusalAuditEventIsDenied(t *testing.T) {
 // reached (TestEnrollmentLink_RefusesAgentEnrollment), so the policy's 503 is shown on
 // the admin route and on the approved-key route.
 func TestSoftwareAuthenticatorPolicy_UnresolvedRootRefusesRegistration(t *testing.T) {
-	t.Parallel()
 	t.Run("admin register route", func(t *testing.T) {
 		server, rawToken := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true})
 		seedLegacyTopLevelTenant(t, server, "legacy-top")
@@ -284,7 +282,6 @@ func TestSoftwareAuthenticatorPolicy_UnresolvedRootRefusesRegistration(t *testin
 // the approved-key route, TestEnrollKey_PolicyGates). The enrollment-link route refuses
 // it before the policy is consulted (TestEnrollmentLink_RefusesAgentEnrollment).
 func TestSoftwareAuthenticatorPolicy_PermittedRegisters(t *testing.T) {
-	t.Parallel()
 	server, rawToken := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true})
 
 	rec := registerRoutes[0].run(t, server, rawToken, nil)
@@ -303,7 +300,6 @@ func TestSoftwareAuthenticatorPolicy_PermittedRegisters(t *testing.T) {
 // reason enrollment_link, stores nothing and leaves the link outstanding. An ordinary
 // passkey on an unflagged account still registers and consumes the link.
 func TestEnrollmentLink_RefusesAgentEnrollment(t *testing.T) {
-	t.Parallel()
 	other := [16]byte{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
 	link := registerRoutes[1]
 	require.True(t, link.link)
@@ -352,7 +348,6 @@ func TestEnrollmentLink_RefusesAgentEnrollment(t *testing.T) {
 // registers for an account the policy would refuse, and is recorded as not
 // software, so nothing downstream treats it differently either way.
 func TestSoftwareAuthenticatorPolicy_NonCFGMSAAGUIDRegistersRegardless(t *testing.T) {
-	t.Parallel()
 	other := [16]byte{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
 	for _, route := range registerRoutes {
 		t.Run(route.name, func(t *testing.T) {
@@ -371,7 +366,6 @@ func TestSoftwareAuthenticatorPolicy_NonCFGMSAAGUIDRegistersRegardless(t *testin
 }
 
 func TestAccount_AllowSoftwareAuthenticatorPersists(t *testing.T) {
-	t.Parallel()
 	server, _ := newPolicyServer(t, nil, policyAccountSpec{tenantID: "msp-a", flag: true})
 	dropAccountCache(server)
 	acct, _ := storedState(t, server, "msp-a")
@@ -504,7 +498,6 @@ func TestSoftwareAuthenticatorPolicy_RootAgentSettingOffRefusesRegistration(t *t
 }
 
 func TestSoftwareAuthenticatorPolicy_RootAgentRegistrationRefusals(t *testing.T) {
-	t.Parallel()
 	tests := []struct {
 		name   string
 		spec   rootAgentSpec
@@ -537,7 +530,6 @@ func TestSoftwareAuthenticatorPolicy_RootAgentRegistrationRefusals(t *testing.T)
 // request with no TPM material, and a finish with a "none" attestation is refused, on
 // both routes. The attested registration is TestRootAgentRegistration_TPMAttested.
 func TestSoftwareAuthenticatorPolicy_RootAgentWithoutTPMIsRefused(t *testing.T) {
-	t.Parallel()
 	t.Run("admin register route", func(t *testing.T) {
 		server, _ := newRootAgentPolicyServer(t, true, rootAgentSpec{username: "agent-ok", flag: true})
 		begin := doBegin(t, server, "agent-ok")

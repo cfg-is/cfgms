@@ -149,7 +149,7 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 
 	relayCP := &recordingControlPlane{}
 	handler := NewRelayHandler(relayCP, c.runs, srv.GetRouter(), nil, logging.NewNoopLogger())
-	state := newRelayStewardState(t, c.device)
+	state := newRelayStewardStateOn(t, storageOf(t, srv).GetStewardStore(), c.device)
 	handler.SetLockdownChecker(state.lockdown)
 	handler.SetRunPermissionFilter(srv)
 	handler.SetRunOriginChecker(srv)

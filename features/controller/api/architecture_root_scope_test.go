@@ -139,7 +139,6 @@ func checkRootAllowCalls(path string, src []byte) []string {
 // function. It does not follow the filter through a parameter, a struct field
 // or a local wrapper. Those are violations of the same intent.
 func TestRootScopeDecisionsGoThroughTenantAccess(t *testing.T) {
-	t.Parallel()
 	files, err := filepath.Glob("*.go")
 	require.NoError(t, err)
 	var violations []string

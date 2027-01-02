@@ -473,17 +473,28 @@ func (a *triggerSetupAuditor) RecordTriggerSetup(ctx context.Context, ev trigger
 		return err
 	}
 	for _, c := range copies {
-		// A copy never names another tenant of the scope.
-		err := a.record(ctx, ev, c.tenantID, map[string]interface{}{
-			"trigger_id": logging.SanitizeLogValue(ev.Trigger.ID),
-			"owner":      logging.SanitizeLogValue(ev.Trigger.Owner),
-			"in_scope":   c.inScope,
-		})
-		if err != nil {
+		if err := a.record(ctx, ev, c.tenantID, copyDetails(ev, c.inScope)); err != nil {
 			return err
 		}
 	}
 	return readErr
+}
+
+// copyDetails is what ev's copy under an affected tenant says. It never names another
+// tenant of the scope. The copy of a failure also holds the reason, and no in_scope when the
+// change was not made (ev.NotMade). The reasons are explained in docs/api/rest-api.md.
+func copyDetails(ev trigger.SetupAuditEvent, inScope bool) map[string]interface{} {
+	d := map[string]interface{}{
+		"trigger_id": logging.SanitizeLogValue(ev.Trigger.ID),
+		"owner":      logging.SanitizeLogValue(ev.Trigger.Owner),
+	}
+	if ev.Result == trigger.SetupAuditFailure {
+		d["reason"] = logging.SanitizeLogValue(ev.Reason)
+	}
+	if !ev.NotMade {
+		d["in_scope"] = inScope
+	}
+	return d
 }
 
 // record files ev with details under tenantID.
@@ -560,7 +571,7 @@ func (a *triggerSetupAuditor) coveredTenants(ctx context.Context, t *trigger.Tri
 }
 
 // setupAuditResult is the audit result of a set-up event's result: success, failure (an
-// action asked for but not done, as a revocation that could not be written), else denied.
+// action that could not be completed, as a revocation that could not be written), else denied.
 func setupAuditResult(result string) business.AuditResult {
 	switch result {
 	case trigger.SetupAuditSuccess:

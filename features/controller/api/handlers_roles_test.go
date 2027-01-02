@@ -207,7 +207,6 @@ func TestHandleCreateRoleConfig_EmptySelector(t *testing.T) {
 // TestHandleListRoleConfigs_ReturnsTenantRoles verifies GET /api/v1/roles lists only
 // the roles belonging to the authenticated tenant.
 func TestHandleListRoleConfigs_ReturnsTenantRoles(t *testing.T) {
-	t.Parallel()
 	server := setupRoleConfigServer(t)
 	apiKey := newStrongBearerHeader(t, server, []string{"role:write", "role:read"}, "test-tenant")
 
@@ -246,7 +245,6 @@ func TestHandleListRoleConfigs_ReturnsTenantRoles(t *testing.T) {
 // TestHandleListRoleConfigs_ReportsMalformedEntry verifies an unparseable role
 // config is reported in the errors array instead of being dropped.
 func TestHandleListRoleConfigs_ReportsMalformedEntry(t *testing.T) {
-	t.Parallel()
 	server := setupRoleConfigServer(t)
 	apiKey := newStrongBearerHeader(t, server, []string{"role:write", "role:read"}, "test-tenant")
 
@@ -584,7 +582,6 @@ func TestHandleRoleConfig_RootAdminTenantTargeting(t *testing.T) {
 // replacing it also syncs stewards that matched the old selector, deleting it syncs
 // the tagged steward again, and a steward in another tenant is never synced.
 func TestRoleConfigChangeTriggersConfigSyncForMatchingStewards(t *testing.T) {
-	t.Parallel()
 	server := setupTagServer(t)
 	server.SetRoleConfigStore(pkgtesting.SetupTestStorage(t).GetConfigStore())
 	createRoleTestTenants(t, server, roleTestTenantIDs...)
@@ -681,7 +678,6 @@ func roleRequest(t *testing.T, server *Server, apiKey, method, url string, body 
 // with one body whichever tenant it names, nothing is stored, and an existing role of
 // that name is left as it was.
 func TestHandleCreateRoleConfig_TenantPathRefused(t *testing.T) {
-	t.Parallel()
 	server := setupRoleConfigServer(t)
 	_, err := server.tenantManager.CreateTenant(context.Background(),
 		&tenant.TenantRequest{ID: "test-client", ParentID: "test-tenant"})
@@ -757,7 +753,6 @@ func TestHandleCreateRoleConfig_RepeatedTermRefused(t *testing.T) {
 // reason is fixed text: neither the stored selector nor a not_applied value in the stored
 // document is echoed in it.
 func TestHandleRoleConfig_NotApplied(t *testing.T) {
-	t.Parallel()
 	server := setupRoleConfigServer(t)
 	apiKey := newStrongBearerHeader(t, server, []string{"role:read"}, "test-tenant")
 

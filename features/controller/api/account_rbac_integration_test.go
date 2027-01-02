@@ -100,7 +100,6 @@ func requireSubjectHoldsPermission(t *testing.T, srv *Server, tenantID, subjectI
 // revoking a role assignment does not revoke API access; account.Permissions is the field
 // that governs it.
 func TestAccountRBAC_CertBoundSessionAuthorizesFromAccountRecord(t *testing.T) {
-	t.Parallel()
 	srv, mgr := setupRBACIntegrationServer(t)
 
 	const (

@@ -84,7 +84,6 @@ func (f flaggedAgent) boundSerials(t *testing.T) []string {
 // TestRootAgentCertificate_CannotBindOrRotateItsOwn verifies a root agent presenting its
 // own certificate is refused on the bind and rotate routes and its bindings stay as they were.
 func TestRootAgentCertificate_CannotBindOrRotateItsOwn(t *testing.T) {
-	t.Parallel()
 	f := newFlaggedAgent(t, "agent-own-cert")
 	peer := f.bindNewCert(t, "agent-own-cert")
 	bound := f.boundSerials(t)
@@ -130,7 +129,6 @@ func assertRootAgentCertificate(t *testing.T, f flaggedAgent, peer *x509.Certifi
 // TestRootAgentCertificate_EveryPathResolvesToRootAgent verifies that a certificate put
 // in place for a flagged account by each of the four paths is a limited root agent.
 func TestRootAgentCertificate_EveryPathResolvesToRootAgent(t *testing.T) {
-	t.Parallel()
 	t.Run("bind route", func(t *testing.T) {
 		f := newFlaggedAgent(t, "path-bind")
 		assertRootAgentCertificate(t, f, f.bindNewCert(t, "path-bind"))
@@ -179,7 +177,6 @@ func TestRootAgentCertificate_EveryPathResolvesToRootAgent(t *testing.T) {
 // TestRootAgentCertificate_PresenceGatedPermissionNeedsPresence verifies the certificate
 // does not stand in for a presence tap on an allowlisted, presence-gated permission.
 func TestRootAgentCertificate_PresenceGatedPermissionNeedsPresence(t *testing.T) {
-	t.Parallel()
 	f := newFlaggedAgent(t, "agent-presence")
 	peer := f.bindNewCert(t, "agent-presence")
 

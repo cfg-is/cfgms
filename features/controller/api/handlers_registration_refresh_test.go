@@ -517,7 +517,6 @@ func TestHandleRefreshComplete_Lifecycle_Archived(t *testing.T) {
 // that determines the outcome is proof-of-possession against the resolved
 // record's IdentityKeyPub.
 func TestHandleRefreshComplete_ReqTenantIDIsNotASecurityControl(t *testing.T) {
-	t.Parallel()
 	pub, priv := newTestEd25519KeyPair(t)
 
 	for _, reqTenantID := range []string{"", "test-tenant", "some-other-tenant", "tenant-b"} {
@@ -551,7 +550,6 @@ func TestHandleRefreshComplete_ReqTenantIDIsNotASecurityControl(t *testing.T) {
 // asserts, proving the collision cannot be used to act on the other tenant's
 // record and that req.TenantID has no effect on which record is acted upon.
 func TestHandleRefreshComplete_DeviceIDCollisionAcrossTenants(t *testing.T) {
-	t.Parallel()
 	pubA, privA := newTestEd25519KeyPair(t)
 	pubB, _ := newTestEd25519KeyPair(t)
 
@@ -664,7 +662,6 @@ func TestHandleRefreshChallenge_RevokedSiblingDeviceIDCollision(t *testing.T) {
 }
 
 func TestHandleRefreshComplete_AuditEmittedOnAllOutcomes(t *testing.T) {
-	t.Parallel()
 	pub, priv := newTestEd25519KeyPair(t)
 
 	outcomes := []struct {
@@ -1012,7 +1009,6 @@ func TestHandleSetRefreshPolicy_InvalidMode_Returns400(t *testing.T) {
 }
 
 func TestHandleRefreshApprove_NotFound(t *testing.T) {
-	t.Parallel()
 	f := newRefreshFixture(t, newTestCertManager(t))
 
 	// POST /api/v1/stewards/refresh/{id}/approve is Tier-3 (mTLS-only).
@@ -1393,7 +1389,6 @@ func TestRefresh_AutoAccept_NoProvenanceBaseline(t *testing.T) {
 // when the controller's cert manager is backed by an intermediate CA (Issue #3778).
 // [REQUIRED TEST]
 func TestRefresh_AutoAccept_IntermediateCA_IncludesIssuerChain(t *testing.T) {
-	t.Parallel()
 	pub, priv := newTestEd25519KeyPair(t)
 	f := newRefreshFixture(t, newTestIntermediateCertManager(t))
 	f.addSteward(t, &business.StewardRecord{
@@ -1429,7 +1424,6 @@ func TestRefresh_AutoAccept_IntermediateCA_IncludesIssuerChain(t *testing.T) {
 // renewed key is provably different from the pre-refresh key — the old key must not
 // silently persist as a usable credential for the new certificate (Issue #3781 AC).
 func TestRefresh_EndToEnd_CompleteToMTLSHandshake(t *testing.T) {
-	t.Parallel()
 	certMgr := newTestCertManager(t)
 	f := newRefreshFixture(t, certMgr)
 	pub, priv := newTestEd25519KeyPair(t)
@@ -1663,7 +1657,6 @@ func postClaimWithProvenance(t *testing.T, server *Server, deviceID, tenantID, p
 // signed and stored but never delivered, so a steward under require_approval
 // re-queued forever.
 func TestHandleRefreshClaim_DeliversApprovedRefresh(t *testing.T) {
-	t.Parallel()
 	pub, priv := newTestEd25519KeyPair(t)
 	f := newRefreshFixture(t, newTestCertManager(t))
 	f.addSteward(t, &business.StewardRecord{
@@ -1701,7 +1694,6 @@ func TestHandleRefreshClaim_DeliversApprovedRefresh(t *testing.T) {
 // ADR-034 §2: the baseline moves only when an operator-approved refresh is
 // collected — a still-pending claim leaves it alone, and DNA fields never enter it.
 func TestHandleRefreshClaim_OperatorApprovedRefreshRebaselinesProvenance(t *testing.T) {
-	t.Parallel()
 	pub, priv := newTestEd25519KeyPair(t)
 	f := newRefreshFixture(t, newTestCertManager(t))
 	const oldBaseline = `{"machine_id":"old","nic_macs":"aa:bb"}`
@@ -1738,7 +1730,6 @@ func TestHandleRefreshClaim_OperatorApprovedRefreshRebaselinesProvenance(t *test
 // TestHandleRefreshClaim_Refusals covers the claim endpoint's refusals: a wrong
 // key, another device's pending entry, and a rejected refresh.
 func TestHandleRefreshClaim_Refusals(t *testing.T) {
-	t.Parallel()
 	pub, priv := newTestEd25519KeyPair(t)
 	_, wrongPriv := newTestEd25519KeyPair(t)
 	f := newRefreshFixture(t, newTestCertManager(t))
@@ -1816,7 +1807,6 @@ func TestHandleRefreshClaim_ExpiredPendingIsNotAvailable(t *testing.T) {
 // a device that files a new request supersedes its own open one, so repeated
 // re-admission attempts keep one open entry per device in the approval queue.
 func TestHandleRefreshComplete_RequeueSupersedesOpenRequest(t *testing.T) {
-	t.Parallel()
 	pub, priv := newTestEd25519KeyPair(t)
 	f := newRefreshFixture(t, newTestCertManager(t))
 	f.addSteward(t, &business.StewardRecord{
@@ -1844,7 +1834,6 @@ func TestHandleRefreshComplete_RequeueSupersedesOpenRequest(t *testing.T) {
 // TestRefreshRoutes_RateLimitedPerSource guards the #4533 review: the public
 // refresh handshake has a per-source budget like the other public routes.
 func TestRefreshRoutes_RateLimitedPerSource(t *testing.T) {
-	t.Parallel()
 	f := newRefreshFixture(t, newTestCertManager(t))
 
 	limited := false
@@ -1926,7 +1915,6 @@ func TestRefresh_AutoAccept_UnchangedHostWithPaddedBaseline_Issues(t *testing.T)
 // TestRefresh_AutoAccept_DivergentHost_Demoted is the counterpart: values that
 // really differ still score below threshold after normalisation and demote.
 func TestRefresh_AutoAccept_DivergentHost_Demoted(t *testing.T) {
-	t.Parallel()
 	pub, priv := newTestEd25519KeyPair(t)
 	f := newRefreshFixture(t, newTestCertManager(t))
 	f.addSteward(t, &business.StewardRecord{
@@ -1949,7 +1937,6 @@ func TestRefresh_AutoAccept_DivergentHost_Demoted(t *testing.T) {
 // no empty or DNA fields), and a claim with nothing usable leaves the old
 // baseline in place rather than overwriting it.
 func TestHandleRefreshClaim_RebaselineNormalisesAndSkipsUnusable(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name       string
 		provenance map[string]string
@@ -2036,7 +2023,6 @@ func postRefreshViaRouter(server *Server, path string, body []byte) *httptest.Re
 }
 
 func TestRefreshRoutes_RejectInvalidDeviceID(t *testing.T) {
-	t.Parallel()
 	deviceIDs := map[string]string{
 		"overlong":         strings.Repeat("a", 129),
 		"control_char_soh": "dev%01ice",
@@ -2340,7 +2326,6 @@ func countAuditAction(t *testing.T, f *refreshFixture, action string) int {
 }
 
 func TestHandleRefreshApprove_StoreFailureStillAuditsIssuance(t *testing.T) {
-	t.Parallel()
 	f := newRefreshFixture(t, newTestCertManager(t))
 	f.server.SetPendingRefreshStore(failingClaimBundleStore{f.pending})
 
@@ -2615,7 +2600,6 @@ func requireNoCertificate(t *testing.T, rec *httptest.ResponseRecorder) {
 // TestRefresh_StatusCheckPerPolicy runs the status check of challenge and complete with
 // each refresh policy and with none.
 func TestRefresh_StatusCheckPerPolicy(t *testing.T) {
-	t.Parallel()
 	for _, policy := range []string{"require_approval", "auto_accept", ""} {
 		for _, status := range refusedStatuses {
 			t.Run(fmt.Sprintf("policy=%q/%s", policy, status), func(t *testing.T) {
@@ -2645,7 +2629,6 @@ func TestRefresh_StatusCheckPerPolicy(t *testing.T) {
 // TestRefreshApprove_StatusCheck runs the status check of the approval for an expired
 // and for a pending request.
 func TestRefreshApprove_StatusCheck(t *testing.T) {
-	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		pendingBack bool
@@ -2675,7 +2658,6 @@ func TestRefreshApprove_StatusCheck(t *testing.T) {
 
 // TestRefreshClaim_StatusCheck runs the status check of the claim of an approved request.
 func TestRefreshClaim_StatusCheck(t *testing.T) {
-	t.Parallel()
 	f, priv := refreshableFixture(t, business.StewardStatusActive, "require_approval")
 	pendingID := queueRefresh(t, f, priv)
 	require.Equal(t, http.StatusOK, approveRefresh(t, f, pendingID).Code)
@@ -2693,7 +2675,6 @@ func TestRefreshClaim_StatusCheck(t *testing.T) {
 // names with the steward of the device.
 // An expired request answers before that comparison.
 func TestRefreshClaim_BundleNamesSteward(t *testing.T) {
-	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		approvedStatus business.StewardStatus
@@ -2805,7 +2786,6 @@ func markDeregistered(t *testing.T, store business.StewardStore, stewardID strin
 // TestRefresh_StatusChangesDuringCall changes the stored status after the handler read
 // the record.
 func TestRefresh_StatusChangesDuringCall(t *testing.T) {
-	t.Parallel()
 	for _, tc := range []struct {
 		name, policy, auditAction string
 		approve, signed           bool
@@ -2865,7 +2845,6 @@ func TestRefresh_StatusChangesDuringCall(t *testing.T) {
 // TestRefreshApprove_StatusChangesBeforeStore changes the stored status between the
 // signature and the write of the approval.
 func TestRefreshApprove_StatusChangesBeforeStore(t *testing.T) {
-	t.Parallel()
 	f, priv := refreshableFixture(t, business.StewardStatusActive, "require_approval")
 	pendingID := queueRefresh(t, f, priv)
 	f.server.SetPendingRefreshStore(&hookedRefreshStore{
@@ -2889,7 +2868,6 @@ func TestRefreshApprove_StatusChangesBeforeStore(t *testing.T) {
 // TestRefreshClaim_StatusChangesDuringCall: the record is read again before the bundle is
 // taken.
 func TestRefreshClaim_StatusChangesDuringCall(t *testing.T) {
-	t.Parallel()
 	f, priv := refreshableFixture(t, business.StewardStatusActive, "require_approval")
 	pendingID := queueRefresh(t, f, priv)
 	require.Equal(t, http.StatusOK, approveRefresh(t, f, pendingID).Code)
@@ -2911,7 +2889,6 @@ func TestRefreshClaim_StatusChangesDuringCall(t *testing.T) {
 // the registration of the device's steward, for a device with an earlier record and for
 // one without (a storage migration writes the records anew).
 func TestRefreshApprove_RequestOlderThanTheRegistration(t *testing.T) {
-	t.Parallel()
 	const pendingID = "refresh-older"
 	setup := func(t *testing.T) (*refreshFixture, ed25519.PrivateKey) {
 		f, priv := refreshableFixture(t, business.StewardStatusActive, "require_approval")
@@ -2947,7 +2924,6 @@ func TestRefreshApprove_RequestOlderThanTheRegistration(t *testing.T) {
 // TestRefresh_ArchivedAndDormantStewardsComeBack: both end registered in the durable
 // store and in this node's entry.
 func TestRefresh_ArchivedAndDormantStewardsComeBack(t *testing.T) {
-	t.Parallel()
 	t.Run("archived, after an approval", func(t *testing.T) {
 		f, priv := refreshableFixture(t, business.StewardStatusArchived, "auto_accept")
 		pendingID := queueRefresh(t, f, priv)
@@ -2970,7 +2946,6 @@ func TestRefresh_ArchivedAndDormantStewardsComeBack(t *testing.T) {
 // TestRegister_DeviceWithEarlierRecord: a device whose earlier record is deregistered
 // registers with a token as a new steward (Issue #4534).
 func TestRegister_DeviceWithEarlierRecord(t *testing.T) {
-	t.Parallel()
 	pub, _ := newTestEd25519KeyPair(t)
 	deviceID := deviceIDForKey(pub)
 	f := newRefreshFixture(t, newTestCertManager(t))
@@ -3018,7 +2993,6 @@ func TestRestoreRegisteredStatus_EntryFollowsDurableRecord(t *testing.T) {
 // TestRepair_StatusCheck runs the status check of the repair form of complete, on a first
 // completion and on a repeat of one.
 func TestRepair_StatusCheck(t *testing.T) {
-	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		completedFirst bool
@@ -3053,7 +3027,6 @@ func TestRepair_StatusCheck(t *testing.T) {
 // TestRepair_StatusChangesDuringCall changes the stored status after the new key is
 // bound.
 func TestRepair_StatusChangesDuringCall(t *testing.T) {
-	t.Parallel()
 	env := newRepairEnv(t)
 	rs := newRepairSteward(t, env, repairTestID, "file")
 	before := rs.record(t)

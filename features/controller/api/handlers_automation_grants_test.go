@@ -136,7 +136,6 @@ func grantIDs(gs []AutomationGrant) []string {
 }
 
 func TestAutomationGrants_CreateNeedsPresence_CredentialReturnedOnce(t *testing.T) {
-	t.Parallel()
 	f := newGrantRoutesFixture(t)
 	admin := grantAdmin("admin-1", runMSP)
 	body := createBody{Name: "deploy", ExpiresAt: inOneDay()}
@@ -197,7 +196,6 @@ func TestAutomationGrants_CreateValidatesBody(t *testing.T) {
 }
 
 func TestAutomationGrants_CreateWithoutEndDate(t *testing.T) {
-	t.Parallel()
 	bodies := map[string]any{
 		"field absent": map[string]any{"name": "deploy"},
 		"null":         map[string]any{"name": "deploy", "expires_at": nil},
@@ -237,7 +235,6 @@ func TestAutomationGrants_CreateWithoutEndDate(t *testing.T) {
 }
 
 func TestAutomationGrants_NoEndDateGrantWorksPast90DaysUntilRevoked(t *testing.T) {
-	t.Parallel()
 	f := newGrantRoutesFixture(t)
 	admin := grantAdmin("admin-1", runMSP)
 	createGrant := func(body createBody) automationGrantCreateResponse {
@@ -294,7 +291,6 @@ func TestAutomationGrants_NoEndDateGrantWorksPast90DaysUntilRevoked(t *testing.T
 }
 
 func TestAutomationGrants_RevokeNeedsNoTapButStrongAssurance_RefusesRevokedCredentialNext(t *testing.T) {
-	t.Parallel()
 	f := newGrantRoutesFixture(t)
 	admin := grantAdmin("admin-1", runMSP)
 	created := f.createOK(t, admin, "")
@@ -333,7 +329,6 @@ func TestAutomationGrants_RevokeNeedsNoTapButStrongAssurance_RefusesRevokedCrede
 
 // [REQUIRED TEST] Revoking a grant ends its open runs.
 func TestAutomationGrants_RevokeEndsOpenRuns(t *testing.T) {
-	t.Parallel()
 	f := newGrantRoutesFixture(t)
 	admin := grantAdmin("admin-1", runMSP)
 	created := f.createOK(t, admin, "")
@@ -365,7 +360,6 @@ func TestAutomationGrants_RevokeEndsOpenRuns(t *testing.T) {
 
 // [REQUIRED TEST] A caller cannot list, revoke or create a grant outside its subtree.
 func TestAutomationGrants_OutsideSubtreeIs404(t *testing.T) {
-	t.Parallel()
 	f := newGrantRoutesFixture(t)
 	mspGrant := f.grant
 	otherGrant, otherCred := f.newGrant(t, runOther)
@@ -398,7 +392,6 @@ func TestAutomationGrants_OutsideSubtreeIs404(t *testing.T) {
 // [REQUIRED TEST] A child-tenant admin cannot create a grant at its parent, the MSP
 // tenant or the root.
 func TestAutomationGrants_CreateOutsideSubtreeIs404(t *testing.T) {
-	t.Parallel()
 	f := newGrantRoutesFixture(t)
 	childAdmin := grantAdmin("client-admin", runClient1)
 
@@ -425,7 +418,6 @@ func grantIDsOf(gs []*AutomationGrant) []string {
 }
 
 func TestAutomationGrants_RootScopedCallerMustNameTenant(t *testing.T) {
-	t.Parallel()
 	f := newGrantRoutesFixture(t)
 	root := rootGrantAdmin()
 
@@ -470,7 +462,6 @@ func TestAutomationGrants_APIKeyPrincipalRefused(t *testing.T) {
 // A principal without the permission is refused, and so is a grant principal on every
 // grant route, through the full router and real authentication.
 func TestAutomationGrants_NoPermissionAndGrantPrincipalRefused(t *testing.T) {
-	t.Parallel()
 	f := newGrantRoutesFixture(t)
 	viewer := &Principal{ID: "viewer", Assurance: session.AssuranceStrong, TenantID: runMSP, Permissions: []string{"automation-grant:read"}}
 	assert.Equal(t, http.StatusForbidden, f.create(viewer, createBody{Name: "d", ExpiresAt: inOneDay()}).Code)
@@ -497,7 +488,6 @@ func TestAutomationGrants_NoPermissionAndGrantPrincipalRefused(t *testing.T) {
 // [REQUIRED TEST]-adjacent: each action writes exactly one audit event with the
 // grant id, tenant, expiry and actor, and no event holds the credential.
 func TestAutomationGrants_AuditEventsCarryFieldsAndNoCredential(t *testing.T) {
-	t.Parallel()
 	f := newGrantRoutesFixture(t)
 	admin := grantAdmin("admin-1", runMSP)
 	created := f.createOK(t, admin, runClient1)
@@ -543,7 +533,6 @@ func TestAutomationGrants_AuditEventsCarryFieldsAndNoCredential(t *testing.T) {
 // [REQUIRED TEST] If the audit event cannot be written, create and revoke fail and
 // change nothing.
 func TestAutomationGrants_AuditFailureChangesNothing(t *testing.T) {
-	t.Parallel()
 	f := newGrantRoutesFixture(t)
 	admin := grantAdmin("admin-1", runMSP)
 	live := f.createOK(t, admin, "")
