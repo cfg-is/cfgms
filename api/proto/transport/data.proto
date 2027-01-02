@@ -226,6 +226,29 @@ message OsqueryQueryRequest {
   // tables names the tables this query may read. The steward allows a table
   // only when it is named here and its own compiled list allows it.
   repeated string tables = 6;
+  // openings holds, for each risky table of the query, the signed decision of the
+  // person who opened it for the query set of the caller. The steward verifies it
+  // and refuses a risky table without one.
+  repeated OsqueryTableOpening openings = 7;
+  // signer_manifest is the signed roster of the credentials that may open a table
+  // (the JSON of a signed revocation manifest). It is set when openings is not empty.
+  string signer_manifest = 8;
+}
+
+// OsqueryTableOpening is one passkey signature that lets one query set read one
+// risky table. The person signs the first three fields, the nonce and the expiry.
+message OsqueryTableOpening {
+  string table = 1;
+  string query_set_id = 2;
+  // tenant_id is the tenant that owns the query set.
+  string tenant_id = 3;
+  string nonce = 4;
+  // expires_at is the end of the signing ceremony in RFC 3339, not of the opening.
+  string expires_at = 5;
+  bytes credential_id = 6;
+  bytes authenticator_data = 7;
+  bytes client_data_json = 8;
+  bytes signature = 9;
 }
 
 // OsqueryOutcome says how one query on one steward ended.

@@ -208,6 +208,12 @@ describe('TriggerPanel — create form', () => {
   })
 })
 
+/* The values the form's Type field offers. */
+function typesOffered(): string[] {
+  const select = screen.getByTestId<HTMLSelectElement>('trigger-type-select')
+  return Array.from(select.options, (o) => o.value)
+}
+
 describe('TriggerPanel — schedule/webhook fields', () => {
   it('reveals cron expression input when type is schedule', async () => {
     fetchMock.mockResolvedValue(makeTriggersResponse([]))
@@ -245,6 +251,31 @@ describe('TriggerPanel — schedule/webhook fields', () => {
     })
 
     expect(screen.getByTestId('trigger-webhook-path-input')).toBeInTheDocument()
+  })
+
+  it('offers a new trigger only the types the form can set up', async () => {
+    fetchMock.mockResolvedValue(makeTriggersResponse([]))
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    expect(typesOffered()).toEqual(['schedule', 'webhook', 'manual'])
+  })
+
+  it('offers siem only while a stored siem trigger is edited', async () => {
+    const siem = makeTrigger({ id: 't-siem', name: 'logins', type: 'siem', siem: { event_types: ['login'] } })
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([siem]))
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-table')).toHaveTextContent('siem'))
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(siem), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-type-select')).toHaveValue('siem'))
+    expect(typesOffered()).toEqual(['schedule', 'webhook', 'manual', 'siem'])
+
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    expect(screen.getByTestId('trigger-type-select')).toHaveValue('manual')
+    expect(typesOffered()).toEqual(['schedule', 'webhook', 'manual'])
   })
 
   it('includes schedule cron expression in create POST body', async () => {

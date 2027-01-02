@@ -3,6 +3,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1514,36 +1515,112 @@ func pinnedVersionState(ctx context.Context, tenantID string, vw *workflow.Versi
 }
 
 // AuditTriggerFire implements trigger.FireAuditor: trigger.fire under the trigger's
-// tenant and under each target tenant that differs, each naming the fan-out id of a
-// fan-out fire. A started fire is a success naming the owner, authority, version,
-// targets, dropped tenants, failed targets and execution ids; a refused or failed one is
-// DENIED with the reason, and stopped: true when it stopped the trigger. Each dropped
-// tenant also gets its own DENIED trigger.fire, under the trigger's tenant only (never
-// under a tenant the owner may no longer act in), naming the tenant and the reason. The
-// audit user is the owner when known, with user type API (the run is started by a
-// trigger, not a person); an ownerless trigger is audited as "system".
+// tenant (fireAuditDetails), one denied trigger.fire there for each dropped tenant
+// (auditDroppedTenants), and one copy under each other tenant the fire affects
+// (fireCopies). The audit user is the owner when known, or the grant, with user type API
+// (the run is started by a trigger, not a person); an ownerless trigger is audited as
+// "system". When the affected tenants cannot all be read, the record under the trigger's
+// tenant says so (affected_incomplete), the ones that were read get their copy and the
+// error is returned.
 func (s *Server) AuditTriggerFire(ctx context.Context, trig *trigger.Trigger, rec trigger.FireRecord, stopped bool) error {
 	if s.auditManager == nil {
 		return errors.New("audit manager unavailable")
 	}
+	without, readErr := s.tenantsWithoutRun(ctx, trig, rec, stopped)
 	details, result, severity := fireAuditDetails(trig, rec, stopped)
+	if rec.Outcome == trigger.FireOutcomeRefused {
+		details["affected_tenants"] = joinSanitized(droppedTenantIDs(without))
+	}
+	if readErr != nil {
+		details["affected_incomplete"] = true
+	}
 	if err := s.recordTriggerFireEvent(ctx, trig, trig.TenantID, result, severity, details); err != nil {
 		return err
 	}
-	for _, run := range rec.Runs {
-		if run.Tenant == trig.TenantID {
-			continue
-		}
-		if err := s.recordTriggerFireEvent(ctx, trig, run.Tenant, targetResult(run), business.AuditSeverityMedium, targetAuditDetails(trig, rec, run)); err != nil {
+	if err := s.auditDroppedTenants(ctx, trig, rec); err != nil {
+		return err
+	}
+	for _, c := range fireCopies(trig, rec, without, stopped) {
+		if err := s.recordTriggerFireEvent(ctx, trig, c.tenantID, c.result, c.severity, c.details); err != nil {
 			return err
 		}
 	}
-	return s.auditDroppedTenants(ctx, trig, rec)
+	return readErr
 }
 
-// targetAuditDetails is the trigger.fire copy under one target tenant: the trigger, the
-// workflow and version, the fan-out id and that tenant's own run and outcome, and
-// nothing about any other tenant.
+// tenantFireCopy is the trigger.fire copy under one tenant other than the trigger's.
+type tenantFireCopy struct {
+	tenantID string
+	result   business.AuditResult
+	severity business.AuditSeverity
+	details  map[string]interface{}
+}
+
+// fireCopies is the copies of a fire: one for each target other than the trigger's own
+// tenant, with that target's run, and a denied one for each tenant of without, with the
+// reason it got no run and stopped: true when the fire stopped the trigger.
+func fireCopies(trig *trigger.Trigger, rec trigger.FireRecord, without []trigger.FireDroppedTenant, stopped bool) []tenantFireCopy {
+	copies := make([]tenantFireCopy, 0, len(rec.Runs)+len(without))
+	for _, run := range rec.Runs {
+		if run.Tenant != trig.TenantID {
+			copies = append(copies, tenantFireCopy{run.Tenant, targetResult(run), business.AuditSeverityMedium, targetAuditDetails(trig, rec, run)})
+		}
+	}
+	for _, w := range without {
+		refused := targetAuditDetails(trig, rec, trigger.FireRun{Tenant: w.Tenant, ErrorReason: w.Reason})
+		refused["outcome"] = trigger.FireOutcomeRefused
+		if stopped {
+			refused["stopped"] = true
+		}
+		copies = append(copies, tenantFireCopy{w.Tenant, business.AuditResultDenied, business.AuditSeverityHigh, refused})
+	}
+	return copies
+}
+
+// tenantsWithoutRun is the tenants other than the trigger's own that rec affects without
+// a run of their own, each with the reason: the dropped tenants of an allowed fire, and
+// for a refused fire every tenant the trigger's scope covers (coveredTenants), with its
+// drop reason when rec has one, else the refusal's. A refused fire for an event affects
+// only the event's tenant, unless it stopped the trigger. A tenant that is gone or has
+// left the subtree of the trigger's tenant is not affected. With an error it returns the
+// ones that could be read.
+func (s *Server) tenantsWithoutRun(ctx context.Context, trig *trigger.Trigger, rec trigger.FireRecord, stopped bool) ([]trigger.FireDroppedTenant, error) {
+	readCtx, cancel := auditReadContext(ctx)
+	defer cancel()
+	var ids []string
+	var err error
+	if rec.Outcome == trigger.FireOutcomeRefused {
+		ids, err = s.coveredTenants(readCtx, trig)
+	} else {
+		ids, err = s.othersInSubtree(readCtx, trig.TenantID, droppedTenantIDs(rec.Dropped))
+	}
+	if eventTenant, ok := trigger.EventTenant(ctx); ok && !stopped {
+		ids = slices.DeleteFunc(ids, func(id string) bool { return id != eventTenant })
+	}
+	reasons := make(map[string]string, len(rec.Dropped))
+	for _, d := range rec.Dropped {
+		reasons[d.Tenant] = d.Reason
+	}
+	out := make([]trigger.FireDroppedTenant, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, trigger.FireDroppedTenant{Tenant: id, Reason: cmp.Or(reasons[id], rec.Reason)})
+	}
+	return out, err
+}
+
+// droppedTenantIDs is the tenant IDs of dropped.
+func droppedTenantIDs(dropped []trigger.FireDroppedTenant) []string {
+	ids := make([]string, 0, len(dropped))
+	for _, d := range dropped {
+		ids = append(ids, d.Tenant)
+	}
+	return ids
+}
+
+// targetAuditDetails is the trigger.fire copy under one tenant: the trigger, the workflow
+// and version, the fan-out id, whether someone ran it now (who is in the record under the
+// trigger's tenant) and that tenant's own run and outcome. It says nothing about any other
+// tenant of the scope.
 func targetAuditDetails(trig *trigger.Trigger, rec trigger.FireRecord, run trigger.FireRun) map[string]interface{} {
 	d := map[string]interface{}{
 		"trigger_id":       logging.SanitizeLogValue(trig.ID),
@@ -1557,11 +1634,17 @@ func targetAuditDetails(trig *trigger.Trigger, rec trigger.FireRecord, run trigg
 	if trig.Authority != nil && trig.Authority.GrantID != "" {
 		d["grant_id"] = logging.SanitizeLogValue(trig.Authority.GrantID)
 	}
+	if rec.RunNowBy != "" {
+		d["run_now"] = true
+	}
 	if run.ExecutionID != "" {
 		d["execution_id"] = logging.SanitizeLogValue(run.ExecutionID)
 	}
 	if run.ErrorReason != "" {
 		d["outcome"], d["reason"] = trigger.FireOutcomeFailed, logging.SanitizeLogValue(run.ErrorReason)
+	}
+	if rec.ScheduleStopped {
+		d["schedule_stopped"] = true
 	}
 	return d
 }
@@ -1574,7 +1657,10 @@ func targetResult(run trigger.FireRun) business.AuditResult {
 	return business.AuditResultSuccess
 }
 
-// fireAuditDetails is the details, result and severity of a fire's trigger.fire event.
+// fireAuditDetails is the details, result and severity of a fire's trigger.fire event under
+// the trigger's tenant. A started fire is a success naming the owner, authority, version,
+// targets, dropped tenants, failed targets and execution ids; a refused or failed one is
+// DENIED with the reason, and stopped: true when it stopped the trigger.
 func fireAuditDetails(trig *trigger.Trigger, rec trigger.FireRecord, stopped bool) (map[string]interface{}, business.AuditResult, business.AuditSeverity) {
 	details := triggerAuditDetails(trig, rec.Reason)
 	details["outcome"] = logging.SanitizeLogValue(rec.Outcome)
@@ -1595,11 +1681,14 @@ func fireAuditDetails(trig *trigger.Trigger, rec trigger.FireRecord, stopped boo
 	if stopped {
 		details["stopped"] = true
 	}
+	if rec.ScheduleStopped {
+		details["schedule_stopped"] = true
+	}
 	return details, business.AuditResultDenied, business.AuditSeverityHigh
 }
 
-// auditDroppedTenants writes one denied trigger.fire per dropped tenant, under the
-// trigger's tenant only, naming the tenant and the reason.
+// auditDroppedTenants writes one denied trigger.fire per dropped tenant under the
+// trigger's tenant, naming the tenant and the reason.
 func (s *Server) auditDroppedTenants(ctx context.Context, trig *trigger.Trigger, rec trigger.FireRecord) error {
 	for _, d := range rec.Dropped {
 		dropped := triggerAuditDetails(trig, d.Reason)

@@ -90,6 +90,7 @@ func newSigTestWebAuthnVerifier(caPool *x509.CertPool) *webauthnOperatorCredenti
 	return &webauthnOperatorCredentialVerifier{
 		caRoots:       caPool,
 		stewardTenant: sigTestStewardTenant,
+		grant:         operatorPayloadSignGrant,
 		freshness:     &manifestFreshnessFloor{},
 	}
 }
@@ -585,7 +586,7 @@ func TestWebAuthnOperatorCredentialVerifier_Verify_TenantScopedCredential_Unknow
 	env, proof := sigTestWebAuthnProof(t, priv, credID, manifestJSON, []byte("echo hi"), "bash",
 		[]string{"steward-test"}, "nonce-1", time.Now().Add(5*time.Minute))
 
-	v := &webauthnOperatorCredentialVerifier{caRoots: caPool, freshness: &manifestFreshnessFloor{}}
+	v := &webauthnOperatorCredentialVerifier{caRoots: caPool, grant: operatorPayloadSignGrant, freshness: &manifestFreshnessFloor{}}
 	err := v.Verify(env, proof)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tenant")

@@ -53,7 +53,8 @@ import {
 } from './useTriggers.ts'
 import { parseApiError, publicationNote } from './workflowErrors.ts'
 
-const TRIGGER_TYPES = ['schedule', 'webhook', 'siem', 'manual'] as const
+/* The types this form can set up; it has no fields for the SIEM settings a siem trigger needs. */
+const TRIGGER_TYPES = ['schedule', 'webhook', 'manual']
 
 function triggerStatusTone(status: string): string {
   switch (status) {
@@ -289,6 +290,12 @@ export default function TriggerPanel({
   const editingStored = useRef<StoredParts>({})
   const [editingTriggerId, setEditingTriggerId] = useState<string | null>(null)
   const [form, setForm] = useState<TriggerForm>(() => defaultForm(workflowName))
+  // The type of the trigger being edited as stored: offered too when the form cannot set it up.
+  const [storedType, setStoredType] = useState('')
+  const typeOptions =
+    formMode === 'edit' && storedType !== '' && !TRIGGER_TYPES.includes(storedType)
+      ? [...TRIGGER_TYPES, storedType]
+      : TRIGGER_TYPES
   const [submitting, setSubmitting] = useState(false)
   // A save is one request at a time: a second click while it is open sends nothing.
   const submittingRef = useRef(false)
@@ -547,9 +554,11 @@ export default function TriggerPanel({
         webhook: objectOrUndefined(wh),
         hidden: hiddenFieldsOf(trigger),
       }
+      const type = String(trigger.type ?? 'manual')
+      setStoredType(type)
       setForm({
         name: String(trigger.name ?? ''),
-        type: String(trigger.type ?? 'manual'),
+        type,
         workflowName: String(trigger.workflow_name ?? ''),
         description: String(trigger.description ?? ''),
         scheduleExpression: String(sched?.cron_expression ?? ''),
@@ -697,7 +706,7 @@ export default function TriggerPanel({
                 onChange={(e) => setField('type', e.target.value)}
                 data-testid="trigger-type-select"
               >
-                {TRIGGER_TYPES.map((t) => (
+                {typeOptions.map((t) => (
                   <option key={t} value={t}>
                     {t}
                   </option>

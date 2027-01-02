@@ -1622,7 +1622,7 @@ cfg query raw "SELECT name, version FROM os_version" --selector all
 cfg query raw - --selector acme/all < query.sql
 ```
 
-`cfg query kinds` lists the kinds your roles allow in your own tenant, with their source, the
+`cfg query kinds` lists the kinds your query sets allow in your own tenant, with their source, the
 platforms of each live and mixed kind, their columns and the operators. Then it says whether raw
 queries are allowed there. When they are, it lists the raw tables with their platforms and
 columns.
@@ -1662,7 +1662,7 @@ a `SOURCE` column after `AGE` says `live` or `stored` for the device of each row
 of devices that answered in part or with no matching rows say it too. The page `/query` shows the
 same beside the name of the device, and in those two lists. Blocks after it list the devices that
 answered in part, answered with no matching rows, were not reached (with the time last seen and the reason),
-failed, have no data, cannot be asked on their platform, or that your roles do not allow you to
+failed, have no data, cannot be asked on their platform, or that your query sets do not allow you to
 ask. Every device of the answer is shown. When a role's question limit is reached, `cfg` says
 after how many seconds to try again.
 
@@ -1701,8 +1701,8 @@ Look at the last contact and the steward version of the device (`cfg steward sta
 
 ## cfg query-set — Query Sets
 
-A query set names what a role may ask devices for. The controller uses the set of a role for
-a [question about the fleet](../api/rest-api.md#questions-about-the-fleet). See
+A query set names what an account may ask devices for. The controller uses the sets of the roles
+of an account for a [question about the fleet](../api/rest-api.md#questions-about-the-fleet). See
 [Query sets](../api/rest-api.md#query-sets) for the rules.
 
 An account may also have a query set of its own. That set decides alone what the account may

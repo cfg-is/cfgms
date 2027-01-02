@@ -24,8 +24,8 @@ var (
 	ErrRetired = errors.New("agentremoval: the steward may not connect")
 	// ErrUnknownRemoval means a report does not name the steward's removal.
 	ErrUnknownRemoval = errors.New("agentremoval: no such removal")
-	// ErrConflict means the stored removal kept changing under this write, or the
-	// steward moved to another tenant.
+	// ErrConflict means the stored removal kept changing under this write or was dropped
+	// during the request, or the steward moved to another tenant.
 	ErrConflict = errors.New("agentremoval: the removal changed at the same time")
 )
 

@@ -1071,6 +1071,89 @@ paths:
         '503':
           description: SERVICE_UNAVAILABLE, MANIFEST_UNAVAILABLE or REMOVAL_RETIRE_FAILED
 
+  /stewards/removals:
+    post:
+      summary: Request the removal of the agent from many devices
+      description: >-
+        Takes one operator-signed envelope whose targets are the stewards to remove,
+        verifies it, then records a removal for each of them. The proof stays on the
+        controller, so the removal of a locked steward waits for a signature of its
+        own. The answer has one result for each target. A tenant that needs a
+        crossing, a list over the target bound and a proof that does not verify
+        refuse the whole request. Requires steward:decommission at strong assurance.
+      operationId: requestStewardRemovals
+      tags:
+        - Steward Actions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StewardRemovalListRequest'
+      responses:
+        '202':
+          description: One result for each target, in the order of the targets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [results]
+                    properties:
+                      results:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/StewardRemovalResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: OPERATOR_SIGNATURE_REQUIRED or INVALID_SIGNATURE
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: REMOVAL_SIGNATURE_NONCE_USED
+        '429':
+          description: ACTION_BUDGET_EXCEEDED
+        '503':
+          description: SERVICE_UNAVAILABLE
+
+  /stewards/removals/prepare:
+    post:
+      summary: Get the content to sign for the removal of the agent from many devices
+      description: >-
+        Returns the canonical content and shell of the envelope for
+        requestStewardRemovals. Nonce, expiry and targets come from
+        operator-payload/sign/begin. Requires steward:decommission at strong
+        assurance.
+      operationId: prepareStewardRemovals
+      tags:
+        - Steward Actions
+      responses:
+        '200':
+          description: The content to sign
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [content, shell]
+                    properties:
+                      content:
+                        type: string
+                        format: byte
+                      shell:
+                        type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
   /public/steward-removal-report:
     post:
       summary: Report the outcome of a removal (removal job of a steward)
@@ -7217,6 +7300,49 @@ components:
             credential_id:
               type: string
               format: byte
+    StewardRemovalListRequest:
+      description: The fields of StewardRemovalRequest, with one or more targets.
+      type: object
+      additionalProperties: false
+      required: [justification, nonce, expires_at, targets]
+      properties:
+        justification:
+          type: string
+          maxLength: 1024
+        nonce:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+          description: Not past, and no more than 5 minutes ahead
+        targets:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+          description: The targets of the signed envelope, in its order
+        signature:
+          $ref: '#/components/schemas/StewardRemovalRequest/properties/signature'
+        webauthn:
+          $ref: '#/components/schemas/StewardRemovalRequest/properties/webauthn'
+    StewardRemovalResult:
+      type: object
+      required: [steward_id]
+      description: Carries removal or error, never both.
+      properties:
+        steward_id:
+          type: string
+        removal:
+          $ref: '#/components/schemas/StewardRemoval'
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              enum: [STEWARD_NOT_FOUND, STEWARD_RETIRED, REMOVAL_CONFLICT, INTERNAL_ERROR, REMOVAL_RETIRE_FAILED]
+            message:
+              type: string
     StewardRemoval:
       type: object
       description: A requested removal of the agent from a device.
