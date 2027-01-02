@@ -275,6 +275,18 @@ human every single time:
   a trust-boundary decision rather than a convenience filter. The read-only preview
   (`GET /registration/approve-by-cidr/preview`) is *not* presence-gated, so the
   gesture is spent once, on a match set the operator has already inspected.
+- A change of a tenant's administrator contacts
+  (`PUT /tenants/{id}/admin-contacts`) — these people receive the security alarms of
+  the tenant. Other changes of a tenant under `tenant:update` need no gesture.
+
+Later amendments add more actions. The registry `permissionAssurance`
+(`features/controller/api/assurance.go`) is the full list.
+
+**A live question to devices needs no gesture** (`osquery:execute`). It reads and
+changes nothing. It still needs `AssuranceStrong`. These controls stand in place of
+the gesture: the query set of the caller's role or account decides what the caller can
+ask, an audit record is written before a device is asked, each role has a limit on
+questions, and an unusual number of questions or devices raises an alarm.
 
 Everything else in `permissionAssurance` is gated on level alone. **Growing this
 set is a founder decision, not a reviewer's judgement call** — every addition
@@ -1253,21 +1265,11 @@ lodge the request). Neither the CLI's own authenticated channel nor the browser'
 passkey-authenticated session is sufficient alone; the relay requires both ends to
 resolve to the same principal.
 
-### Decision 4's permission set has grown past what its own text names
+### The relay serves every action that needs a gesture
 
-Decision 4 above enumerates four permissions by name:
-`module:approve`/`module:reject`/`publisher-trust:add`/`registration:approve-by-cidr`.
-`permissionAssurance` (`features/controller/api/assurance.go`) now carries
-`RequireUserPresence: true` on **ten**: those four, plus `tenant:approve-delete`
-(#3182), `osquery:execute` (#3569), `signing-credential:request` (#3693),
-`credential-request:approve` (#3718), and `hyperv-profile:create`/`:delete` (#3785).
-Each addition individually cited Decision 4's own founder-decision framing
-("growing this set is a founder decision, not a reviewer's judgement call") in its own
-story, but Decision 4's text was never updated to match. This relay is generic over
-every one of the ten — the lodge handler validates the named permission against the
-live registry, not a hardcoded list — so all ten gain a working CLI path from this
-story, not just `module:approve`. Recorded here as the authoritative count; Decision
-4's own text is not amended further by this story.
+The relay is generic: the lodge handler checks the named permission against the live
+registry `permissionAssurance`, not against a fixed list. So each permission that needs
+a gesture has a working CLI path, not only `module:approve`.
 
 **Why a loopback listener remains rejected, restated.** Amendment 4 already rejected
 adding a loopback or non-HTTPS origin to `rp_origins`; this amendment does not revisit
@@ -1324,7 +1326,7 @@ Out of reach: actions without a presence requirement (`terminal:create`, `stewar
 
 ### Context
 
-Amendment 8 made ten presence-gated permissions relay-only (`tenant:approve-delete`, `tenant:crossing-approve-break-glass`, `module:approve`, `publisher-trust:add`, `registration:approve-by-cidr`, `osquery:execute`, `signing-credential:request`, `credential-request:approve`, `hyperv-profile:create`, `hyperv-profile:delete`). A web-only admin who has no `cfg` installed could then not run any of them.
+Amendment 8 made the presence-gated permissions of that time relay-only. A web-only admin who has no `cfg` installed could then not run any of them.
 
 ### Decision
 
