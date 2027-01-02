@@ -50,11 +50,7 @@ func runTests(m *testing.M) int {
 		return 1
 	}
 
-	removeTemp, err := useRunnerTemp()
-	if err != nil {
-		return fail("provision api test temp directory", err)
-	}
-	defer removeTemp()
+	defer useRunnerTemp()()
 
 	cleanup, err := pkgtestutil.ProvisionSecretsEnv("cfgms-api-test-secrets-")
 	if err != nil {
@@ -104,24 +100,29 @@ func runTests(m *testing.M) int {
 
 // useRunnerTemp makes a directory below RUNNER_TEMP the temp directory of this process
 // on a GitHub Actions Windows runner, and returns the function that removes it. There
-// the default temp directory is on the system drive and RUNNER_TEMP is on the drive of
-// the workspace, where the many small synchronous writes of a test server take less
-// time. The directory has the access rights of a controller data directory (SYSTEM and
-// Administrators), whatever the drive grants. Elsewhere nothing changes.
-func useRunnerTemp() (func(), error) {
+// the default temp directory is on the system drive, which is slow for the many small
+// synchronous writes of a test server (actions/runner-images issue 8755), and
+// RUNNER_TEMP is on the drive of the workspace. The directory has the access rights of a
+// controller data directory (SYSTEM and Administrators), whatever the drive grants.
+// Elsewhere, and in a process that may not make such a directory, nothing changes.
+func useRunnerTemp() func() {
+	unchanged := func() {}
 	base := os.Getenv("RUNNER_TEMP")
 	if runtime.GOOS != "windows" || base == "" {
-		return func() {}, nil
+		return unchanged
 	}
 	dir := filepath.Join(base, fmt.Sprintf("cfgms-api-test-%d-%d", os.Getpid(), time.Now().UnixNano()))
-	if err := security.EnsureAdminOnlyDir(dir); err != nil {
-		return nil, err
-	}
+	remove := func() { _ = os.RemoveAll(dir) }
+	err := security.EnsureAdminOnlyDir(dir)
 	for _, name := range []string{"TMP", "TEMP"} {
-		if err := os.Setenv(name, dir); err != nil {
-			_ = os.RemoveAll(dir)
-			return nil, err
+		if err == nil {
+			err = os.Setenv(name, dir)
 		}
 	}
-	return func() { _ = os.RemoveAll(dir) }, nil
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "the tests keep the default temp directory: %v\n", err)
+		remove()
+		return unchanged
+	}
+	return remove
 }

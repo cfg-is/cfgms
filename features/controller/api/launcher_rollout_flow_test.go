@@ -106,10 +106,11 @@ func startFlowControllerLogged(t *testing.T, logger logging.Logger, httpAddr str
 
 // startFlowControllerSigned is startFlowControllerLogged with provision, which may put a
 // config-signing certificate into the certificate directory it gets, between controller
-// --init and server.New.
+// --init and server.New. It returns the serial number of the certificate, which server.New
+// must adopt, or "" for none.
 //
 //duplication:justified cmd/cfg/cmd/approved_key_journey_linux_test.go -- startJourneyController is a _test.go helper of another package, which cannot be imported; this one adds the transport and registration settings a connected steward needs
-func startFlowControllerSigned(t *testing.T, logger logging.Logger, httpAddr string, provision func(t *testing.T, certPath string), adjust ...func(*controllerConfig.Config)) *flowController {
+func startFlowControllerSigned(t *testing.T, logger logging.Logger, httpAddr string, provision func(t *testing.T, certPath string) string, adjust ...func(*controllerConfig.Config)) *flowController {
 	t.Helper()
 	externalURL := "https://127.0.0.1"
 	if _, port, err := net.SplitHostPort(httpAddr); err == nil && port != "0" {
@@ -172,9 +173,17 @@ func startFlowControllerSigned(t *testing.T, logger logging.Logger, httpAddr str
 
 	_, err = initialization.Run(cfg, logger)
 	require.NoError(t, err, "controller --init")
-	provision(t, certPath)
+	serial := provision(t, certPath)
 	ctrl, err := server.New(cfg, logger)
 	require.NoError(t, err, "controller server.New")
+	if serial != "" {
+		cursor, err := cert.NewFileSigningCursorStore(certPath)
+		require.NoError(t, err)
+		signing, err := cursor.LoadCursor(context.Background())
+		require.NoError(t, err)
+		require.NotNil(t, signing, "the controller has a signing identity")
+		require.Equal(t, serial, signing.CurrentSerial, "the controller signs with the provisioned certificate")
+	}
 	ctrl.GetAPIServer().SetMetricsListener(metrics)
 	started := make(chan error, 1)
 	go func() { started <- ctrl.Start() }()
@@ -194,15 +203,16 @@ func startFlowControllerSigned(t *testing.T, logger logging.Logger, httpAddr str
 // provisionFlowSigningCertificate gives the initialized controller below certPath a
 // config-signing certificate over an RSA-2048 key, issued by its own CA. server.New
 // adopts a certificate that is there (cert.Manager.AdoptLocalSigningIdentity) and makes
-// one over an RSA-4096 key when there is none.
-func provisionFlowSigningCertificate(t *testing.T, certPath string) {
+// one over an RSA-4096 key when there is none. It returns the serial number.
+func provisionFlowSigningCertificate(t *testing.T, certPath string) string {
 	t.Helper()
 	certs, err := cert.NewManager(&cert.ManagerConfig{StoragePath: certPath, LoadExistingCA: true})
 	require.NoError(t, err)
-	_, err = certs.GenerateSigningCertificate(&cert.SigningCertConfig{
+	signing, err := certs.GenerateSigningCertificate(&cert.SigningCertConfig{
 		CommonName: "cfgms-config-signer", ValidityDays: 1095, KeySize: 2048,
 	})
 	require.NoError(t, err)
+	return signing.SerialNumber
 }
 
 // freeLoopbackUDPAddr reserves a loopback UDP port for the QUIC transport. The
