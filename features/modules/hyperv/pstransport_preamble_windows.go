@@ -540,7 +540,8 @@ function Cfgms-DeleteSeedMedia {
 # of another VM is not touched.
 function Cfgms-AttachSeedDisk {
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$SeedPath)
-    Get-VMHardDiskDrive -VMName $Name | Where-Object { $_.Path -eq $SeedPath } | Remove-VMHardDiskDrive
+    $same = @($SeedPath, [System.IO.Path]::GetFullPath($SeedPath)) # the host can report it with other separators
+    Get-VMHardDiskDrive -VMName $Name | Where-Object { $same -contains $_.Path } | Remove-VMHardDiskDrive
     Add-VMHardDiskDrive -VMName $Name -Path $SeedPath
 }
 
@@ -550,7 +551,8 @@ function Cfgms-AttachSeedDisk {
 # so a retry leaves no second one.
 function Cfgms-AttachDVD {
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$ISOPath)
-    Get-VMDvdDrive -VMName $Name | Where-Object { $_.Path -eq $ISOPath } | Remove-VMDvdDrive
+    $same = @($ISOPath, [System.IO.Path]::GetFullPath($ISOPath)) # as in Cfgms-AttachSeedDisk
+    Get-VMDvdDrive -VMName $Name | Where-Object { $same -contains $_.Path } | Remove-VMDvdDrive
     Add-VMDvdDrive -VMName $Name -Path $ISOPath
 }
 

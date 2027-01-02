@@ -94,6 +94,7 @@ func TestStoredTrigger_KeepsEveryField(t *testing.T) {
 	want.ErrorHandling.NotificationChannels = nil
 	// Kept in memory only.
 	want.Stopped.DecidedOwner = ""
+	want.LastFire.ScheduleStopped, want.RecentFires[0].ScheduleStopped = false, false
 	// The credential values are in the secret store.
 	auth := want.Webhook.Authentication
 	auth.Secret, auth.APIKey, auth.BearerToken, auth.BasicAuth = "", "", "", nil

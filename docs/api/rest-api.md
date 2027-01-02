@@ -1125,7 +1125,8 @@ The proof carries one credential block, never both:
   count, which `sign/finish` has already done.
 
 An envelope whose `expires_at` is past, or more than 5 minutes ahead, is refused, as is one
-whose signed `targets` are not exactly the addressed steward. A refused envelope returns
+whose signed `targets` are not exactly the addressed steward (a
+[removal from many stewards](#post-apiv1stewardsremovals) signs all of them). A refused envelope returns
 `invalid operator signature` with no further detail.
 
 The controller forwards the signed envelope to the steward unchanged and never re-signs or
@@ -1496,12 +1497,57 @@ Response `202`: `{"data": <removal>}`
 | 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this removal |
 | 404 | `STEWARD_NOT_FOUND` | Steward unknown or outside the caller's tenant |
 | 409 | `STEWARD_RETIRED` | The steward's status admits no connection. When it was retired during the request and a command had gone out, the answer is `202` with the ended removal |
-| 409 | `REMOVAL_CONFLICT` | The stored removal kept changing, or the steward moved to another tenant during the request |
+| 409 | `REMOVAL_CONFLICT` | During the request the stored removal kept changing, the steward moved to another tenant, or a finished removal was dropped because the steward's identity moved to another device |
 | 409 | `REMOVAL_SIGNATURE_NONCE_USED` | The signature's nonce was used before |
 | 429 | `ACTION_BUDGET_EXCEEDED` | The action budget is used up |
 | 500 | `INTERNAL_ERROR` | The removal could not be recorded or read. It may be recorded: read the steward before the next request |
 | 503 | `SERVICE_UNAVAILABLE`, `MANIFEST_UNAVAILABLE` | No store or removal service, the nonce could not be checked, or no WebAuthn manifest for a locked steward. No removal is recorded |
 | 503 | `REMOVAL_RETIRE_FAILED` | The agent is removed, but its steward could not be retired. Request the removal again |
+
+#### POST /api/v1/stewards/removals
+
+**Required permission:** `steward:decommission`, at strong assurance.
+
+Asks for the removal of the agent of every steward the signed envelope names, with one tap or
+one signature. The body has the fields of the request for one steward. `targets` is the list from
+`sign/begin`, unchanged, and names each steward once. `POST /api/v1/stewards/removals/prepare`
+(same permission, no body) returns the `content` and `shell` to sign. The signature covers the
+whole list, so another list needs a new signature, and it is no signature for the route of one
+steward.
+
+- **The proof stays on the controller.** The controller verifies it and sends a steward that is
+  not locked the same command as after a request for one steward. A locked steward verifies a
+  person's signature over its own removal, so its removal is recorded as `waiting_signature`:
+  request it for that steward alone. A removal that is `started`, or whose signed command was
+  sent less than a minute ago, stays as it is.
+- **Limit.** The list may be as long as the smallest target bound of the caller's tenant and of
+  the tenants of the stewards it names. Once the proof has verified, every target counts against
+  the per-principal action budget, also one that is not found and also when the budget then
+  refuses the list.
+- **Refused whole.** A tenant that needs a crossing, a list over the limit, a proof that does not
+  verify and a list with no steward the caller may act on refuse the request, and no removal is
+  recorded.
+- **Otherwise each steward has its own result.** The nonce is claimed as for one steward. After
+  that the controller works through the list for up to 5 minutes, also when the caller closes the
+  connection. A steward it did not get to by then has the error `INTERNAL_ERROR`.
+
+Response `202`: `{"data": {"results": [{"steward_id": "...", "removal": <removal>}, {"steward_id": "...", "error": {"code": "...", "message": "..."}}]}}`,
+in the order of `targets`. A result has `removal` or `error`. The `error` codes are
+`STEWARD_NOT_FOUND`, `STEWARD_RETIRED`, `REMOVAL_CONFLICT`, `INTERNAL_ERROR` and
+`REMOVAL_RETIRE_FAILED`, with the meaning they have above.
+
+The whole request is refused with these answers, which mean what they mean above:
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 400 | the codes above | Malformed request; `INVALID_TARGETS` also for an empty list and a steward named twice |
+| 400 | `BLAST_RADIUS_EXCEEDED` | The list is longer than the limit |
+| 401 | | As above |
+| 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this list |
+| 404 | `STEWARD_NOT_FOUND` | The list holds no steward the caller may act on |
+| 409 | `REMOVAL_SIGNATURE_NONCE_USED` | As above |
+| 429 | `ACTION_BUDGET_EXCEEDED` | The list and what was counted before it in the same one minute window are over the limit |
+| 503 | `SERVICE_UNAVAILABLE` | As above |
 
 #### The `removal` object
 
@@ -1944,7 +1990,8 @@ Response `202`: `{"data": {"run_id": "..."}}`
 
 The action budget is counted per principal in the cluster-visible rate counter store (a
 node-local counter when none is wired) and only for requests that pass verification; a refused
-request queues nothing. A queued action that is not delivered within 2 minutes ends `expired`.
+request queues nothing. A [removal from many stewards](#post-apiv1stewardsremovals) counts once
+for each steward it names. A queued action that is not delivered within 2 minutes ends `expired`.
 
 #### Run fields for actions
 
@@ -5183,20 +5230,39 @@ parameter the engine gives every error workflow (`original_execution_id`,
 `original_workflow`, `error_message`, `error_details`) is refused the same way, so the
 failed run's identity and error text never become a run input.
 
-**Audit:** every fire is recorded in `last_fire` and audited as `trigger.fire` under the
-trigger's tenant: a started fire as a success naming `trigger_id`, `owner`, `runs_as` (`owner` or `grant`),
-`workflow_name`, `workflow_version`, `targets`, `dropped`, `failed_targets`,
-`execution_ids` and `fanout_id`; a refused one as denied with `reason`, and
-`stopped: true` when it stopped the trigger. Each target tenant other than the trigger's
-gets its own `trigger.fire` naming only `trigger_id`, the trigger's tenant,
-`workflow_name`, `workflow_version`, `fanout_id`, that tenant's own `execution_id` and
-`outcome` (`failed` with `reason` for a failed start), and nothing about any other tenant.
-These copies also carry the trigger's name as their resource name and the owner as the
-acting user; the name is free text its owner writes, so do not put another client's name in
-the name of a trigger that runs across clients.
-Each dropped tenant also gets a denied `trigger.fire` under the trigger's tenant only, naming
-`tenant` and `reason`; nothing is filed under a tenant that was dropped. Runs missed while a
-trigger did not fire are never replayed.
+**Audit:** every fire is audited as `trigger.fire`: in full under the trigger's tenant, and as
+a copy under each other tenant it affects, whether it started, was refused or stopped the trigger.
+Nothing is written for a trigger that no longer exists, or for a due time of a schedule that
+`error_handling` has already stopped. A record that cannot be written is logged and does not change
+what started or stopped.
+
+| Under | Record |
+|---|---|
+| the trigger's tenant | One record of the fire: `trigger_id`, `owner`, `runs_as` (`owner` or `grant`), `workflow_name`, `workflow_version`, `outcome`, `targets`, `dropped`, `failed_targets`, `execution_ids` and, for a fan-out, `fanout_id`. A started fire is a success. One that was refused or started no run is denied with `reason`. A refused one names the other tenants it affects in `affected_tenants` |
+| the trigger's tenant | For each dropped tenant, one denied record with `tenant` and `reason` |
+| each target tenant | That tenant's own run: `outcome` `started` with `execution_id`, or `failed` with `reason` |
+| each dropped tenant | Denied, `outcome` `refused`, with the `reason` it was dropped for |
+| each other tenant a refused fire affects | Denied, `outcome` `refused`, with the `reason` the tenant was dropped for, if `dropped` names it, else that of the refusal |
+
+A refused fire affects every tenant a `tenants` scope names, or for `clients` every direct child
+tenant at that moment, suspended ones included. A refused fire for an event mapped to one tenant
+affects only that tenant, if the scope covers it; when it stops the trigger it affects all of them.
+A tenant that got no run and was deleted or moved out of the subtree of the trigger's tenant gets no
+copy. When the affected tenants cannot all be read, the record under the trigger's tenant has
+`affected_incomplete: true`, and only the tenants that were read get their copy; when the clients of
+a `clients` scope cannot be listed, a refused fire has none.
+
+A fire that stopped the trigger has `stopped: true` in the record and in each copy. One that made
+`error_handling` stop the schedule has `schedule_stopped: true` there.
+
+A copy names the trigger (`trigger_id`), its tenant (`trigger_tenant`), `workflow_name`,
+`workflow_version`, and `fanout_id` and `grant_id` when there is one. Of the tenants the trigger runs
+in it names none but its own. It carries the trigger's name as its resource name and the owner, or
+for a grant fire the grant, as the acting user (`system` for a trigger with no owner). A run now has `run_now: true` in the copies; who
+asked for it is only in the record under the trigger's tenant (`run_now_by`). The names of the
+trigger and of its workflow are free text, so do not put a client's name in them when the trigger
+runs across clients. Runs missed while a trigger did not fire are never
+replayed.
 
 Each set-up action (`trigger.create`, `trigger.update`, `trigger.claim`, `trigger.enable`,
 `trigger.disable`, `trigger.revoke`, `trigger.delete`) is audited in full under the trigger's

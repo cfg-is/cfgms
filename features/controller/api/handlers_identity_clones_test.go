@@ -97,6 +97,10 @@ func (e *cloneEnv) issueClientCerts(t *testing.T, stewardID string, n int) []str
 	t.Helper()
 	serials := make([]string, 0, n)
 	for i := 0; i < n; i++ {
+		// The newest certificate is found by its time, and two can get the same one from
+		// a clock that moves in ticks.
+		start := time.Now()
+		require.Eventually(t, func() bool { return time.Now().Round(0).After(start.Round(0)) }, 30*time.Second, time.Millisecond)
 		c := issueTestClientCert(t, e.certMgr, &cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
 		serials = append(serials, c.SerialNumber)
 	}

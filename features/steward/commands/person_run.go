@@ -139,7 +139,8 @@ func libraryRunContentOf(cmd *cpTypes.Command) ([]byte, error) {
 	scriptID, _ := cmd.Params["script_id"].(string)
 	shell := stringParam(cmd, "shell")
 	switch shell {
-	case operatorpayload.ActionShell, operatorpayload.TerminalShell, operatorpayload.WorkflowShell, operatorpayload.LibraryRunShell:
+	case operatorpayload.ActionShell, operatorpayload.TerminalShell, operatorpayload.WorkflowShell, operatorpayload.LibraryRunShell,
+		operatorpayload.TableOpeningShell:
 		return nil, fmt.Errorf("%w: shell %q is not a script shell", ErrUnauthenticatedCommand, shell)
 	}
 	content, err := base64.StdEncoding.DecodeString(stringParam(cmd, "script_content"))

@@ -39,6 +39,16 @@ func (f *triggerSetupFixture) newGrant(t *testing.T, tenantID string, expires *t
 	return g.ID
 }
 
+// expireGrant stores grant grantID of tenantID with an expiry that has passed.
+func (f *triggerSetupFixture) expireGrant(t *testing.T, tenantID, grantID string) {
+	t.Helper()
+	g, err := f.grants.Get(context.Background(), tenantID, grantID)
+	require.NoError(t, err)
+	past := time.Now().Add(-time.Minute)
+	g.ExpiresAt = &past
+	require.NoError(t, f.grants.writeGrant(context.Background(), g))
+}
+
 // TestTriggerGrant_SetupMatrix: who may bind a trigger to which grant; every unusable
 // grant gets the same answer.
 func TestTriggerGrant_SetupMatrix(t *testing.T) {
@@ -438,11 +448,7 @@ func newGrantFireFixture(t *testing.T, version *workflow.VersionedWorkflow) (*tr
 func TestTriggerGrantFire_GrantStates(t *testing.T) {
 	t.Run("expired grant stops", func(t *testing.T) {
 		f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
-		g, err := f.grants.Get(context.Background(), tsMSPA, grantID)
-		require.NoError(t, err)
-		past := time.Now().Add(-time.Minute)
-		g.ExpiresAt = &past
-		require.NoError(t, f.grants.writeGrant(context.Background(), g))
+		f.expireGrant(t, tsMSPA, grantID)
 		reason, got := f.fireScoped(t, alice, "g", nil)
 		assert.Equal(t, trigger.FireReasonGrantExpired, reason)
 		require.NotNil(t, got.Stopped)

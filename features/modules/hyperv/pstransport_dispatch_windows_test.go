@@ -875,13 +875,15 @@ func TestPSHost_AttachReplacesTheDriveOfAnEarlierTry(t *testing.T) {
 $script:drives | ForEach-Object { Write-Output ($_.VMName + '|' + $_.Path) }`, nil)
 	}
 	kept := []string{`web-01|C:\VMs\web-01.vhdx`, `web-02|C:\VMs\other.vhdx`}
-	for _, attach := range []string{
-		`Cfgms-AttachSeedDisk -Name 'web-01' -SeedPath 'C:\VMs\seed [1].vhdx'`,
-		`Cfgms-AttachDVD -Name 'web-01' -ISOPath 'C:\VMs\seed [1].vhdx'`,
-	} {
-		out, err := run(attach + "\n" + attach)
-		require.NoError(t, err, attach)
-		assert.Equal(t, append(slices.Clone(kept), `web-01|C:\VMs\seed [1].vhdx`), strings.Split(strings.ReplaceAll(strings.TrimSpace(out), "\r", ""), "\n"))
+	for _, path := range []string{`C:\VMs\seed [1].vhdx`, `C:/VMs\\seed [1].vhdx`} { // the same file
+		for _, attach := range []string{
+			`Cfgms-AttachSeedDisk -Name 'web-01' -SeedPath '` + path + `'`,
+			`Cfgms-AttachDVD -Name 'web-01' -ISOPath '` + path + `'`,
+		} {
+			out, err := run(attach + "\n" + attach)
+			require.NoError(t, err, attach)
+			assert.Equal(t, append(slices.Clone(kept), `web-01|`+path), strings.Split(strings.ReplaceAll(strings.TrimSpace(out), "\r", ""), "\n"))
+		}
 	}
 	_, err := run(`Cfgms-AttachSeedDisk -Name 'web-01' -SeedPath 'C:\VMs\other.vhdx'`)
 	require.Error(t, err)

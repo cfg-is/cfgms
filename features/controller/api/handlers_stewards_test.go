@@ -2619,7 +2619,7 @@ func TestGetStewardLogs_RollupByCorrelationID(t *testing.T) {
 	server.SetStewardEventLoggingManager(mgr)
 
 	corrID := "corr-abc-123"
-	t0 := time.Now()
+	t0 := time.Now().Add(-time.Minute) // the route returns no entry with a later time than its own
 	t1 := t0.Add(time.Millisecond)
 	writeTestStewardEventAt(t, mgr, stewardID, "INFO", "monitor fired", corrID, t0)
 	writeTestStewardEventAt(t, mgr, stewardID, "INFO", "convergence complete", corrID, t1)

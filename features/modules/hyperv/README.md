@@ -516,11 +516,11 @@ existing-but-unhealthy real VM ────────────────�
 | `failed` | The install exceeded `completion.timeout`, or a host-side provisioning step failed. |
 | `degraded` | An existing real VM is unhealthy; the module surfaces this and takes no destructive action. |
 
-When a step between the create of the VM and its first start fails, or the start itself,
-later cycles repeat these steps on the same VM, with new seed media. `source.retry_max` is
-the number of tries in all, the first one included (3 when not set). After the last one the
-VM stays off and the resource reports the last error. With `on_existing: recreate` each
-cycle makes the VM again instead.
+When the VM is made, but its seed or install media or its first start fails, later cycles
+repeat these steps on the same VM, with new seed media. `source.retry_max` is the number of
+tries in all, the first one included (3 when not set; 0 also means one try). After the last
+one the VM stays off and the resource reports the last error. With `on_existing: recreate`
+each cycle makes the VM again instead.
 
 **`ready` is determined controller-side.** The `hyperv` module runs on the
 *host's* steward, which cannot see the controller's registry. The host-side module
