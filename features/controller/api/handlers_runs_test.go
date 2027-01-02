@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/x509"
-	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -133,15 +132,7 @@ func (q *staticRunFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, err
 // newTestRunManager creates a run.Manager backed by an in-memory SQLite database.
 func newTestRunManager(t *testing.T) *controllerrun.Manager {
 	t.Helper()
-
-	db, err := sql.Open("sqlite", ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-
-	store := controllerrun.NewRunStoreSQL(db)
-	require.NoError(t, store.Init(context.Background()))
-
-	return controllerrun.NewManager(store, nil)
+	return controllerrun.NewManager(newTestRunStore(t), nil)
 }
 
 // newTestRunQueue creates a real ExecutionQueue backed by an in-memory store.

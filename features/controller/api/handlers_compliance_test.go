@@ -41,15 +41,7 @@ func setupComplianceTestServer(t *testing.T) (*Server, *egsqlite.SQLiteEntityGra
 // attachComplianceProvider gives server the DataProvider of setupComplianceTestServer.
 func attachComplianceProvider(t *testing.T, server *Server) *egsqlite.SQLiteEntityGraphProvider {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "eg.db")
-	egProvider, err := egsqlite.NewSQLiteEntityGraphProvider(path)
-	require.NoError(t, err, "failed to create test entity graph provider")
-	t.Cleanup(func() {
-		if err := egProvider.Close(); err != nil {
-			t.Logf("entity graph provider Close() failed: %v", err)
-		}
-	})
-
+	egProvider := newTestEntityGraphProvider(t)
 	dp := reportsprovider.New(egProvider, logging.NewNoopLogger())
 	server.SetDataProvider(dp)
 	return egProvider
@@ -924,7 +916,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	wantList := []ResourceNotAppliedResponse{{Resource: runResource, Module: "file", Reason: runReason}}
 
 	t.Run("a failed resource is not compliant and is named", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 		reportRun(t, store, "ERROR", failedOutcome(), appliedOutcome())
 
@@ -934,7 +926,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("a failed required module without a resource is named", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 		service.RecordStewardRun(context.Background(), store, logging.NewNoopLogger(), &controlplaneTypes.Event{
 			Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", Timestamp: time.Now(),
@@ -948,7 +940,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("a later clean run clears it", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 		reportRun(t, store, "ERROR", failedOutcome())
 		assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
@@ -961,7 +953,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("critical drift stays critical with a clean and a failed run", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, egp := runComplianceServer(t, store)
 		storeDNAPair(t, egp, "s-run", "security:firewall_rules", "on", "off")
 
@@ -987,7 +979,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("a decommissioned device leaves the totals and the device list", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 		require.NoError(t, store.RegisterSteward(context.Background(), &business.StewardRecord{
 			ID: "s-stays", TenantID: "tenant-a", Status: business.StewardStatusActive,
@@ -1019,7 +1011,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("a hidden and a quarantined device stay in the totals and the device list", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 		reportRun(t, store, "ERROR", failedOutcome())
 		assertCounted := func() {
@@ -1039,7 +1031,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("another tenant sees nothing of the run", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 		reportRun(t, store, "ERROR", failedOutcome())
 		assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
@@ -1068,7 +1060,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("the new tenant of a moved steward reads no detail of the run", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 		reportRun(t, store, "ERROR", failedOutcome())
 		require.NoError(t, store.UpdateStewardTenant(context.Background(), "s-run", "tenant-a", "tenant-b"))
@@ -1109,7 +1101,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("a report that does not state its configuration gives only the number", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 		service.RecordStewardRun(context.Background(), store, logging.NewNoopLogger(), &controlplaneTypes.Event{
 			Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", TenantID: "tenant-a", Timestamp: time.Now(),
@@ -1122,7 +1114,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("a node that never served the steward gives the same answers", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := setupComplianceTestServer(t)
 		server.stewardStore = store
 		server.controllerService.SetStewardStore(store)
@@ -1152,7 +1144,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("no report keeps the drift verdict", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 
 		report := assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "compliant", "info")
@@ -1160,12 +1152,12 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("a steward without a durable record keeps the drift verdict", func(t *testing.T) {
-		server, _ := runComplianceServer(t, openRunStore(t, filepath.Join(t.TempDir(), "stewards.db")))
+		server, _ := runComplianceServer(t, openRunStore(t, memoryDatabase))
 		assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "compliant", "info")
 	})
 
 	t.Run("a store that fails to read gives 500", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 		require.NoError(t, store.Close())
 
@@ -1179,7 +1171,7 @@ func TestCompliance_LastRun(t *testing.T) {
 	})
 
 	t.Run("status ERROR without outcomes is a warning with an empty list", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 		reportRun(t, store, "ERROR")
 
@@ -1193,7 +1185,7 @@ func TestCompliance_LastRun(t *testing.T) {
 // GET /stewards/{id}/compliance/report would answer, and otherwise the reason alone.
 func TestGetSteward_ComplianceGate(t *testing.T) {
 	failedRunServer := func(t *testing.T) (*Server, business.StewardStore) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := runComplianceServer(t, store)
 		reportRun(t, store, "ERROR", failedOutcome())
 		return server, store
@@ -1220,7 +1212,7 @@ func TestGetSteward_ComplianceGate(t *testing.T) {
 	})
 
 	t.Run("without the permission on a node that never served the steward", func(t *testing.T) {
-		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newRunStore(t, memoryDatabase)
 		server, _ := setupComplianceTestServer(t)
 		server.stewardStore = store
 		server.controllerService.SetStewardStore(store)

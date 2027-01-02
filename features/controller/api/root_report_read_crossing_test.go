@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -75,9 +74,7 @@ func newReportReadFixture(t *testing.T) *reportReadFixture {
 	}})
 
 	logger := logging.NewNoopLogger()
-	egProvider, err := egsqlite.NewSQLiteEntityGraphProvider(filepath.Join(t.TempDir(), "eg.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = egProvider.Close() })
+	egProvider := newTestEntityGraphProvider(t)
 	storeOwnedHost(t, egProvider, f.rootSteward, testRootTenantID)
 	storeOwnedHost(t, egProvider, f.clientSteward, reportReadClient)
 

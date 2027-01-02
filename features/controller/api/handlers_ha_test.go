@@ -15,7 +15,7 @@ import (
 
 	"github.com/cfgis/cfgms/pkg/ha"
 	"github.com/cfgis/cfgms/pkg/logging"
-	"github.com/cfgis/cfgms/pkg/testing/storage"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // newLeaseLeaderHAManager returns a real, started ClusterMode *ha.Manager wired to
@@ -26,9 +26,7 @@ import (
 func newLeaseLeaderHAManager(t *testing.T) *ha.Manager {
 	t.Helper()
 
-	sm, err := storage.CreateTestStorageManager()
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, sm.Close()) })
+	sm := pkgtesting.SetupTestStorage(t)
 
 	cfg := ha.DefaultConfig()
 	cfg.Mode = ha.ClusterMode

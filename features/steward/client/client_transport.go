@@ -2620,7 +2620,7 @@ func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, ver
 	c.applyConfigSettings(executor, goConfig)
 
 	// Marshal to YAML for executor.
-	configYAML, err := yaml.Marshal(goConfig)
+	configYAML, err := modules.MarshalConfigYAML(goConfig)
 	if err != nil {
 		c.logger.Error("Failed to marshal config to YAML",
 			"command_id", logging.SanitizeLogValue(commandID),
@@ -2695,7 +2695,8 @@ func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, ver
 // report-only during the apply gets no monitors: EnterReportOnly stopped them.
 //
 // configYAML is what ApplyConfiguration got, so the run that a monitor event
-// starts passes a module the same values and types as the normal run.
+// starts passes a module the same values and types as the normal run. When it
+// cannot be read, the monitors are stopped and none start.
 func (c *TransportClient) restartMonitors(ctx context.Context, executor *execution.Executor, configYAML []byte) {
 	if c.reportOnly.Load() {
 		return
@@ -2703,6 +2704,7 @@ func (c *TransportClient) restartMonitors(ctx context.Context, executor *executi
 	var cfg stewardconfig.StewardConfig
 	if err := yaml.Unmarshal(configYAML, &cfg); err != nil {
 		c.logger.Warn("Failed to read the config for the module monitors", "error", logging.SanitizeLogValue(err.Error()))
+		executor.StopMonitors()
 		return
 	}
 	if err := executor.StartMonitors(ctx, cfg.Resources); err != nil {

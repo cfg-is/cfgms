@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -28,7 +27,6 @@ import (
 	reportstemplates "github.com/cfgis/cfgms/features/reports/templates"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
-	egsqlite "github.com/cfgis/cfgms/pkg/entitygraph/providers/sqlite"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
@@ -118,9 +116,7 @@ func (e *relayScopeEnv) wireLikeProduction(t *testing.T) {
 	}
 	srv.SetRegistry(reg)
 
-	eg, err := egsqlite.NewSQLiteEntityGraphProvider(filepath.Join(t.TempDir(), "eg.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = eg.Close() })
+	eg := newTestEntityGraphProvider(t)
 	exporter := reportsexporters.New(logger)
 	engine := reportsengine.New(reportsprovider.New(eg, logger), reportstemplates.New(logger),
 		exporter, reportscache.NewMemoryCache(), logger)

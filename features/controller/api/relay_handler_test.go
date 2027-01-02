@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -112,13 +111,7 @@ func (c *recordingControlPlane) SentCommands() []*cpTypes.SignedCommand {
 // newRelayRunManager creates an in-memory RunStore backed manager for relay handler tests.
 func newRelayRunManager(t *testing.T) *controllerrun.Manager {
 	t.Helper()
-	db, err := sql.Open("sqlite", ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-
-	store := controllerrun.NewRunStoreSQL(db)
-	require.NoError(t, store.Init(context.Background()))
-	return controllerrun.NewManager(store, nil)
+	return controllerrun.NewManager(newTestRunStore(t), nil)
 }
 
 // relayRuleServer is a bare Server whose run permission rule reads the built-in
@@ -524,12 +517,7 @@ func TestRelayHandler_IgnoresNonRelayEvents(t *testing.T) {
 // TestRunStore_GrantLifecycle is a RunStore-level test for the grant management
 // methods added in Issue #1675.
 func TestRunStore_GrantLifecycle(t *testing.T) {
-	db, err := sql.Open("sqlite", ":memory:")
-	require.NoError(t, err)
-	defer func() { _ = db.Close() }()
-
-	store := controllerrun.NewRunStoreSQL(db)
-	require.NoError(t, store.Init(context.Background()))
+	store := newTestRunStore(t)
 
 	// Create grant.
 	require.NoError(t, store.CreateExecutionGrant("dev-1", "tenant-1", "exec-1", []string{"runs:read"}, time.Hour, business.RunOrigin{}))
@@ -556,17 +544,12 @@ func TestRunStore_GrantLifecycle(t *testing.T) {
 
 // TestRunStore_GrantExpiry verifies that expired grants return ErrGrantNotFound.
 func TestRunStore_GrantExpiry(t *testing.T) {
-	db, err := sql.Open("sqlite", ":memory:")
-	require.NoError(t, err)
-	defer func() { _ = db.Close() }()
-
-	store := controllerrun.NewRunStoreSQL(db)
-	require.NoError(t, store.Init(context.Background()))
+	store := newTestRunStore(t)
 
 	require.NoError(t, store.CreateExecutionGrant("dev-1", "tenant-1", "exec-exp", []string{"runs:read"}, time.Nanosecond, business.RunOrigin{}))
 	time.Sleep(10 * time.Millisecond)
 
-	_, err = store.LookupGrant("dev-1", "exec-exp")
+	_, err := store.LookupGrant("dev-1", "exec-exp")
 	assert.ErrorIs(t, err, controllerrun.ErrGrantNotFound)
 }
 

@@ -32,7 +32,6 @@ import (
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
-	"github.com/cfgis/cfgms/pkg/testing/storage"
 	"github.com/cfgis/cfgms/pkg/testutil/webauthntest"
 )
 
@@ -45,9 +44,7 @@ type clusterFixture struct {
 
 func newClusterFixture(t *testing.T) *clusterFixture {
 	t.Helper()
-	sm, err := storage.CreateTestStorageManager()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	sm := pkgtesting.SetupTestStorage(t)
 	nonces := sm.GetNonceStore()
 	require.NotNil(t, nonces, "test storage must provide a real NonceStore")
 	return &clusterFixture{

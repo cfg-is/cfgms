@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +18,6 @@ import (
 	reportsprovider "github.com/cfgis/cfgms/features/reports/provider"
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
-	egsqlite "github.com/cfgis/cfgms/pkg/entitygraph/providers/sqlite"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -79,9 +77,7 @@ func newStewardReadFixture(t *testing.T) *stewardReadFixture {
 	}})
 
 	// Backing services the by-ID reads need before they reach the tenant decision.
-	egProvider, err := egsqlite.NewSQLiteEntityGraphProvider(filepath.Join(t.TempDir(), "eg.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = egProvider.Close() })
+	egProvider := newTestEntityGraphProvider(t)
 	server.SetDataProvider(reportsprovider.New(egProvider, logging.NewNoopLogger()))
 	server.SetCommandStore(pkgtesting.SetupTestStorage(t).GetCommandStore())
 

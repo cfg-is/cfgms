@@ -1304,6 +1304,8 @@ func (m *hypervModule) setVM(ctx context.Context, resourceID string, config modu
 		return modules.ErrNotImplemented
 	}
 	vmName := parts[1]
+	unlock := m.setVMLocks.lock(vmName)
+	defer unlock()
 
 	configMap := config.AsMap()
 	m.recordAuthoredVMState(vmName, configMap)
@@ -1330,11 +1332,7 @@ func (m *hypervModule) setVM(ctx context.Context, resourceID string, config modu
 	// key on whether the VM exists on THIS node. A clustered role hosted on another
 	// member must read "absent" here so the existence gate fires (getVMLocal, not
 	// the cluster-wide getVM which would report the owner's VM as present).
-	current, vmExists, err := m.observeLocalVM(ctx, vmName)
-	if err != nil {
-		return err
-	}
-	current, vmExists, err = m.renameIfOldNameDeclared(ctx, cfg, vmName, current, vmExists)
+	current, vmExists, err := m.observeDeclaredVM(ctx, cfg, vmName)
 	if err != nil {
 		return err
 	}
@@ -1372,19 +1370,25 @@ func (m *hypervModule) setVM(ctx context.Context, resourceID string, config modu
 	if cfg.Source != nil {
 		return m.applySourceGated(ctx, vmName, hostName, cfg, &currentVM, vmExists, state)
 	}
-
-	if vmExists {
-		if err := m.applyVMState(ctx, vmName, hostName, cfg, &currentVM, state); err != nil {
-			return err
-		}
-		// Converge the checkpoint set to the declared policy (#2627). No-op when
-		// CheckpointPolicy is nil (observe-only). Runs after the power/resource
-		// reconcile so it operates on the settled VM.
-		return m.reconcileCheckpoints(ctx, hostName, cfg.CheckpointPolicy)
+	if !vmExists {
+		// VM does not exist — create it (plain lifecycle, no source block).
+		return m.createPlainVM(ctx, vmName, hostName, cfg, state)
 	}
+	return m.applyPlainVM(ctx, vmName, hostName, cfg, &currentVM, state)
+}
 
-	// VM does not exist — create it (plain lifecycle, no source block).
-	return m.createPlainVM(ctx, vmName, hostName, cfg, state)
+// applyPlainVM converges an existing VM with no source block.
+func (m *hypervModule) applyPlainVM(ctx context.Context, vmName, hostName string, cfg, currentVM *VMConfig, state string) error {
+	if err := m.releaseDiskClaim(ctx, cfg, vmName, currentVM.VHDPath); err != nil {
+		return err
+	}
+	if err := m.applyVMState(ctx, vmName, hostName, cfg, currentVM, state); err != nil {
+		return err
+	}
+	// Converge the checkpoint set to the declared policy (#2627). No-op when
+	// CheckpointPolicy is nil (observe-only). Runs after the power/resource
+	// reconcile so it operates on the settled VM.
+	return m.reconcileCheckpoints(ctx, hostName, cfg.CheckpointPolicy)
 }
 
 // recordAuthoredVMState records the authored per-VM state getVM echoes back.
@@ -1455,16 +1459,26 @@ func (m *hypervModule) deleteVMFlow(ctx context.Context, vmName string) error {
 	m.deleteSeedMediaForVM(ctx, vmName, vhdPath)
 	// Delete the provisioning record so a subsequent source: declaration
 	// provisions cleanly without hitting the surface-and-wait wedge.
-	// Mirrors the on_existing: recreate path in applySourceGated. Route via
-	// storeFor(cur) so an ha_role+CSV VM's record is deleted from the CSV
-	// store it was written to; cur may be nil (already absent) → host-local.
-	if err := m.storeFor(cur).DeleteProvision(ctx, vmName); err != nil && !errors.Is(err, ErrProvisionNotFound) {
+	if err := m.deleteProvisionRecords(ctx, vmName, cur); err != nil {
 		return err
 	}
 	// Delete any storage-move record (#2411) so a later same-named VM
 	// starts clean rather than inheriting an in-flight/failed move.
 	if err := m.moveStore().DeleteMove(ctx, vmName); err != nil && !errors.Is(err, ErrMoveNotFound) {
 		return err
+	}
+	return nil
+}
+
+// deleteProvisionRecords deletes the provisioning record of a removed VM. It routes
+// via storeFor(cur) so an ha_role+CSV VM's record is deleted from the CSV store; cur
+// may be nil (already absent) → host-local. The host-local store is cleared as well:
+// it has the record of a VM that got its cluster role from somebody else.
+func (m *hypervModule) deleteProvisionRecords(ctx context.Context, vmName string, cur *VMConfig) error {
+	for _, store := range []ProvisionStore{m.storeFor(cur), m.storeFor(nil)} {
+		if err := store.DeleteProvision(ctx, vmName); err != nil && !errors.Is(err, ErrProvisionNotFound) {
+			return err
+		}
 	}
 	return nil
 }
@@ -1578,6 +1592,21 @@ func (m *hypervModule) observeLocalVM(ctx context.Context, vmName string) (*VMCo
 	return current, current.State != "absent", nil
 }
 
+// observeDeclaredVM reads the VM that cfg declares on this host, after the steps that
+// have to come before any decision about it: the rename from old_name, and the
+// provisioning record to the place where cfg makes the module look for it.
+func (m *hypervModule) observeDeclaredVM(ctx context.Context, cfg *VMConfig, vmName string) (*VMConfig, bool, error) {
+	current, vmExists, err := m.observeLocalVM(ctx, vmName)
+	if err != nil {
+		return nil, false, err
+	}
+	current, vmExists, err = m.renameIfOldNameDeclared(ctx, cfg, vmName, current, vmExists)
+	if err != nil || !vmExists {
+		return current, false, err
+	}
+	return current, true, m.followHARole(ctx, vmName, cfg, current)
+}
+
 // renameIfOldNameDeclared performs the declarative in-place rename (#2776): the
 // desired VM `name` is absent but an `old_name` is declared. If a VM by that
 // old_name exists on this host, rename it (module keys VMs by name, so a bare
@@ -1667,7 +1696,10 @@ func (m *hypervModule) gateHARoleCreate(ctx context.Context, vmName string, cfg,
 // clustered role when ha_role is declared, powers it on if requested and writes
 // it through to the cache.
 func (m *hypervModule) createPlainVM(ctx context.Context, vmName, hostName string, cfg *VMConfig, state string) error {
-	if err := m.createVM(ctx, vmName, hostName, cfg); err != nil {
+	if err := m.createVM(ctx, vmName, hostName, cfg, nil); err != nil {
+		return err
+	}
+	if err := m.releaseDiskClaim(ctx, cfg, vmName, cfg.VHDPath); err != nil {
 		return err
 	}
 
@@ -1749,7 +1781,9 @@ func (m *hypervModule) demoteClusteredRole(ctx context.Context, cfg *VMConfig, c
 //
 //	VM absent + own incomplete record  → surface-and-wait (no New-VM, no retry).
 //	VM absent + no in-progress record  → createVM + provisionVM (normal create).
-//	VM exists + on_existing==recreate  → removeVM, reset record, then provision.
+//	VM exists + on_existing==recreate  → check the disk paths, removeVM, then
+//	                                     create with a new record for the attempt,
+//	                                     which replaces the old one.
 //	VM exists + broken state           → degraded record; never destroyed.
 //	VM exists + healthy                → source inert; finalize + plain lifecycle.
 func (m *hypervModule) applySourceGated(ctx context.Context, vmName, hostName string, cfg *VMConfig, currentVM *VMConfig, vmExists bool, state string) error {
@@ -1800,14 +1834,25 @@ func (m *hypervModule) applySourceAbsentVM(ctx context.Context, vmName, hostName
 		return nil
 	}
 	// No in-progress record → normal create-from-source path.
-	return m.createAndProvisionVM(ctx, vmName, hostName, cfg)
+	plan, err := m.planDiskFiles(ctx, cfg, vmName, nil)
+	if err != nil {
+		return err
+	}
+	return m.createAndProvisionVM(ctx, vmName, hostName, cfg, plan)
 }
 
 // createAndProvisionVM creates the VM, provisions it from source and writes it
-// through to the cache.
-func (m *hypervModule) createAndProvisionVM(ctx context.Context, vmName, hostName string, cfg *VMConfig) error {
-	if err := m.createVM(ctx, vmName, hostName, cfg); err != nil {
+// through to the cache. plan is the answer of planDiskFiles for this create.
+func (m *hypervModule) createAndProvisionVM(ctx context.Context, vmName, hostName string, cfg *VMConfig, plan *diskPlan) error {
+	record, err := m.beginAttempt(ctx, cfg, vmName, plan)
+	if err != nil {
 		return err
+	}
+	if err := m.createVM(ctx, vmName, hostName, cfg, record); err != nil {
+		return m.failCreate(ctx, cfg, vmName, record, err)
+	}
+	if err := m.storeFor(cfg).SetProvision(ctx, record); err != nil {
+		return m.failProvision(ctx, cfg, vmName, record, fmt.Errorf("hyperv: record the made VM %q: %w", vmName, err))
 	}
 	if err := m.provisionVM(ctx, vmName, hostName, cfg); err != nil {
 		return err
@@ -1821,44 +1866,104 @@ func (m *hypervModule) createAndProvisionVM(ctx context.Context, vmName, hostNam
 }
 
 // applySourceRecreate is the explicit destructive opt-in (on_existing:
-// recreate). Tear the existing VM down, reset any provisioning record so the
-// create path starts clean (absent), then provision from source.
+// recreate). It checks that the create can have its paths, tears the existing VM
+// down, then provisions from source with a new provisioning record.
 func (m *hypervModule) applySourceRecreate(ctx context.Context, vmName, hostName string, cfg *VMConfig, currentVM *VMConfig) error {
-	var recreateBefore map[string]interface{}
-	if currentVM != nil {
-		recreateBefore = map[string]interface{}{
-			"cpu":       currentVM.CPUCount,
-			"memory_mb": currentVM.MemoryMB,
-			"state":     currentVM.State,
+	if err := m.followPendingStorageMove(ctx, vmName, cfg, currentVM); err != nil {
+		return err
+	}
+	plan, err := m.planDiskFiles(ctx, cfg, vmName, currentVM)
+	if err != nil {
+		return err
+	}
+	if err := validateVMMemory(cfg); err != nil {
+		return err // createVM would refuse it too, but only after the VM is gone
+	}
+	if err := m.removeVMForRebuild(ctx, vmName, cfg, currentVM, plan); err != nil {
+		return err
+	}
+	// Clear the answer ISO left by a prior provision before re-provisioning: the
+	// new record counts as fresh for the TTL sweep. Best-effort; runs even when
+	// there is none (idempotent). The seed disk is a virtual disk file, so it goes
+	// with the files of the plan: only when it is this VM's own, and an error stops
+	// the create.
+	//
+	// Use the OBSERVED VHD path (currentVM) for path derivation: when vhd_path
+	// changes alongside on_existing: recreate, the old seed media sits beside the
+	// old disk. Using the desired cfg.VHDPath would miss it and permanently orphan
+	// it, because the sweep only knows the new path (seedDir fallback: when seedDir
+	// is set, vmName alone is sufficient).
+	oldDisk := seedCleanupPath(cfg, currentVM)
+	m.deleteSeedMediaFiles(ctx, vmName, oldDisk, answerISOPath(vmName, oldDisk, m.seedDir))
+	return m.createAndProvisionVM(ctx, vmName, hostName, cfg, plan)
+}
+
+// removeVMForRebuild removes the VM that on_existing: recreate replaces. The
+// record gets its Rebuild mark: when a step fails or the steward stops after
+// settleRebuild and before the new attempt has a record, the next create with
+// on_existing: recreate may still replace the disk.
+func (m *hypervModule) removeVMForRebuild(ctx context.Context, vmName string, cfg, currentVM *VMConfig, plan *diskPlan) error {
+	if err := ctx.Err(); err != nil {
+		return err // no time is left to make the new VM
+	}
+	store, record := m.storeFor(cfg), plan.record
+	record.Rebuild, record.Node = rebuildBegun, m.nodeHostname
+	if err := store.SetProvision(ctx, record); err != nil {
+		return fmt.Errorf("hyperv: record the rebuild of VM %q: %w", vmName, err)
+	}
+	err := m.removeVM(ctx, vmName, map[string]interface{}{
+		"cpu":       currentVM.CPUCount,
+		"memory_mb": currentVM.MemoryMB,
+		"state":     currentVM.State,
+	})
+	return m.settleRebuild(ctx, vmName, cfg, plan, err)
+}
+
+// settleRebuild brings the Rebuild mark up to date after Remove-VM has ended with
+// removeErr, and returns removeErr. Remove-VM can report an error and have removed
+// the VM, so then the host is asked. The mark holds only the creation time of the
+// disk: Hyper-V can still merge the checkpoints of the removed VM into it.
+func (m *hypervModule) settleRebuild(ctx context.Context, vmName string, cfg *VMConfig, plan *diskPlan, removeErr error) error {
+	ctx = context.WithoutCancel(ctx)
+	record, found := plan.record, false
+	if removeErr != nil {
+		var err error
+		if _, found, err = m.readVMState(ctx, vmName); err != nil {
+			return removeErr
 		}
 	}
-	if err := m.removeVM(ctx, vmName, recreateBefore); err != nil {
-		return err
+	if found {
+		record.Rebuild = ""
 	}
-	// Clear any seed media (seed VHDX + answer ISO) left by a prior provision
-	// before re-provisioning. This runs BEFORE the fallible DeleteProvision
-	// below on purpose: a leftover seed VHDX wedges the rebuild at New-VHD
-	// (0x80070050), and once the record is deleted the TTL sweep is blind to
-	// this VM — so a DeleteProvision error must not be able to abort the
-	// recreate before cleanup and permanently orphan the media. Best-effort;
-	// runs even when no media exists (idempotent).
-	//
-	// Use the OBSERVED VHD path (currentVM) for seed path derivation: when
-	// vhd_path changes alongside on_existing: recreate, the old seed media
-	// sits beside the old disk. Using the desired cfg.VHDPath would miss it
-	// and permanently orphan it once DeleteProvision removes the record
-	// (seedDir fallback: when seedDir is set, vmName alone is sufficient).
-	seedCleanupPath := cfg.VHDPath
+	for _, file := range plan.remove {
+		if !found && sameWindowsPath(file.Path, cfg.VHDPath) {
+			record.Rebuild = file.Stamp
+		}
+	}
+	// Best-effort: beginAttempt is next and writes the record again. When that is
+	// not reached, rebuildBegun stays and the disk is refused.
+	_ = m.storeFor(cfg).SetProvision(ctx, record)
+	return removeErr
+}
+
+// noteVMHere brings the record up to date with a VM that is on this host and is
+// not to be recreated: it may have come from another host, and a recreate that
+// stopped before Remove-VM leaves its Rebuild mark.
+func (m *hypervModule) noteVMHere(ctx context.Context, cfg *VMConfig, record *ProvisionRecord) error {
+	if record.Rebuild == "" && (record.Disk == "" || record.Node == m.nodeHostname) {
+		return nil
+	}
+	record.Rebuild, record.Node = "", m.nodeHostname
+	return m.storeFor(cfg).SetProvision(ctx, record)
+}
+
+// seedCleanupPath returns the disk path that the seed media of the VM which a
+// recreate removes lie next to.
+func seedCleanupPath(cfg, currentVM *VMConfig) string {
 	if currentVM != nil && currentVM.VHDPath != "" {
-		seedCleanupPath = currentVM.VHDPath
+		return currentVM.VHDPath
 	}
-	m.deleteSeedMediaForVM(ctx, vmName, seedCleanupPath)
-	// Route via storeFor(cfg): an ha_role+CSV recreate must reset the
-	// cluster-visible record, not a stale host-local one.
-	if err := m.storeFor(cfg).DeleteProvision(ctx, vmName); err != nil && !errors.Is(err, ErrProvisionNotFound) {
-		return err
-	}
-	return m.createAndProvisionVM(ctx, vmName, hostName, cfg)
+	return cfg.VHDPath
 }
 
 // applySourceInert handles an existing VM with on_existing never (or empty).
@@ -1870,6 +1975,13 @@ func (m *hypervModule) applySourceInert(ctx context.Context, vmName, hostName st
 	// store read error here introduces no new failure mode.
 	record, err := m.loadOrInitProvision(ctx, cfg, vmName)
 	if err != nil {
+		return err
+	}
+
+	if err := m.noteVMHere(ctx, cfg, record); err != nil {
+		return err
+	}
+	if err := m.noteObservedStart(ctx, cfg, record, currentVM, currentVM.State != "stopped"); err != nil {
 		return err
 	}
 
@@ -1890,6 +2002,9 @@ func (m *hypervModule) applySourceInert(ctx context.Context, vmName, hostName st
 		logger.Warn("hyperv: VM exists; source is inert (on_existing: never)",
 			"vm_name", logging.SanitizeLogValue(vmName),
 			"observed_state", logging.SanitizeLogValue(currentVM.State))
+	}
+	if err := m.noteObservedStart(ctx, cfg, record, currentVM, state == "running"); err != nil {
+		return err
 	}
 	if err := m.finalizeProvision(ctx, vmName, hostName, cfg); err != nil {
 		return err
@@ -1931,6 +2046,11 @@ func (m *hypervModule) applySourceInert(ctx context.Context, vmName, hostName st
 // is never auto-retried or auto-remediated, matching ADR-009 §2's invariant for
 // that class.
 func (m *hypervModule) handleSeedPhaseFailure(ctx context.Context, vmName, hostName string, cfg *VMConfig, record *ProvisionRecord) error {
+	if record.Disk == "" {
+		// A record of an earlier build claims no seed disk, so an old one stops
+		// every retry. The sweep has to get to it.
+		m.sweepStaleSeedMedia(ctx)
+	}
 	maxRetries := cfg.Source.retryBudget()
 	if !seedPhaseRetryExhausted(record, maxRetries) {
 		// Within budget: the VM already exists on the host (this is the
@@ -1991,14 +2111,23 @@ func (m *hypervModule) renameFromOldName(ctx context.Context, cfg *VMConfig, new
 		return false, nil
 	}
 
+	if err := m.followHARole(ctx, oldName, cfg, old); err != nil {
+		return false, err
+	}
 	if _, err := m.transport.ExecutePS(ctx, psRenameVM,
 		map[string]string{"OldName": oldName, "NewName": newName}); err != nil {
 		return false, fmt.Errorf("rename VM %q -> %q: %w", oldName, newName, err)
 	}
 
 	// Migrate the provisioning record (keyed by VM name) so the renamed VM is not
-	// treated as unprovisioned — which could otherwise trigger a rebuild.
-	m.renameProvisionRecord(ctx, cfg, oldName, newName)
+	// treated as unprovisioned — which could otherwise trigger a rebuild. The
+	// disk keeps its file name and its place, so the record keeps naming it, and
+	// an ha_role record is looked up beside the disk as it is now.
+	recordCfg := *cfg
+	if old.VHDPath != "" {
+		recordCfg.VHDPath = old.VHDPath
+	}
+	m.renameProvisionRecord(ctx, &recordCfg, oldName, newName)
 
 	recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname,
 		"vm-rename", "vm:"+newName, nil,
@@ -2038,15 +2167,11 @@ func (m *hypervModule) renameProvisionRecord(ctx context.Context, cfg *VMConfig,
 // additional desired switch as a separate adapter. Generation defaults to 2
 // when unset (0). It does NOT power the VM on — the caller decides whether to
 // start (plain lifecycle) or hand off to provisionVM (create-from-source).
-func (m *hypervModule) createVM(ctx context.Context, vmName, hostName string, cfg *VMConfig) error {
-	// Reject before any PowerShell dispatch: a memory_mb below Hyper-V's own
-	// minimum (32 MB) — most commonly 0, from a config that omitted memory_mb
-	// entirely — must never reach New-VM as a startup-memory value (Issue
-	// #3876). Unlike Generation, memory_mb has no "0 means accept the
-	// default" convention: a VM genuinely needs an operator-declared amount to
-	// create, so 0 here means missing config, not "use the default".
-	if cfg.MemoryMB < minVMMemoryMB {
-		return ErrInvalidMemoryMB
+// Each file is claimed in record before it is made; record is nil for a VM
+// without a source block.
+func (m *hypervModule) createVM(ctx context.Context, vmName, hostName string, cfg *VMConfig, record *ProvisionRecord) error {
+	if err := validateVMMemory(cfg); err != nil {
+		return err
 	}
 
 	// 0 means "accept the default" — ADR-009 §5 default is Generation 2.
@@ -2073,6 +2198,9 @@ func (m *hypervModule) createVM(ctx context.Context, vmName, hostName string, cf
 	}
 
 	cfgResourceID := "vm:" + vmName
+	if record != nil {
+		record.Disk = cfg.VHDPath
+	}
 	// after captures the non-sensitive scalar desired state for audit; VHD path
 	// and switch names are deliberately omitted (sensitive / not scalar).
 	after := map[string]interface{}{
@@ -2081,39 +2209,26 @@ func (m *hypervModule) createVM(ctx context.Context, vmName, hostName string, cf
 		"state":     "stopped", // New-VM always creates in Off state
 	}
 
-	// cloud-init (Linux VM-from-cloud-image): the boot disk IS the cloud image,
-	// not a freshly-created empty VHD. Prepare it (raw → fixed VHD → dynamic VHDX,
-	// optional resize) and create the VM attaching the EXISTING disk
-	// (New-VM -VHDPath) instead of New-VM -NewVHDPath.
 	if cfg.Source != nil && cfg.Source.isCloudInit() {
-		resizeBytes := int64(cfg.Source.ResizeGB) * gibibyte
-		if _, psErr := m.transport.ExecutePS(ctx, psPrepCloudBootDisk, map[string]string{
-			"ImagePath":   cfg.Source.Image,
-			"VhdPath":     cfg.VHDPath,
-			"ResizeBytes": fmt.Sprintf("%d", resizeBytes),
-		}); psErr != nil {
-			recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname, "Convert-VHD", cfgResourceID, nil, nil, psErr)
-			return fmt.Errorf("hyperv: prepare cloud boot disk for VM %q: %w", vmName, psErr)
+		// cloud-init (Linux VM-from-cloud-image): the boot disk IS the cloud image,
+		// not a freshly-created empty VHD. Prepare it and create the VM attaching
+		// the EXISTING disk (New-VM -VHDPath) instead of New-VM -NewVHDPath.
+		if err := m.makeCloudBootDisk(ctx, vmName, cfg, record); err != nil {
+			return err
 		}
-		recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname, "Convert-VHD", cfgResourceID, nil, nil, nil)
 		_, psErr := m.transport.ExecutePS(ctx, psCreateVMFromDisk, psArgs)
 		recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname, "New-VM", cfgResourceID, nil, after, psErr)
 		if psErr != nil {
 			return fmt.Errorf("hyperv: create VM %q from cloud image: %w", vmName, psErr)
 		}
-		if home != "" {
-			if err := m.execSetVMHome(ctx, cfgResourceID, hostName, home); err != nil {
-				return err
-			}
-		}
-		return m.connectAdditionalNics(ctx, cfgResourceID, vmName, hostName, cfg)
+	} else if err := m.makeDiskFile(ctx, cfg, record, cfg.VHDPath, func() error {
+		_, psErr := m.transport.ExecutePS(ctx, psCreateVM, psArgs)
+		recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname, "New-VM", cfgResourceID, nil, after, psErr)
+		return diskVerbError(vmName, cfg.VHDPath, fmt.Sprintf("hyperv: create VM %q", vmName), psErr)
+	}); err != nil {
+		return err
 	}
-
-	_, psErr := m.transport.ExecutePS(ctx, psCreateVM, psArgs)
-	recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname, "New-VM", cfgResourceID, nil, after, psErr)
-	if psErr != nil {
-		return fmt.Errorf("hyperv: create VM %q: %w", vmName, psErr)
-	}
+	m.noteAttached(ctx, record)
 
 	if home != "" {
 		if err := m.execSetVMHome(ctx, cfgResourceID, hostName, home); err != nil {
@@ -2122,6 +2237,54 @@ func (m *hypervModule) createVM(ctx context.Context, vmName, hostName string, cf
 	}
 
 	return m.connectAdditionalNics(ctx, cfgResourceID, vmName, hostName, cfg)
+}
+
+// validateVMMemory rejects a memory_mb below Hyper-V's own minimum (32 MB) —
+// most commonly 0, from a config that omitted memory_mb entirely — before
+// anything is made: it must never reach New-VM as a startup-memory value
+// (Issue #3876). Unlike Generation, memory_mb has no "0 means accept the
+// default" convention: a VM genuinely needs an operator-declared amount to
+// create, so 0 here means missing config, not "use the default".
+func validateVMMemory(cfg *VMConfig) error {
+	if cfg.MemoryMB < minVMMemoryMB {
+		return ErrInvalidMemoryMB
+	}
+	return nil
+}
+
+// makeCloudBootDisk makes the VM's disk from the cloud image (raw → fixed VHD →
+// dynamic VHDX, optional resize). A raw image goes through a temporary file, which
+// is made in a step of its own: the disk is claimed only when its own make begins.
+func (m *hypervModule) makeCloudBootDisk(ctx context.Context, vmName string, cfg *VMConfig, record *ProvisionRecord) error {
+	done := func(operation, path string, psErr error) error {
+		recordHypervOp(ctx, m.auditMgr, m.tenantID, m.stewardID, m.nodeHostname, operation, "vm:"+vmName, nil, nil, psErr)
+		return diskVerbError(vmName, path, fmt.Sprintf("hyperv: prepare cloud boot disk for VM %q", vmName), psErr)
+	}
+
+	image, temp := cfg.Source.Image, tempDiskPath(cfg)
+	if temp != "" {
+		if err := m.makeDiskFile(ctx, cfg, record, temp, func() error {
+			_, psErr := m.transport.ExecutePS(ctx, psPrepRawImage, map[string]string{"ImagePath": image, "TempPath": temp})
+			return done("Copy-Item", temp, psErr)
+		}); err != nil {
+			return err
+		}
+		image = temp
+	}
+	if err := m.makeDiskFile(ctx, cfg, record, cfg.VHDPath, func() error {
+		_, psErr := m.transport.ExecutePS(ctx, psPrepCloudBootDisk, map[string]string{
+			"ImagePath":   image,
+			"VhdPath":     cfg.VHDPath,
+			"ResizeBytes": fmt.Sprintf("%d", int64(cfg.Source.ResizeGB)*gibibyte),
+		})
+		return done("Convert-VHD", cfg.VHDPath, psErr)
+	}); err != nil {
+		return err
+	}
+	if temp != "" {
+		m.dropTempFile(ctx, vmName, temp, record)
+	}
+	return nil
 }
 
 // connectAdditionalNics connects one extra network adapter for every desired

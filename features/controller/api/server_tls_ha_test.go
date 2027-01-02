@@ -27,7 +27,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/ha"
 	"github.com/cfgis/cfgms/pkg/logging"
-	"github.com/cfgis/cfgms/pkg/testing/storage"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // newClusterModeHAManager creates an ha.Manager in ClusterMode with the given CA cert path
@@ -46,9 +46,7 @@ func newClusterModeHAManager(t *testing.T, caCertPath string, certMgr *cert.Mana
 	existingGoroutines := goleak.IgnoreCurrent()
 	t.Cleanup(func() { goleak.VerifyNone(t, existingGoroutines) })
 
-	sm, err := storage.CreateTestStorageManager()
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, sm.Close()) })
+	sm := pkgtesting.SetupTestStorage(t)
 
 	cfg := ha.DefaultConfig()
 	cfg.Mode = ha.ClusterMode

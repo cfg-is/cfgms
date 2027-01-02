@@ -68,7 +68,7 @@ func newAccessFixture(t *testing.T) *accessFixture {
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
 	a := &accessFixture{triggerFireFixture: f, dbPath: filepath.Join(t.TempDir(), "runs.db"), qstore: script.NewInMemoryQueueStore(),
-		state: newRelayStewardStateOn(t, storageOf(t, f.server).GetStewardStore())}
+		state: newRelayStewardState(t)}
 	cs := f.server.PrivilegeStore()
 	var err error
 	a.library, err = script.NewTenantScriptRepository(cs)

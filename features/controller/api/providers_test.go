@@ -17,6 +17,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/blobstore/filesystem" // register filesystem blob provider for installer tests
 	"github.com/cfgis/cfgms/pkg/storage/providers/database"
@@ -44,12 +45,26 @@ func newTestStewardDurableStore(t *testing.T) (business.StewardStore, string) {
 	return st, root
 }
 
-// newTestSQLiteStewardStore returns a real SQLite StewardStore backed by a file under
-// t.TempDir(). The concrete sqlite import is confined to this allowlisted
-// */providers_test.go path.
+// memoryDatabase names a private in-memory SQLite database. Each store opened with it has
+// a database of its own, on one connection, and the database ends with that store. A
+// commit to it waits for no disk. Use a file where a test opens the database twice.
+const memoryDatabase = "file:cfgms-api-test?mode=memory"
+
+// newTestRunStore returns an initialized SQLite run store on a database of its own.
+func newTestRunStore(t *testing.T) *controllerrun.RunStoreSQL {
+	t.Helper()
+	store, err := controllerrun.NewRunStoreSQLFromDSN(memoryDatabase)
+	require.NoError(t, err, "opening sqlite run store")
+	t.Cleanup(func() { _ = store.Close() })
+	require.NoError(t, store.Init(context.Background()))
+	return store
+}
+
+// newTestSQLiteStewardStore returns a real SQLite StewardStore on a database of its own.
+// The concrete sqlite import is confined to this allowlisted */providers_test.go path.
 func newTestSQLiteStewardStore(t *testing.T) business.StewardStore {
 	t.Helper()
-	return newTestSQLiteStewardStoreAt(t, filepath.Join(t.TempDir(), "stewards.db"))
+	return newTestSQLiteStewardStoreAt(t, memoryDatabase)
 }
 
 // newTestSQLiteStewardStoreAt is newTestSQLiteStewardStore with the database file at path.
@@ -64,15 +79,14 @@ func newTestSQLiteStewardStoreAt(t *testing.T, path string) business.StewardStor
 }
 
 // newTestSQLiteJobAndUpgradeStores returns the SQLite batch job and upgrade stores, each
-// over its own database file.
+// over a database of its own.
 func newTestSQLiteJobAndUpgradeStores(t *testing.T) (business.BatchJobStore, business.UpgradeStore) {
 	t.Helper()
-	dir := t.TempDir()
 	p := sqliteprovider.NewSQLiteProvider("")
-	jobs, err := p.CreateBatchJobStore(map[string]interface{}{"path": filepath.Join(dir, "jobs.db")})
+	jobs, err := p.CreateBatchJobStore(map[string]interface{}{"path": memoryDatabase})
 	require.NoError(t, err, "creating sqlite batch job store")
 	t.Cleanup(func() { _ = jobs.Close() })
-	upgrades, err := p.CreateUpgradeStore(map[string]interface{}{"path": filepath.Join(dir, "upgrades.db")})
+	upgrades, err := p.CreateUpgradeStore(map[string]interface{}{"path": memoryDatabase})
 	require.NoError(t, err, "creating sqlite upgrade store")
 	t.Cleanup(func() { _ = upgrades.Close() })
 	return jobs, upgrades

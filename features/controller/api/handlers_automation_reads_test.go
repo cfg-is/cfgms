@@ -5,12 +5,10 @@ package api
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -62,11 +60,7 @@ func newReadsFixture(t *testing.T) *readsFixture {
 	}
 	f.srv.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: data})
 
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "runs.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	f.runStore = controllerrun.NewRunStoreSQL(db)
-	require.NoError(t, f.runStore.Init(context.Background()))
+	f.runStore = newTestRunStore(t)
 	f.srv.runManager = controllerrun.NewManager(f.runStore, nil)
 	return f
 }

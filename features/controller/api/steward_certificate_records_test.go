@@ -175,6 +175,17 @@ func provisionedSerial(t *testing.T, n signingCertNode, stewardID string) string
 	return resp.Data.SerialNumber
 }
 
+// issuedSerial issues stewardID a certificate on n as a registration does: n signs it over
+// the steward's own key and records it before it is handed out. It is for a test that needs
+// a certificate to act on, and is cheaper than provisionedSerial, where n makes an RSA key.
+func issuedSerial(t *testing.T, n signingCertNode, stewardID string) string {
+	t.Helper()
+	issued := issueTestClientCert(t, n.certMgr, &cert.ClientCertConfig{
+		CommonName: stewardID, Organization: "CFGMS Stewards", ClientID: stewardID, ValidityDays: 365})
+	require.NoError(t, n.server.recordIssuedStewardCertificate(context.Background(), stewardCertificateOf(issued)))
+	return issued.SerialNumber
+}
+
 type stewardIssuePath struct {
 	name  string
 	issue func(*stewardCertCluster, *testing.T, signingCertNode) stewardIssue

@@ -24,6 +24,8 @@ import (
 	proto "github.com/cfgis/cfgms/api/proto/modules"
 	"github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/modules/adapter"
+	"github.com/cfgis/cfgms/features/modules/stdlib/file"
+	"github.com/cfgis/cfgms/features/steward/execution"
 	"github.com/cfgis/cfgms/features/steward/modules/install"
 	"github.com/cfgis/cfgms/features/steward/modules/runtime"
 	"github.com/cfgis/cfgms/pkg/modules/bundle"
@@ -297,4 +299,39 @@ func installEchoBundle(t *testing.T) *bundle.Bundle {
 	b, err := bundle.ReadInstalled(root)
 	require.NoError(t, err)
 	return b
+}
+
+// TestClient_SetAndGet_KeepEveryText verifies, with the real file module behind
+// a real gRPC connection, that a declared content reaches the file as declared
+// and that Get reports it unchanged.
+func TestClient_SetAndGet_KeepEveryText(t *testing.T) {
+	base := t.TempDir()
+	c := adapter.NewClient(startFakeServer(t, adapter.New(file.New(), "file", nil)), "file")
+	for name, content := range map[string]string{
+		"leading-line-break": "\n  first\nsecond\n",
+		"leading-tab":        "\tfirst\nsecond\n",
+		"line-breaks-only":   "\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(base, name)
+			require.NoError(t, c.Set(context.Background(), path, execution.NewConfigState(map[string]interface{}{
+				"state":             "present",
+				"content":           content,
+				"allowed_base_path": base,
+			})))
+			written, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, content, string(written))
+
+			state, err := c.Get(context.Background(), path)
+			require.NoError(t, err)
+			assert.Equal(t, content, state.AsMap()["content"])
+
+			data, err := state.ToYAML()
+			require.NoError(t, err)
+			read := execution.NewConfigState(nil)
+			require.NoError(t, read.FromYAML(data))
+			assert.Equal(t, state.AsMap(), read.AsMap())
+		})
+	}
 }

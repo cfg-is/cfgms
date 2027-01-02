@@ -14,6 +14,7 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"github.com/cfgis/cfgms/features/controller/agentremoval"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -395,6 +396,8 @@ func (s *Server) handleRotateCredentials(w http.ResponseWriter, r *http.Request)
 		s.undoRotation(ctx, w, principal.ID, rotation, revocation, err)
 		return
 	}
+	// Its certificate is revoked, so the device can neither get the command nor report.
+	s.endAgentRemoval(ctx, record.ID, removalEndedRotation, principal.ID)
 	// The status can have changed since, for example through the approval of a refresh.
 	if err := rotation.archive(ctx); err != nil {
 		s.refuseUnfinishedRotation(ctx, w, principal.ID, record, revocation, err)
@@ -711,6 +714,9 @@ func (s *Server) rebindForMove(ctx context.Context, w http.ResponseWriter, actor
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to move identity", "INTERNAL_ERROR")
 		return nil, false
 	}
+	// The rebind ended an open agent removal, which stays ended when the rebind is undone.
+	s.auditRemovalEndedByStore(ctx, record, agentremoval.Person(actorID))
+
 	previous, queuedID := *record, entry.StewardID
 	putRecordBack := func() string {
 		err := s.putIdentityBack(ctx, "move identity", previous)
@@ -1069,6 +1075,7 @@ func (l *linkRun) retireCopy() bool {
 		}
 	}
 	l.s.evictStewardStream(l.lk.copyID, "steward deregistered")
+	l.s.endAgentRemoval(l.ctx, l.lk.copyID, removalEndedCopyRetired, l.actorID)
 	l.step(linkStepRetireCopy, revocation.withAuditDetails(map[string]interface{}{}))
 	return true
 }
@@ -1093,7 +1100,8 @@ func (l *linkRun) deregisterCopy() bool {
 func (l *linkRun) rebindOld() (func() error, bool) {
 	record, entry := l.record, l.entry
 	previous := *record
-	if record.DeviceID != entry.DeviceID || !bytes.Equal(record.IdentityKeyPub, entry.IdentityKeyPub) {
+	changed := record.DeviceID != entry.DeviceID || !bytes.Equal(record.IdentityKeyPub, entry.IdentityKeyPub)
+	if changed {
 		if err := l.s.stewardStore.RebindStewardIdentity(l.ctx, record.ID, entry.DeviceID, entry.IdentityKeyPub, entry.KeyProtectionLevel, entry.KeyAlgorithm); err != nil {
 			status, code := http.StatusInternalServerError, "LINK_STEP_FAILED"
 			if errors.Is(err, business.ErrStewardDeviceIDConflict) {
@@ -1102,9 +1110,15 @@ func (l *linkRun) rebindOld() (func() error, bool) {
 			l.fail(status, code, linkStepRebindOld, err, nil)
 			return nil, false
 		}
+		l.s.auditRemovalEndedByStore(l.ctx, record, agentremoval.Person(l.actorID))
 	}
 	l.step(linkStepRebindOld, map[string]interface{}{"old_device_id": previous.DeviceID, "new_device_id": entry.DeviceID})
-	return func() error { return l.s.putIdentityBack(l.ctx, "link locked copy", previous) }, true
+	return func() error {
+		if !changed {
+			return nil
+		}
+		return l.s.putIdentityBack(l.ctx, "link locked copy", previous)
+	}, true
 }
 
 // approvePending is step (4): point the entry at the old ID and approve it. A

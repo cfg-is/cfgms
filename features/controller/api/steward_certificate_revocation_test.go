@@ -195,7 +195,7 @@ func eachRevocationCaller(t *testing.T, test func(*testing.T, *revocationCluster
 			f := newRevocationCluster(t)
 			caller.prepare(t, f)
 			if caller.companion != "" {
-				f.companion = provisionedSerial(t, f.first, caller.companion)
+				f.companion = issuedSerial(t, f.first, caller.companion)
 			}
 			test(t, f, caller)
 		})
@@ -248,7 +248,7 @@ func rotatingNodes() map[string]func(*revocationCluster) signingCertNode {
 
 func TestStewardRevocation_EveryCallerEndsACertificateOfTheOtherNode(t *testing.T) {
 	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
-		serial := provisionedSerial(t, f.first, caller.subject)
+		serial := issuedSerial(t, f.first, caller.subject)
 
 		rec := caller.call(t, f, f.second)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -351,7 +351,7 @@ func TestStewardRevocation_OvertakenRefreshIsWithheld(t *testing.T) {
 			deviceKey := f.addRefreshSteward(t)
 			current := ""
 			if tt.known {
-				current = provisionedSerial(t, f.second, refreshSteward)
+				current = issuedSerial(t, f.second, refreshSteward)
 				f.first.server.ObserveAcceptedPeer(context.Background(), refreshSteward, current)
 			}
 			store := f.first.failRecords()
@@ -398,7 +398,7 @@ func TestStewardRevocation_RotationDuringAnApproval(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newRevocationCluster(t)
 			deviceKey := f.addRefreshSteward(t)
-			current := provisionedSerial(t, f.second, refreshSteward)
+			current := issuedSerial(t, f.second, refreshSteward)
 			rotated(t, rotateOn(f.second, stewardCertTenant, refreshSteward))
 			pendingID := f.queueRefresh(t, deviceKey)
 			ran := false
@@ -442,7 +442,7 @@ func TestStewardRevocation_OverlappingRotations(t *testing.T) {
 			f := newRevocationCluster(t)
 			addActive(t, f)
 			if tt.known {
-				provisionedSerial(t, f.first, revSubject)
+				issuedSerial(t, f.first, revSubject)
 			}
 			store := f.second.failRecords()
 			store.prefixes = []string{}
@@ -505,7 +505,7 @@ func TestStewardRotation_Steps(t *testing.T) {
 			store.beforeSwap = func() {
 				succeed(t, s.older)
 				require.NoError(t, f.storage.GetStewardStore().UpdateStewardStatus(ctx, revSubject, business.StewardStatusActive))
-				provisionedSerial(t, f.second, revSubject)
+				issuedSerial(t, f.second, revSubject)
 			}
 			require.ErrorIs(t, s.later.giveBack(ctx), errRotationOvertaken)
 		}, business.StewardStatusArchived},
@@ -569,7 +569,7 @@ func TestStewardRotation_EntryNotWritable(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newRevocationCluster(t)
 			addActive(t, f)
-			serial := provisionedSerial(t, f.first, revSubject)
+			serial := issuedSerial(t, f.first, revSubject)
 			tt.fail(f.second.failRecords())
 
 			rec := rotateOn(f.second, cloneTenant, revSubject)
@@ -590,7 +590,7 @@ func TestStewardRotation_NextRefreshNeedsAnApproval(t *testing.T) {
 	rotatedSteward := func(t *testing.T, status business.StewardStatus) (*revocationCluster, ed25519.PrivateKey) {
 		f := newRevocationCluster(t)
 		deviceKey := f.addRefreshSteward(t)
-		provisionedSerial(t, f.second, refreshSteward)
+		issuedSerial(t, f.second, refreshSteward)
 		rotated(t, rotateOn(f.second, stewardCertTenant, refreshSteward))
 		require.NoError(t, f.storage.GetStewardStore().UpdateStewardStatus(context.Background(), refreshSteward, status))
 		return f, deviceKey
@@ -610,7 +610,7 @@ func TestStewardRotation_NextRefreshNeedsAnApproval(t *testing.T) {
 	})
 	t.Run("a certificate issued by an operator takes its place", func(t *testing.T) {
 		f, deviceKey := rotatedSteward(t, business.StewardStatusActive)
-		provisionedSerial(t, f.second, refreshSteward)
+		issuedSerial(t, f.second, refreshSteward)
 		assert.Equal(t, http.StatusOK, refreshWith(t, f.first, deviceKey).Code)
 	})
 	t.Run("entry not readable", func(t *testing.T) {
@@ -628,7 +628,7 @@ func TestStewardRevocation_RotationDuringAnAcceptedRefresh(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newRevocationCluster(t)
 			deviceKey := f.addRefreshSteward(t)
-			current := provisionedSerial(t, f.second, refreshSteward)
+			current := issuedSerial(t, f.second, refreshSteward)
 			store := f.first.failRecords()
 			store.prefixes = []string{}
 			reads := 0
@@ -696,7 +696,7 @@ func TestStewardRevocation_StatusChangesDuringARotation(t *testing.T) {
 		t.Run("changed to "+string(status)+" during the revocation", func(t *testing.T) {
 			f := newRevocationCluster(t)
 			addActive(t, f)
-			serial := provisionedSerial(t, f.first, revSubject)
+			serial := issuedSerial(t, f.first, revSubject)
 			store := f.second.failRecords()
 			store.prefixes = []string{}
 			store.beforeList = func() { set(t, f, status) }
@@ -765,7 +765,7 @@ func TestStewardRevocation_EarlierRevokedCertificateIsListedApart(t *testing.T) 
 	addActive(t, f)
 	earlier := generateClient(t, f.second, revSubject, 1, nil)
 	require.NoError(t, f.second.certMgr.Revoke(earlier))
-	current := provisionedSerial(t, f.first, revSubject)
+	current := issuedSerial(t, f.first, revSubject)
 
 	resp := rotated(t, rotateOn(f.second, cloneTenant, revSubject))
 	assert.Equal(t, []string{current}, resp.RevokedSerials)
@@ -779,7 +779,7 @@ func TestStewardRevocation_SecondRotate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newRevocationCluster(t)
 			addActive(t, f)
-			serial := provisionedSerial(t, f.first, revSubject)
+			serial := issuedSerial(t, f.first, revSubject)
 			rotated(t, rotateOn(f.second, cloneTenant, revSubject))
 
 			rec := rotateOn(pick(f), cloneTenant, revSubject)
@@ -807,7 +807,7 @@ func TestStewardRevocation_StoreFailureIsNeverASuccess(t *testing.T) {
 	for name, fail := range faults {
 		t.Run(name, func(t *testing.T) {
 			eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
-				serial := provisionedSerial(t, f.first, caller.subject)
+				serial := issuedSerial(t, f.first, caller.subject)
 				status := f.record(t, caller.subject).Status
 				fail(f, caller.subject)
 
@@ -866,8 +866,8 @@ func (f *revocationCluster) requireNextActionSucceeds(t *testing.T, caller revoc
 // fails, and the next one succeeds.
 func TestStewardRevocation_UnreadableRecord(t *testing.T) {
 	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
-		older := provisionedSerial(t, f.first, caller.subject)
-		serials := []string{older, provisionedSerial(t, f.first, caller.subject), provisionedSerial(t, f.first, caller.subject)}
+		older := issuedSerial(t, f.first, caller.subject)
+		serials := []string{older, issuedSerial(t, f.first, caller.subject), issuedSerial(t, f.first, caller.subject)}
 		status := f.record(t, caller.subject).Status
 		f.makeUnreadable(t, stewardCertificateSecretType, stewardCertificateRecordPrefix(caller.subject)+older)
 
@@ -887,7 +887,7 @@ func TestStewardRevocation_UnreadableRecord(t *testing.T) {
 // the current certificate again.
 func TestStewardRevocation_UnreadableEntry(t *testing.T) {
 	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
-		serial := provisionedSerial(t, f.first, caller.subject)
+		serial := issuedSerial(t, f.first, caller.subject)
 		status := f.record(t, caller.subject).Status
 		f.entryUnreadable(t, caller.subject)
 
@@ -897,7 +897,7 @@ func TestStewardRevocation_UnreadableEntry(t *testing.T) {
 		assert.Empty(t, entry.serials())
 		assert.True(t, entry.ApprovalRequired)
 
-		renewed := provisionedSerial(t, f.first, caller.subject)
+		renewed := issuedSerial(t, f.first, caller.subject)
 		f.requireNextActionSucceeds(t, caller)
 		f.requireRevocation(t, true, renewed)
 	})
@@ -913,8 +913,8 @@ func (f *revocationCluster) entryUnreadable(t *testing.T, stewardID string) {
 func TestStewardRevocation_RecordWithoutContent(t *testing.T) {
 	f := newRevocationCluster(t)
 	addActive(t, f)
-	older := provisionedSerial(t, f.first, revSubject)
-	current := provisionedSerial(t, f.first, revSubject)
+	older := issuedSerial(t, f.first, revSubject)
+	current := issuedSerial(t, f.first, revSubject)
 	empty := certificateRecordRequest(stewardCertificateSecretType, stewardCertificateRecordPrefix(revSubject)+older, "", map[string]string{})
 	empty.Metadata = nil
 	require.NoError(t, f.first.server.secretStore.StoreSecret(context.Background(), empty))
@@ -944,7 +944,7 @@ func TestStewardRotation_StatusComesFromTheRecordWhenTheEntryHasNone(t *testing.
 func TestStewardRevocation_UnreadableEntryRepeatedAtOnce(t *testing.T) {
 	f := newRevocationCluster(t)
 	addActive(t, f)
-	serial := provisionedSerial(t, f.first, revSubject)
+	serial := issuedSerial(t, f.first, revSubject)
 	f.entryUnreadable(t, revSubject)
 	require.Equal(t, http.StatusInternalServerError, rotateOn(f.second, cloneTenant, revSubject).Code)
 
@@ -960,7 +960,7 @@ func TestStewardRevocation_UnreadableEntryGetsAHigherCount(t *testing.T) {
 	addActive(t, f)
 	ctx := context.Background()
 	for range 2 {
-		provisionedSerial(t, f.first, revSubject)
+		issuedSerial(t, f.first, revSubject)
 		rotated(t, rotateOn(f.second, cloneTenant, revSubject))
 		before := currentOf(t, f.first, revSubject).Rotation
 		f.entryUnreadable(t, revSubject)
@@ -975,14 +975,14 @@ func TestStewardRevocation_UnreadableEntryGetsAHigherCount(t *testing.T) {
 func TestStewardRevocation_UnreadableEntryReplacedMeanwhile(t *testing.T) {
 	f := newRevocationCluster(t)
 	addActive(t, f)
-	provisionedSerial(t, f.first, revSubject)
+	issuedSerial(t, f.first, revSubject)
 	f.entryUnreadable(t, revSubject)
 	store := f.second.failRecords()
 	store.prefixes = []string{}
 	var renewed string
 	store.beforeList = func() {
 		assert.Equal(t, http.StatusInternalServerError, rotateOn(f.first, cloneTenant, revSubject).Code)
-		renewed = provisionedSerial(t, f.first, revSubject)
+		renewed = issuedSerial(t, f.first, revSubject)
 	}
 
 	_, err := f.second.server.revokeStewardCertificates(context.Background(), revSubject)
@@ -998,7 +998,7 @@ func TestStewardRotation_TwoBeginOnAnUnreadableEntry(t *testing.T) {
 	f := newRevocationCluster(t)
 	addActive(t, f)
 	ctx := context.Background()
-	serial := provisionedSerial(t, f.first, revSubject)
+	serial := issuedSerial(t, f.first, revSubject)
 	f.entryUnreadable(t, revSubject)
 	store := f.second.failRecords()
 	store.prefixes = []string{}
@@ -1035,7 +1035,7 @@ func TestStewardRevocation_UnreadableOnASingleNode(t *testing.T) {
 			f := newRevocationCluster(t)
 			f.first.server.cfg.HA = nil
 			addActive(t, f)
-			serial := provisionedSerial(t, f.first, revSubject)
+			serial := issuedSerial(t, f.first, revSubject)
 			f.makeUnreadable(t, record[0], record[1])
 
 			rec := rotateOn(f.first, cloneTenant, revSubject)
@@ -1057,8 +1057,8 @@ func TestStewardRevocation_UnreadableOnASingleNode(t *testing.T) {
 func TestStewardRevocation_UnreadableRecordStays(t *testing.T) {
 	f := newRevocationCluster(t)
 	addActive(t, f)
-	older := provisionedSerial(t, f.first, revSubject)
-	current := provisionedSerial(t, f.first, revSubject)
+	older := issuedSerial(t, f.first, revSubject)
+	current := issuedSerial(t, f.first, revSubject)
 	f.makeUnreadable(t, stewardCertificateSecretType, stewardCertificateRecordPrefix(revSubject)+older)
 	store := f.second.failRecords()
 	store.writesOnly, store.prefixes = true, []string{stewardCertificateKeyPrefix}
@@ -1076,9 +1076,9 @@ func TestStewardRevocation_UnreadableRecordStays(t *testing.T) {
 func TestStewardRevocation_RenewalAfterTheOtherNodeReadTheEntry(t *testing.T) {
 	f := newRevocationCluster(t)
 	addActive(t, f)
-	first := provisionedSerial(t, f.first, revSubject)
+	first := issuedSerial(t, f.first, revSubject)
 	require.Equal(t, first, currentOf(t, f.second, revSubject).LastIssued)
-	second := provisionedSerial(t, f.first, revSubject)
+	second := issuedSerial(t, f.first, revSubject)
 
 	resp := rotated(t, rotateOn(f.second, cloneTenant, revSubject))
 	assert.ElementsMatch(t, []string{first, second}, resp.RevokedSerials)
@@ -1089,9 +1089,9 @@ func TestStewardRevocation_RenewalAfterTheOtherNodeReadTheEntry(t *testing.T) {
 func TestStewardRevocation_RenewedCertificateNotYetUsed(t *testing.T) {
 	f := newRevocationCluster(t)
 	addActive(t, f)
-	used := provisionedSerial(t, f.first, revSubject)
+	used := issuedSerial(t, f.first, revSubject)
 	f.first.server.ObserveAcceptedPeer(context.Background(), revSubject, used)
-	renewed := provisionedSerial(t, f.first, revSubject)
+	renewed := issuedSerial(t, f.first, revSubject)
 
 	resp := rotated(t, rotateOn(f.second, cloneTenant, revSubject))
 	assert.ElementsMatch(t, []string{used, renewed}, resp.RevokedSerials)
@@ -1121,7 +1121,7 @@ func TestStewardRevocation_SingleNodeTakesTheNewestOfItsDirectory(t *testing.T) 
 
 func TestStewardRevocation_PendingStartStepChangesNothing(t *testing.T) {
 	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
-		serial := provisionedSerial(t, f.first, caller.subject)
+		serial := issuedSerial(t, f.first, caller.subject)
 		subject, bound := f.record(t, caller.subject), f.record(t, caller.bound)
 		pending, err := f.second.server.pendingStore.ListPending(context.Background(), cloneTenant)
 		require.NoError(t, err)
@@ -1153,13 +1153,13 @@ func TestStewardRevocation_CertificateIssuedDuringTheCall(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newRevocationCluster(t)
 			addActive(t, f)
-			serials := []string{provisionedSerial(t, f.first, revSubject)}
+			serials := []string{issuedSerial(t, f.first, revSubject)}
 			store := f.second.failRecords()
 			store.prefixes = []string{}
 			reads := 0
 			store.beforeEntryRead = func() {
 				if reads++; reads == at {
-					serials = append(serials, provisionedSerial(t, f.first, revSubject))
+					serials = append(serials, issuedSerial(t, f.first, revSubject))
 				}
 			}
 
@@ -1191,7 +1191,7 @@ func TestStewardRevocation_ArchivedDuringAnAcceptedRefresh(t *testing.T) {
 func TestStewardRevocation_ApprovalIsStoredWhenTheRequestEnds(t *testing.T) {
 	f := newRevocationCluster(t)
 	deviceKey := f.addRefreshSteward(t)
-	provisionedSerial(t, f.second, refreshSteward)
+	issuedSerial(t, f.second, refreshSteward)
 	rotated(t, rotateOn(f.second, stewardCertTenant, refreshSteward))
 	pendingID := f.queueRefresh(t, deviceKey)
 	store := f.first.failRecords()
@@ -1213,7 +1213,7 @@ func TestStewardRevocation_ApprovalIsStoredWhenTheRequestEnds(t *testing.T) {
 // the second is not on the list.
 func TestStewardRevocation_CertificatesIssuedCrosswise(t *testing.T) {
 	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
-		provisionedSerial(t, f.first, caller.subject)
+		issuedSerial(t, f.first, caller.subject)
 		ctx := context.Background()
 		listed := stewardCertificate{StewardID: caller.subject, Serial: "7001"}
 		hidden := stewardCertificate{StewardID: caller.subject, Serial: "7002"}
@@ -1233,7 +1233,7 @@ func TestStewardRevocation_CertificatesIssuedCrosswise(t *testing.T) {
 
 func TestStewardRevocation_FinishesWhenTheCallerGoesAway(t *testing.T) {
 	f := newRevocationCluster(t)
-	serial := provisionedSerial(t, f.first, revSubject)
+	serial := issuedSerial(t, f.first, revSubject)
 	f.second.failRecords().prefixes = []string{} // nothing fails but an ended context
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -1330,7 +1330,7 @@ func TestStewardRevocation_MoveWithoutAnApprovalIsPutBack(t *testing.T) {
 			f.env(f.first).addPending(t, revPending, cloneTenant, revSubject, cloneDeviceB)
 			serial := ""
 			if tt.known {
-				serial = provisionedSerial(t, f.first, revSubject)
+				serial = issuedSerial(t, f.first, revSubject)
 			}
 			require.NoError(t, f.storage.GetStewardStore().SetStewardProvenance(context.Background(), revSubject, baseline))
 			queuedID, healthy := f.queued(t).StewardID, f.second.server.pendingStore
@@ -1404,7 +1404,7 @@ func TestStewardRevocation_FailedRollbackIsAudited(t *testing.T) {
 		if caller.name == "move" || strings.HasPrefix(caller.name, "link") {
 			return // a move keeps the device, and a link fails before its first change
 		}
-		provisionedSerial(t, f.first, caller.subject)
+		issuedSerial(t, f.first, caller.subject)
 		f.revocations.failing = true
 		f.second.server.stewardStore = &changeOnceStore{StewardStore: f.second.server.stewardStore}
 
@@ -1456,7 +1456,7 @@ func TestStewardRevocation_MoveThatCannotPutTheEntryBack(t *testing.T) {
 			f := newRevocationCluster(t)
 			addActive(t, f)
 			f.env(f.first).addPending(t, revPending, cloneTenant, revSubject, cloneDeviceB)
-			provisionedSerial(t, f.first, revSubject)
+			issuedSerial(t, f.first, revSubject)
 			f.second.server.pendingStore = store(f.second.server.pendingStore)
 
 			rec := callMove(revSubject)(t, f, f.second)
@@ -1483,7 +1483,7 @@ func TestStewardRevocation_MoveThatCannotTakeTheQueuedEntry(t *testing.T) {
 	f := newRevocationCluster(t)
 	addActive(t, f)
 	f.env(f.first).addPending(t, revPending, cloneTenant, revSubject, cloneDeviceB)
-	serial := provisionedSerial(t, f.first, revSubject)
+	serial := issuedSerial(t, f.first, revSubject)
 	f.second.server.pendingStore = reassignFaultStore{approvalFaultStore{f.second.server.pendingStore}, ""}
 
 	rec := callMove(revSubject)(t, f, f.second)
@@ -1503,8 +1503,8 @@ func TestStewardRevocation_StoppedLinkNamesWhatItRevoked(t *testing.T) {
 	t.Run("the entry is not approved", func(t *testing.T) {
 		f := newRevocationCluster(t)
 		addLockedCopy(revSubject)(t, f)
-		provisionedSerial(t, f.first, revQueued)
-		serial := provisionedSerial(t, f.first, revSubject)
+		issuedSerial(t, f.first, revQueued)
+		serial := issuedSerial(t, f.first, revSubject)
 		f.second.server.pendingStore = approvalFaultStore{f.second.server.pendingStore}
 
 		rec := callMove(revSubject)(t, f, f.second)
@@ -1519,7 +1519,7 @@ func TestStewardRevocation_StoppedLinkNamesWhatItRevoked(t *testing.T) {
 	t.Run("the current certificate of the copy is not known", func(t *testing.T) {
 		f := newRevocationCluster(t)
 		addLockedCopy(revSubject)(t, f)
-		provisionedSerial(t, f.first, revSubject)
+		issuedSerial(t, f.first, revSubject)
 		serial := generateClient(t, f.second, revQueued, 1, nil)
 
 		rec := callMove(revSubject)(t, f, f.second)
@@ -1546,7 +1546,7 @@ func (f *revocationCluster) queued(t *testing.T) *business.PendingRegistrationEn
 func TestStewardRevocation_LinkCountsItsOwnRevocations(t *testing.T) {
 	f := newRevocationCluster(t)
 	addLockedCopy(revSubject)(t, f)
-	provisionedSerial(t, f.first, revQueued)
+	issuedSerial(t, f.first, revQueued)
 	serial := generateClient(t, f.first, revSubject, 1, nil)
 	store := f.second.failRecords()
 	store.prefixes = []string{}

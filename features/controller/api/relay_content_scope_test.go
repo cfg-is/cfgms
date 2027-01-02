@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,7 +25,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
-	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
 
@@ -103,11 +101,7 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 	c.device = registerStewardInTenant(t, srv.controllerService, publishTenant,
 		map[string]string{"hostname": "scope-probe", "os": "linux"})
 
-	db, err := sqlitefile.Open(filepath.Join(t.TempDir(), "runs.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	store := controllerrun.NewRunStoreSQL(db)
-	require.NoError(t, store.Init(ctx))
+	store := newTestRunStore(t)
 
 	monitor := script.NewExecutionMonitor()
 	c.qstore = script.NewInMemoryQueueStore()
@@ -120,6 +114,7 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 	// of a library script: a person's run now reaches it with the signature.
 	c.conns = registry.NewRegistry()
 	c.connectPersonRunVerified(t, c.device)
+	var err error
 	c.d, err = dispatcher.New(&dispatcher.Config{Queue: c.queue, ControlPlane: c.cp, PollInterval: 24 * time.Hour,
 		SigningVersions: commands.NewCapabilityResolver(c.conns, nil, logging.NewNoopLogger()),
 		Logger:          logging.NewLogger("debug")}) // real logger: a failure's output says why no grant was made
@@ -149,7 +144,7 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 
 	relayCP := &recordingControlPlane{}
 	handler := NewRelayHandler(relayCP, c.runs, srv.GetRouter(), nil, logging.NewNoopLogger())
-	state := newRelayStewardStateOn(t, storageOf(t, srv).GetStewardStore(), c.device)
+	state := newRelayStewardState(t, c.device)
 	handler.SetLockdownChecker(state.lockdown)
 	handler.SetRunPermissionFilter(srv)
 	handler.SetRunOriginChecker(srv)

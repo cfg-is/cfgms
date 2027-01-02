@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -61,11 +60,7 @@ func setupOpsReadFixture(t *testing.T) *opsReadFixture {
 	server.upgradeStore = newTestUpgradeStore()
 	server.rolloutStore = newTestRolloutStore()
 
-	db, err := sql.Open("sqlite", ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	runStore := controllerrun.NewRunStoreSQL(db)
-	require.NoError(t, runStore.Init(ctx))
+	runStore := newTestRunStore(t)
 	server.runManager = controllerrun.NewManager(runStore, nil)
 
 	f := &opsReadFixture{server: server, runs: runStore, msp: opsMSP, records: map[string]string{}, rootIDs: map[string]string{}}

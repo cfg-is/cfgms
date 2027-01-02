@@ -385,8 +385,8 @@ func cloudInitVMConfigMap(generation int) map[string]interface{} {
 }
 
 // TestProvisionVM_CloudInitPath drives an absent Gen2 linux VM that declares a
-// cloud image and asserts the codified cloud-init path: the boot disk is prepared
-// from the image (Cfgms-PrepCloudBootDisk) and the VM is created attaching that
+// raw cloud image and asserts the codified cloud-init path: the boot disk is
+// prepared from the image (Cfgms-PrepRawImage, Cfgms-PrepCloudBootDisk) and the VM is created attaching that
 // existing disk (Cfgms-CreateVMFromDisk); a CIDATA NoCloud seed (user-data +
 // meta-data + cfgms-steward) is built and attached; the OS disk is made the first
 // boot device; and there is NO install ISO, NO answer ISO, and NO boot keypress.
@@ -405,10 +405,14 @@ func TestProvisionVM_CloudInitPath(t *testing.T) {
 	transport.mu.Unlock()
 
 	// Boot disk prepared from the cloud image, then VM created attaching it.
-	prep := callsContaining(calls, "Cfgms-PrepCloudBootDisk")
-	require.Len(t, prep, 1, "one Cfgms-PrepCloudBootDisk (cloud image → boot VHDX)")
-	assert.True(t, argsContain(prep[0], `C:\images\debian-13-generic-amd64.raw`),
+	raw := callsContaining(calls, "Cfgms-PrepRawImage")
+	require.Len(t, raw, 1, "one Cfgms-PrepRawImage (cloud image → fixed VHD)")
+	assert.True(t, argsContain(raw[0], `C:\images\debian-13-generic-amd64.raw`),
 		"cloud image path travels via args")
+	assert.True(t, argsContain(raw[0], `C:\VMs\stw-01.fixed.vhd`), "temporary VHD path travels via args")
+	prep := callsContaining(calls, "Cfgms-PrepCloudBootDisk")
+	require.Len(t, prep, 1, "one Cfgms-PrepCloudBootDisk (fixed VHD → boot VHDX)")
+	assert.True(t, argsContain(prep[0], `C:\VMs\stw-01.fixed.vhd`), "the boot disk is made from the temporary VHD")
 	assert.True(t, argsContain(prep[0], `C:\VMs\stw-01.vhdx`), "boot VHDX path travels via args")
 	require.Len(t, callsContaining(calls, "Cfgms-CreateVMFromDisk"), 1,
 		"cloud-init VM is created attaching the existing prepared disk")

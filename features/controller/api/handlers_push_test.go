@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -469,9 +468,7 @@ func TestHandleConfigPush_FanoutToActiveStewards(t *testing.T) {
 // mocks: the writer records desired-state observations into a live SQLite store.
 func newConfigStoreWriterProvider(t *testing.T, server *Server) *sqliteprovider.SQLiteEntityGraphProvider {
 	t.Helper()
-	p, err := sqliteprovider.NewSQLiteEntityGraphProvider(filepath.Join(t.TempDir(), "eg.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = p.Close() })
+	p := newTestEntityGraphProvider(t)
 	w, err := configstorewriter.New(p)
 	require.NoError(t, err)
 	server.SetConfigStoreWriter(w)
@@ -517,8 +514,7 @@ func TestHandleConfigPush_ConfigStoreWriterIngestsDesiredState(t *testing.T) {
 func TestHandleConfigPush_ConfigStoreWriterFailureDoesNotBlock(t *testing.T) {
 	server := setupTestServer(t)
 
-	p, err := sqliteprovider.NewSQLiteEntityGraphProvider(filepath.Join(t.TempDir(), "eg.db"))
-	require.NoError(t, err)
+	p := newTestEntityGraphProvider(t)
 	w, err := configstorewriter.New(p)
 	require.NoError(t, err)
 	// Close the underlying store so every Ingest attempt fails against a real,
@@ -1416,7 +1412,7 @@ func TestHandleConfigPush_StewardMovedThroughPeerNode(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cp := &syncedControlPlane{}
 			server, commandStore, graph := newPushBoundaryServer(t, cp)
-			store := newTestSQLiteStewardStoreAt(t, filepath.Join(t.TempDir(), "stewards.db"))
+			store := newTestSQLiteStewardStore(t)
 			moved := registerStewardMovedByPeer(t, server, store, "peer-moved")
 			if tt.setup != nil {
 				tt.setup(t, server, store)
@@ -1436,7 +1432,7 @@ func TestHandleConfigPush_StewardMovedThroughPeerNode(t *testing.T) {
 	t.Run("active crossing", func(t *testing.T) {
 		cp := &syncedControlPlane{}
 		server, _, graph := newPushBoundaryServer(t, cp)
-		store := newTestSQLiteStewardStoreAt(t, filepath.Join(t.TempDir(), "stewards.db"))
+		store := newTestSQLiteStewardStore(t)
 		moved := registerStewardMovedByPeer(t, server, store, "peer-moved")
 		operator := boundRootOperator("push-op")
 		grantCrossing(t, server, operator.ID, "client-1")
@@ -1452,7 +1448,7 @@ func TestHandleConfigPush_StewardMovedThroughPeerNode(t *testing.T) {
 func TestFleetQuery_StewardMovedThroughPeerNode(t *testing.T) {
 	server := wireCrossingStore(t, setupTestServer(t))
 	seedTenantTree(t, server)
-	store := newTestSQLiteStewardStoreAt(t, filepath.Join(t.TempDir(), "stewards.db"))
+	store := newTestSQLiteStewardStore(t)
 	moved := registerStewardMovedByPeer(t, server, store, "peer-moved-query")
 
 	results, err := server.fleetQuery.Search(context.Background(), fleet.Filter{DeviceID: moved})

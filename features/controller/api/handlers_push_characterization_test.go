@@ -8,13 +8,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	sqliteprovider "github.com/cfgis/cfgms/pkg/entitygraph/providers/sqlite"
 	configstorewriter "github.com/cfgis/cfgms/pkg/entitygraph/writers/configstore"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -147,8 +145,7 @@ func TestHandlersPushChar_DeliveryRowWriteFailure_LeavesNoPushRecord(t *testing.
 func TestHandlersPushChar_EntityGraphWriteFailure_DoesNotBlockPush(t *testing.T) {
 	cp := &syncedControlPlane{}
 	server, commandStore := makePushServerWithCommandStore(t, cp)
-	p, err := sqliteprovider.NewSQLiteEntityGraphProvider(filepath.Join(t.TempDir(), "eg.db"))
-	require.NoError(t, err)
+	p := newTestEntityGraphProvider(t)
 	w, err := configstorewriter.New(p)
 	require.NoError(t, err)
 	require.NoError(t, p.Close())

@@ -1608,6 +1608,10 @@ answer says so in a note under the first line. A question needs a role whose
 [query set](#cfg-query-set--query-sets) holds the kind. See
 [Questions about the fleet](../api/rest-api.md#questions-about-the-fleet) for the rules.
 
+A question needs a strong sign-in and no presence tap: an admin bundle (`--bundle` or
+`CFGMS_ADMIN_BUNDLE`), or a session opened with `--authenticator`. A stored `cfg login` session is
+Basic: it can list the kinds, and a question with it ends with a message that names `--bundle`.
+
 ```bash
 cfg query kinds
 cfg query os --selector all

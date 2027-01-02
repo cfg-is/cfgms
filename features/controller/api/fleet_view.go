@@ -165,6 +165,7 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 		KeyProtectionLevel: rec.KeyProtectionLevel,
 		KeyAlgorithm:       effectiveKeyAlgorithm(rec.KeyAlgorithm),
 		HealthReasons:      healthReasonsFromRecord(rec),
+		Removal:            agentRemovalViewOf(rec),
 	}
 	setLauncherView(&info, business.LauncherReportOf(rec))
 	setNeverConnected(&info, rec)
@@ -254,31 +255,32 @@ func setNeverConnected(info *StewardInfo, rec *business.StewardRecord) {
 	info.HealthReasons = append(info.HealthReasons, healthReasonInfos([]business.HealthReasonRecord{failure})...)
 }
 
-// attachHealthReasons fills HealthReasons and NeverConnected on each
+// attachRecordFacts fills HealthReasons, Removal and NeverConnected on each
 // already-tenant-scoped list row from the durable store with one batch read. Rows
 // outside the list are never looked up, so a scoped caller sees them only for stewards
 // it may read. A missing or failing store leaves the rows without them rather than
 // failing the list.
-func (s *Server) attachHealthReasons(ctx context.Context, list []StewardInfo) {
+func (s *Server) attachRecordFacts(ctx context.Context, list []StewardInfo) {
 	store := s.stewardStore
 	if store == nil || len(list) == 0 {
 		return
 	}
 	records, err := store.ListStewards(ctx)
 	if err != nil {
-		s.logger.Warn("Failed to read steward health reasons for list",
+		s.logger.Warn("Failed to read steward records for list",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
 	byID := make(map[string]*business.StewardRecord, len(records))
 	for _, rec := range records {
-		if rec != nil && (len(rec.HealthReasons) > 0 || rec.NeverConnected()) {
+		if rec != nil {
 			byID[rec.ID] = rec
 		}
 	}
 	for i := range list {
 		if rec, ok := byID[list[i].ID]; ok {
 			list[i].HealthReasons = healthReasonsFromRecord(rec)
+			list[i].Removal = agentRemovalViewOf(rec)
 			setNeverConnected(&list[i], rec)
 		}
 	}

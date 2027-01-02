@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -29,8 +28,7 @@ import (
 // test ends. Imports go through providers_test.go's allowlisted import path.
 func newTestEntityGraphProvider(t *testing.T) *sqlite.SQLiteEntityGraphProvider {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "eg.db")
-	p, err := sqlite.NewSQLiteEntityGraphProvider(path)
+	p, err := sqlite.NewSQLiteEntityGraphProvider(memoryDatabase)
 	require.NoError(t, err, "creating SQLite entity graph provider")
 	t.Cleanup(func() { _ = p.Close() })
 	return p

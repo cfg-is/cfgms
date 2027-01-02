@@ -6,7 +6,6 @@ package client
 
 import (
 	"context"
-	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +27,7 @@ type configRecordingModule struct {
 	changes chan modules.ChangeEvent
 	seen    chan map[string]interface{}
 	started map[string]interface{} // what Monitor got
+	closed  chan struct{}          // closed by Close, when set
 }
 
 var _ modules.Monitor = (*configRecordingModule)(nil)
@@ -48,7 +48,12 @@ func (m *configRecordingModule) Monitor(_ context.Context, _ string, desired mod
 
 func (m *configRecordingModule) Changes() <-chan modules.ChangeEvent { return m.changes }
 
-func (m *configRecordingModule) Close() error { return nil }
+func (m *configRecordingModule) Close() error {
+	if m.closed != nil {
+		close(m.closed)
+	}
+	return nil
+}
 
 // syncResource delivers one resource to the client as a signed config over the
 // config sync, with mod as the module named bundle.
@@ -76,19 +81,17 @@ func TestMonitorEventRun_PassesTheConfigOfTheNormalRun(t *testing.T) {
 		"enabled": true,
 		"off":     false,
 		"text":    "1024",
+		// yaml.Marshal changes or breaks each of the next three.
+		"indented": "\n  first\nsecond",
+		"tabbed":   "\tfirst\nsecond",
+		"merge":    map[string]interface{}{"<<": map[string]interface{}{"kept": "yes"}},
 		"block": map[string]interface{}{
 			"count": 2000000, "ratio": 2.5, "on": true,
 			"inner": map[string]interface{}{"port": 443},
 		},
 		"list": []interface{}{1, 5000000, 1.5, false, "a", map[string]interface{}{"id": 7}},
 	}
-	// YAML drops the first line break of this text. The two runs still agree.
-	const indented = "\n  first\nsecond"
-	delivered := map[string]interface{}{"indented": indented}
-	for key, value := range declared {
-		delivered[key] = value
-	}
-	config, err := structpb.NewStruct(delivered)
+	config, err := structpb.NewStruct(declared)
 	require.NoError(t, err)
 
 	mod := &configRecordingModule{
@@ -101,11 +104,28 @@ func TestMonitorEventRun_PassesTheConfigOfTheNormalRun(t *testing.T) {
 	mod.changes <- modules.ChangeEvent{ResourceID: "item:res", ChangeType: modules.ChangeTypeModified}
 	event := awaitSet(t, mod, "the run of the monitor event")
 
-	assert.Equal(t, normal, event, "both runs pass the same values and types")
-	assert.Equal(t, normal, mod.started, "the monitor starts with the same values and types")
-	event = maps.Clone(event)
-	delete(event, "indented")
-	assert.Equal(t, declared, event, "every number has the type it was declared with")
+	assert.Equal(t, declared, normal, "the normal run passes what was declared")
+	assert.Equal(t, declared, event, "the run of the monitor event passes what was declared")
+	assert.Equal(t, declared, mod.started, "the monitor starts with what was declared")
+}
+
+// TestRestartMonitors_UnreadableConfigStopsTheMonitors: the monitors of the
+// config before do not keep running beside a config that cannot be read.
+func TestRestartMonitors_UnreadableConfigStopsTheMonitors(t *testing.T) {
+	f := newSerializationFixture(t)
+	mod := &configRecordingModule{closed: make(chan struct{})}
+	executor := newExecutorWithModule(t, "recorded", mod)
+	t.Cleanup(executor.StopMonitors)
+	f.c.restartMonitors(context.Background(), executor,
+		[]byte("resources: [{name: res, module: recorded.item, config: {state: present}}]"))
+	require.NotNil(t, mod.started, "the monitor runs")
+
+	f.c.restartMonitors(context.Background(), executor, []byte("resources: {"))
+	select {
+	case <-mod.closed:
+	default:
+		t.Fatal("the monitor still runs")
+	}
 }
 
 func awaitSet(t *testing.T, mod *configRecordingModule, run string) map[string]interface{} {

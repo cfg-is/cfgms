@@ -394,6 +394,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Hyper-V module (Issue #7756): the create of a VM stops with an error when a file that can hold
+  data is at a path that it needs (`vhd_path`, the temporary file of a raw cloud image, the seed
+  disk of a linux source), and leaves that file as it is. Before, a VM from a cloud image replaced
+  a file at `vhd_path` with no message. The error names the file and says what to do. A new try
+  still replaces the unfinished files of an earlier try of the same VM, except a disk from which the
+  VM was started. With `on_existing: recreate` the check comes before the VM is removed, and the
+  VM's disk at `vhd_path` is replaced when the provisioning record names it, now also for an ISO
+  source. A VM that an earlier build made has no disk in its record: a rebuild at the same
+  `vhd_path` is refused, so use another path, and remove a seed disk file that the earlier build
+  left. When a VM that this build made on this host is gone during its install, the create is
+  refused while the disk is there; before, the module waited with no error. The clean-up of the seed
+  disk still goes by its file name. When `ha_role` is added to a VM on a Cluster Shared Volume, the
+  host that has the VM takes its provisioning record to that volume before it registers the cluster
+  role, so a rebuild still finds the disk that the record names. After `ha_role` is removed from a VM
+  with its record there, a rebuild at the same `vhd_path` is refused.
 - The configuration and reboot-window routes of a steward, the launcher rollout writes that name a
   steward and the rollback routes answer `500` when the recorded tenant of the steward cannot be
   read (Issue #7477). A write then stores, deletes and sends nothing.
@@ -560,6 +575,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registration approval hook and approval resumes. Set the list once per version with
   `cfg workflow permissions set` or the drawer's Permissions tab. A run suspended at an approval gate
   before this change resumes under the received rule.
+- A question about the fleet needs no presence tap (Epic #6542). `POST /api/v1/query` and
+  `POST /api/v1/query/raw`, and with them `cfg query` and the web page `/query`, need a strong
+  sign-in and `osquery:execute`. API keys and scripts are refused.
 - **Breaking:** `PUT /api/v1/scripts/{id}/privilege` takes only `param_platform_bindings` and refuses
   `required_api_scope` with `400` `INVALID_REQUEST`; `cfg script set-privilege` has no `--scope`.
 - A library script's declared parameters now reach the script as environment variables
@@ -713,6 +731,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cpu_count` and `generation` and failed, so a VM that somebody switched off stayed off until the
   next normal run. A whole number of one million or more now reaches a module as an integer in
   every run.
+- The steward no longer changes a delivered text when it writes the configuration as YAML (Issue
+  #7755). A text that starts with a line break before an indented line could lose that line break. A
+  text of several lines that starts with a tab, and in a list also one with such a line break, made
+  the whole configuration fail. A block with the key `<<` was merged into the block around it, or
+  made the configuration fail. The controller still writes a stored configuration in the old way, so
+  it can change such a text, or fail to read it, before it delivers it.
 - `cfgms-steward uninstall` on Windows accepts a steward service that is stopped and already
   marked for deletion, and `status` shows it as not installed (Epic #7516). `install` over such a
   service waits up to 30 seconds for Windows to remove it. A service that exists but cannot be

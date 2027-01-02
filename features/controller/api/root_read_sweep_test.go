@@ -4,10 +4,8 @@ package api
 
 import (
 	"context"
-	"database/sql"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -155,11 +153,7 @@ func newRootReadSweepFixture(t *testing.T) *rootReadSweepFixture {
 	server.rolloutStore = newTestRolloutStore()
 	require.NoError(t, server.rolloutStore.CreateRollout(ctx, &business.RolloutRecord{
 		ID: "roll-" + sweepMarker, TenantID: sweepClient, TargetVersion: "v1.0.0", Status: business.RolloutStatusCompleted, StartedAt: now}))
-	db, err := sql.Open("sqlite", ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	runStore := controllerrun.NewRunStoreSQL(db)
-	require.NoError(t, runStore.Init(ctx))
+	runStore := newTestRunStore(t)
 	server.runManager = controllerrun.NewManager(runStore, nil)
 	require.NoError(t, runStore.CreateRun(&controllerrun.RunRecord{
 		RunID: "run-" + sweepMarker, TenantID: sweepClient, CreatedAt: now, Status: controllerrun.RunStatusCompleted, JobCount: 1}))
@@ -167,9 +161,7 @@ func newRootReadSweepFixture(t *testing.T) *rootReadSweepFixture {
 	// Case, entity and audit entries (one ordinary, one in the Decision 4 carve-out).
 	server.SetCasesStore(sm.GetCaseStore())
 	caseID := seedCase(t, sm.GetCaseStore(), sweepClient).ID
-	eg, err := egsqlite.NewSQLiteEntityGraphProvider(filepath.Join(t.TempDir(), "eg.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = eg.Close() })
+	eg := newTestEntityGraphProvider(t)
 	server.SetEntityGraphProvider(eg)
 	entityID := "host:" + sweepMarker + "-host"
 	reportEntity(t, eg, entityID, sweepClient, "host")

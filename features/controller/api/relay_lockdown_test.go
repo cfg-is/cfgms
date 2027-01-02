@@ -6,7 +6,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,7 +19,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // relayStewardState is the real lockdown predicate (fleet.Lockdown) over a real
@@ -31,16 +29,10 @@ type relayStewardState struct {
 	lockdown *fleet.Lockdown
 }
 
-// newRelayStewardState builds the steward store with an active steward for each of ids.
+// newRelayStewardState builds a steward store with an active steward for each of ids.
 func newRelayStewardState(t *testing.T, ids ...string) *relayStewardState {
 	t.Helper()
-	return newRelayStewardStateOn(t, pkgtesting.SetupTestStorage(t).GetStewardStore(), ids...)
-}
-
-// newRelayStewardStateOn is newRelayStewardState with the records in store.
-func newRelayStewardStateOn(t *testing.T, store business.StewardStore, ids ...string) *relayStewardState {
-	t.Helper()
-	require.NotNil(t, store)
+	store := newTestSQLiteStewardStore(t)
 	s := &relayStewardState{store: store, lockdown: fleet.NewLockdown(store, logging.NewNoopLogger())}
 	for _, id := range ids {
 		s.register(t, id)
@@ -174,7 +166,7 @@ func TestRelayHandler_ClosedStewardStoreIsRefusedAndTheGrantKept(t *testing.T) {
 	e := newRelayStateEnv(t)
 	provider, err := interfaces.GetStorageProvider("sqlite")
 	require.NoError(t, err)
-	store, err := provider.CreateStewardStore(map[string]interface{}{"path": filepath.Join(t.TempDir(), "stewards.db")})
+	store, err := provider.CreateStewardStore(map[string]interface{}{"path": memoryDatabase})
 	require.NoError(t, err)
 	closer, ok := store.(io.Closer)
 	require.True(t, ok, "the SQLite steward store can be closed")
