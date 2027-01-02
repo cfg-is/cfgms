@@ -394,6 +394,8 @@ var goldenRouteTable = []string{
 	"POST /api/v1/stewards/{device_id}/refresh/challenge",
 	"POST /api/v1/stewards/{device_id}/refresh/claim",
 	"POST /api/v1/stewards/{device_id}/refresh/complete",
+	"POST /api/v1/stewards/removals",
+	"POST /api/v1/stewards/removals/prepare",
 	"POST /api/v1/stewards/{id}/actions/prepare",
 	"POST /api/v1/stewards/{id}/auth/refresh",
 	"POST /api/v1/stewards/{id}/config/validate",

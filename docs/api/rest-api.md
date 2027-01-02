@@ -1125,7 +1125,8 @@ The proof carries one credential block, never both:
   count, which `sign/finish` has already done.
 
 An envelope whose `expires_at` is past, or more than 5 minutes ahead, is refused, as is one
-whose signed `targets` are not exactly the addressed steward. A refused envelope returns
+whose signed `targets` are not exactly the addressed steward (a
+[removal from many stewards](#post-apiv1stewardsremovals) signs all of them). A refused envelope returns
 `invalid operator signature` with no further detail.
 
 The controller forwards the signed envelope to the steward unchanged and never re-signs or
@@ -1496,12 +1497,57 @@ Response `202`: `{"data": <removal>}`
 | 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this removal |
 | 404 | `STEWARD_NOT_FOUND` | Steward unknown or outside the caller's tenant |
 | 409 | `STEWARD_RETIRED` | The steward's status admits no connection. When it was retired during the request and a command had gone out, the answer is `202` with the ended removal |
-| 409 | `REMOVAL_CONFLICT` | The stored removal kept changing, or the steward moved to another tenant during the request |
+| 409 | `REMOVAL_CONFLICT` | During the request the stored removal kept changing, the steward moved to another tenant, or a finished removal was dropped because the steward's identity moved to another device |
 | 409 | `REMOVAL_SIGNATURE_NONCE_USED` | The signature's nonce was used before |
 | 429 | `ACTION_BUDGET_EXCEEDED` | The action budget is used up |
 | 500 | `INTERNAL_ERROR` | The removal could not be recorded or read. It may be recorded: read the steward before the next request |
 | 503 | `SERVICE_UNAVAILABLE`, `MANIFEST_UNAVAILABLE` | No store or removal service, the nonce could not be checked, or no WebAuthn manifest for a locked steward. No removal is recorded |
 | 503 | `REMOVAL_RETIRE_FAILED` | The agent is removed, but its steward could not be retired. Request the removal again |
+
+#### POST /api/v1/stewards/removals
+
+**Required permission:** `steward:decommission`, at strong assurance.
+
+Asks for the removal of the agent of every steward the signed envelope names, with one tap or
+one signature. The body has the fields of the request for one steward. `targets` is the list from
+`sign/begin`, unchanged, and names each steward once. `POST /api/v1/stewards/removals/prepare`
+(same permission, no body) returns the `content` and `shell` to sign. The signature covers the
+whole list, so another list needs a new signature, and it is no signature for the route of one
+steward.
+
+- **The proof stays on the controller.** The controller verifies it and sends a steward that is
+  not locked the same command as after a request for one steward. A locked steward verifies a
+  person's signature over its own removal, so its removal is recorded as `waiting_signature`:
+  request it for that steward alone. A removal that is `started`, or whose signed command was
+  sent less than a minute ago, stays as it is.
+- **Limit.** The list may be as long as the smallest target bound of the caller's tenant and of
+  the tenants of the stewards it names. Once the proof has verified, every target counts against
+  the per-principal action budget, also one that is not found and also when the budget then
+  refuses the list.
+- **Refused whole.** A tenant that needs a crossing, a list over the limit, a proof that does not
+  verify and a list with no steward the caller may act on refuse the request, and no removal is
+  recorded.
+- **Otherwise each steward has its own result.** The nonce is claimed as for one steward. After
+  that the controller works through the list for up to 5 minutes, also when the caller closes the
+  connection. A steward it did not get to by then has the error `INTERNAL_ERROR`.
+
+Response `202`: `{"data": {"results": [{"steward_id": "...", "removal": <removal>}, {"steward_id": "...", "error": {"code": "...", "message": "..."}}]}}`,
+in the order of `targets`. A result has `removal` or `error`. The `error` codes are
+`STEWARD_NOT_FOUND`, `STEWARD_RETIRED`, `REMOVAL_CONFLICT`, `INTERNAL_ERROR` and
+`REMOVAL_RETIRE_FAILED`, with the meaning they have above.
+
+The whole request is refused with these answers, which mean what they mean above:
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 400 | the codes above | Malformed request; `INVALID_TARGETS` also for an empty list and a steward named twice |
+| 400 | `BLAST_RADIUS_EXCEEDED` | The list is longer than the limit |
+| 401 | | As above |
+| 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this list |
+| 404 | `STEWARD_NOT_FOUND` | The list holds no steward the caller may act on |
+| 409 | `REMOVAL_SIGNATURE_NONCE_USED` | As above |
+| 429 | `ACTION_BUDGET_EXCEEDED` | The list and what was counted before it in the same one minute window are over the limit |
+| 503 | `SERVICE_UNAVAILABLE` | As above |
 
 #### The `removal` object
 
@@ -1944,7 +1990,8 @@ Response `202`: `{"data": {"run_id": "..."}}`
 
 The action budget is counted per principal in the cluster-visible rate counter store (a
 node-local counter when none is wired) and only for requests that pass verification; a refused
-request queues nothing. A queued action that is not delivered within 2 minutes ends `expired`.
+request queues nothing. A [removal from many stewards](#post-apiv1stewardsremovals) counts once
+for each steward it names. A queued action that is not delivered within 2 minutes ends `expired`.
 
 #### Run fields for actions
 
