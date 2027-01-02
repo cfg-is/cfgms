@@ -58,9 +58,18 @@ connects.
 
 1. Let the steward come back once (`cfg steward status <steward-id>` shows when it was last seen).
    When the certificate it uses was among the revoked ones, it is refused and asks for a new one
-   with its device key. When the refresh policy of the tenant queues that request, verify the
-   machine that sent it, then approve it with `cfg steward refresh approve`. Under the policy
-   `reject` the refresh is denied: set the policy to `require_approval` first.
+   with its device key. Wait about an hour for that request in `cfg steward refresh list`. Verify the
+   machine that sent it, then approve it with `cfg steward refresh approve`. The request can be
+   in the list under every refresh policy of the tenant, so look there before you change the policy.
+
+   Change the policy only when the list does not show the request, the steward has not connected, and
+   `cfg steward refresh policy get --tenant <tenant>` shows the mode `reject`, which denies a refresh:
+   - Note the mode and the maximum dormancy that the command shows.
+   - Run `cfg steward refresh policy set --mode require_approval --tenant <tenant>`. This holds for
+     every steward of the tenant: the refreshes of the others wait for a decision too.
+   - When the request is in the list, set the policy back to the noted mode, and give
+     `--max-dormancy-days` again when a limit was set, because the command removes a limit that it
+     is not given. The request stays in the list and can be approved for seven days after it was made.
 2. Repeat `cfg steward rotate-credentials <steward-id>`.
 3. If the device will not come back, or is to start again as a new steward, use
    `cfg steward decommission <steward-id>` instead. How to enroll the device again is in
@@ -81,10 +90,9 @@ then revokes the certificates that it knows and replaces the record, so that the
 succeed. When the command fails in this way again, the node that answers could not finish; its error
 log names the cause ([Records of steward certificates](../architecture/controller-operating-model.md#records-of-steward-certificates)).
 
-When the next run reports `STEWARD_CERTIFICATES_NOT_FOUND`, follow the steps above, also the one for
-the policy `reject`. Look at `cfg steward refresh list` under the policy `auto_accept` too: the
-refresh can wait there for your approval although the policy accepts it. Verify the machine that sent
-it before you approve it.
+When the next run reports `STEWARD_CERTIFICATES_NOT_FOUND`, follow the steps above. The refresh can
+then wait for your approval in `cfg steward refresh list` also when the policy is `auto_accept` or
+`reject`.
 
 **Limit for file-backed keys.** If the device key is stored in a file
 (`key_protection_level: file`), a copy that has the key can also file a refresh
