@@ -34,6 +34,7 @@ import (
 	gitStorage "github.com/cfgis/cfgms/features/config/git/storage"
 	"github.com/cfgis/cfgms/features/config/rollback"
 	"github.com/cfgis/cfgms/features/config/signature"
+	"github.com/cfgis/cfgms/features/controller/agentremoval"
 	"github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/features/controller/batchjob"
 	"github.com/cfgis/cfgms/features/controller/commands"
@@ -276,6 +277,7 @@ type Server struct {
 	configSyncCancel        context.CancelFunc                       // Issue #4408: cancels configSyncService's Run context on Stop
 	directoryManager        *directoryif.DirectoryProviderManager    // Issue #5431: Entra ID registered unconnected, closed on Stop
 	drainHook               *service.PendingDeliveryDrainHook        // nil without a transport; given its push delivery gate once httpServer exists
+	agentRemovals           *agentremoval.Service                    // nil without a command signer
 	routerSecretStore       secretsif.SecretStore                    // Issue #4408: dedicated secret store for the git-capable config router (separate instance from httpServer's own, closed on Stop)
 	egTenantSyncWriter      *tenantsync.Writer                       // Issue #4413: tenant-hierarchy mirror writer (ADR-022 §7); periodic sweep started in Start()
 	egCorrelatorWriter      *correlator.Writer                       // Issue #4413: MAC-identity correlator writer (ADR-022 §3); periodic sweep started in Start()
@@ -1668,6 +1670,10 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// Late-bound to the API server like tamperRelay; the signer and chain builder
 	// are the command signing pair.
 	repairConnect := &repairConnectHook{logger: logger}
+	// Late-bound like repairConnect. The service is set only where a command
+	// signer exists.
+	removalConnect := &agentRemovalConnectHook{logger: logger}
+	var agentRemovals *agentremoval.Service
 	// Issue #5727: late-bound guards of a finished repair (contested signal and
 	// return to trusted).
 	repairGuard := &repairGuardRelay{logger: logger}
@@ -1702,7 +1708,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// drainHook is hoisted so that bindAPIServerHooks can give it the API server as
 	// its push delivery gate.
 	var drainHook *service.PendingDeliveryDrainHook
-	if cfg.Transport != nil && certManager != nil {
+	if hasControlPlane(cfg, certManager) {
 		cpStage, err := newControlPlaneStage(&controlPlaneInputs{
 			cfg:               cfg,
 			logger:            logger,
@@ -1715,6 +1721,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 			admissionQueues:   admissionQueues,
 			tamperRelay:       tamperRelay,
 			repairConnect:     repairConnect,
+			removalConnect:    removalConnect,
 			repairGuard:       repairGuard,
 			lateReplay:        lateReplay,
 		})
@@ -1895,6 +1902,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		// hooks and the rejection recorder now that it exists (same init-cycle
 		// break as above).
 		wireCommandPublisherConsumers(commandPublisher, drainHook, transportAddrHook, rejectionRecorder, signingVersions)
+		agentRemovals = newAgentRemovals(storageManager.GetStewardStore(), commandPublisher, signingVersions, logger)
 
 		// Issue #2524: wire DNA hash mismatch detection, the post-DNA-sync expected
 		// hash update, and the warm-up of expected hashes from durable storage.
@@ -1941,6 +1949,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		jobDispatcher:           jobDispatcher,    // Issue #1672
 		relaySources:            relaySrc,
 		drainHook:               drainHook,
+		agentRemovals:           agentRemovals,
 		egProvider:              egProvider,        // Issue #3253: closed in Stop() to release DB handle
 		configSyncService:       configSyncService, // Issue #4408: Run() started in Start(), Stop()ped in Stop()
 		routerSecretStore:       routerSecretStore, // Issue #4408: closed in Stop()
@@ -1958,6 +1967,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 			hoistedSignerCertSerial: hoistedSignerCertSerial,
 			tamperRelay:             tamperRelay,
 			repairConnect:           repairConnect,
+			removalConnect:          removalConnect,
 			repairSigner:            repairSigner,
 			repairChains:            repairChains,
 			lockdown:                lockdown,
@@ -1984,6 +1994,12 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	return srv, nil
 }
 
+// hasControlPlane reports whether New builds the gRPC control plane: it needs a
+// transport config and a certificate manager.
+func hasControlPlane(cfg *config.Config, certManager *cert.Manager) bool {
+	return cfg.Transport != nil && certManager != nil
+}
+
 // apiWiringInputs holds what the earlier stages of New built that the Server
 // does not keep itself.
 type apiWiringInputs struct {
@@ -1996,6 +2012,7 @@ type apiWiringInputs struct {
 	hoistedSignerCertSerial string
 	tamperRelay             *tamperAlarmRelay
 	repairConnect           *repairConnectHook
+	removalConnect          *agentRemovalConnectHook
 	repairSigner            signature.Signer
 	repairChains            *signerchain.SignerChainBuilder
 	lockdown                *controllerFleet.Lockdown
@@ -2246,6 +2263,7 @@ func (w *apiWiring) bindAPIServerHooks() error {
 	// Issue #5726: repair requests are signed with the command signer and sent
 	// over the control plane; a reconnecting steward is sent its pending one.
 	bindRepairDelivery(httpServer, w.repairConnect, s.controlPlane, w.lockdown, w.repairSigner, w.repairChains)
+	bindAgentRemovals(httpServer, w.removalConnect, s.agentRemovals)
 
 	// Issue #4857: one dedicated steward-event LoggingManager shared by the
 	// log-stream handler (writer, built in Start) and the REST API (reader). It
@@ -3720,6 +3738,9 @@ func (s *Server) startSharedTransport() error {
 		return fmt.Errorf("failed to subscribe to events: %w", err)
 	}
 	s.logger.Info("Subscribed to steward events via gRPC control plane provider")
+	if err := s.subscribeAgentRemovalEvents(); err != nil {
+		return err
+	}
 
 	return s.startTransportServices()
 }
@@ -4420,6 +4441,11 @@ func (s *Server) drainAuditAndStopWormSink() {
 // stopControlAndDataPlanes stops the control plane and data plane providers,
 // the shared gRPC server and the QUIC listener.
 func (s *Server) stopControlAndDataPlanes() {
+	// The removal service's later looks send commands: they end first.
+	if s.agentRemovals != nil {
+		s.agentRemovals.Close()
+	}
+
 	// Stop control plane provider (Story #363)
 	if s.controlPlane != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -5405,6 +5431,7 @@ type controlPlaneInputs struct {
 	admissionQueues   *ingestAdmissionQueues
 	tamperRelay       *tamperAlarmRelay
 	repairConnect     *repairConnectHook
+	removalConnect    *agentRemovalConnectHook
 	repairGuard       *repairGuardRelay
 	lateReplay        *lateReplayRelay
 }
@@ -5549,6 +5576,7 @@ func newConnectHooks(in *controlPlaneInputs, connRegistry registry.Registry, ste
 			{Slot: service.SlotLockdown, Hook: lockdown},
 			{Slot: service.SlotRepair, Hook: in.repairConnect},
 			{Slot: service.SlotDrain, Hook: drainHook},
+			{Slot: service.SlotAgentRemoval, Hook: in.removalConnect},
 		}
 		hooks.composite = service.NewOrderedCompositeOnConnectHook(logger, hooks.slotted...)
 		return hooks, nil
@@ -5578,6 +5606,7 @@ func newConnectHooks(in *controlPlaneInputs, connRegistry registry.Registry, ste
 		{Slot: service.SlotMigration, Hook: hooks.stewardMigrationSvc},
 		{Slot: service.SlotDrain, Hook: drainHook},
 		{Slot: service.SlotTransportAddress, Hook: hooks.transportAddrHook},
+		{Slot: service.SlotAgentRemoval, Hook: in.removalConnect},
 	}
 	hooks.composite = service.NewOrderedCompositeOnConnectHook(logger, hooks.slotted...)
 	return hooks, nil

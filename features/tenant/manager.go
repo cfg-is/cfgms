@@ -47,8 +47,8 @@ type Manager struct {
 	// suspension has already been recorded (Issue #4347).
 	suspendMu sync.Mutex
 
-	// contactsMu makes reading and replacing an administrator contact list one step.
-	contactsMu sync.Mutex
+	// recordMu makes changeRecord one step on this node.
+	recordMu sync.Mutex
 
 	// Root tenant resolution cache (root.go, Issue #4542).
 	rootMu         sync.Mutex
@@ -264,6 +264,39 @@ func (m *Manager) createTenantWithUniqueLabel(ctx context.Context, td *business.
 	return err
 }
 
+// changeRecord reads the tenant record, lets change edit it and writes it back. Every
+// change of a stored record by the Manager goes through here: the store writes the whole record, so a
+// write from an older read would put back what another request has just changed, such as
+// the administrator contacts. change must be quick, because it holds up the other changes.
+// The nodes of a cluster do not share the lock.
+func (m *Manager) changeRecord(ctx context.Context, tenantID string, change func(*business.TenantData)) (*business.TenantData, error) {
+	m.recordMu.Lock()
+	defer m.recordMu.Unlock()
+	td, err := m.store.GetTenant(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	change(td)
+	if err := m.store.UpdateTenant(ctx, td); err != nil {
+		return nil, fmt.Errorf("failed to update tenant: %w", err)
+	}
+	return td, nil
+}
+
+// withStoredContacts returns a copy of the requested metadata with the administrator
+// contacts of the stored metadata. The key is not caller-writable in a tenant update, so a
+// wholesale replacement of the metadata cannot drop or change it.
+func withStoredContacts(requested, stored map[string]string) map[string]string {
+	merged := make(map[string]string, len(requested)+1)
+	for k, v := range requested {
+		merged[k] = v
+	}
+	if contacts, ok := stored[MetaKeyAdminContacts]; ok {
+		merged[MetaKeyAdminContacts] = contacts
+	}
+	return merged
+}
+
 // UpdateTenant updates an existing tenant
 func (m *Manager) UpdateTenant(ctx context.Context, tenantID string, req *TenantRequest) (*business.TenantData, error) {
 	// Get existing tenant
@@ -300,24 +333,14 @@ func (m *Manager) UpdateTenant(ctx context.Context, tenantID string, req *Tenant
 	newType := req.Metadata[cfgpkg.MetaKeyConfigSourceType]
 	auditAction, auditURL := m.resolveConfigSourceAuditAction(oldType, newType, existing.Metadata, req.Metadata)
 
-	// Update fields
-	existing.Name = req.Name
-	existing.Description = req.Description
-	// The reserved admin-contacts key is not caller-writable here; carry it over
-	// from the stored tenant so a wholesale metadata replacement cannot drop it.
-	newMeta := make(map[string]string, len(req.Metadata)+1)
-	for k, v := range req.Metadata {
-		newMeta[k] = v
-	}
-	if contacts, ok := existing.Metadata[MetaKeyAdminContacts]; ok {
-		newMeta[MetaKeyAdminContacts] = contacts
-	}
-	existing.Metadata = newMeta
-	// Note: ParentID cannot be changed after creation to maintain hierarchy integrity
-
-	// Update in storage
-	if err := m.store.UpdateTenant(ctx, existing); err != nil {
-		return nil, fmt.Errorf("failed to update tenant: %w", err)
+	updated, err := m.changeRecord(ctx, tenantID, func(td *business.TenantData) {
+		td.Name = req.Name
+		td.Description = req.Description
+		td.Metadata = withStoredContacts(req.Metadata, td.Metadata)
+		// Note: ParentID cannot be changed after creation to maintain hierarchy integrity
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	// Emit audit event for config source lifecycle transition
@@ -325,14 +348,14 @@ func (m *Manager) UpdateTenant(ctx context.Context, tenantID string, req *Tenant
 		m.recordConfigSourceEvent(ctx, tenantID, auditURL, auditAction)
 	}
 
-	m.recordTenantLifecycleEvent(ctx, tenantID, existing.Name, "tenant_updated")
+	m.recordTenantLifecycleEvent(ctx, tenantID, updated.Name, "tenant_updated")
 
 	// Invalidate the config source cache so the next resolution reflects the new metadata.
 	if m.router != nil {
 		m.router.InvalidateTenantCache(tenantID)
 	}
 
-	return existing, nil
+	return updated, nil
 }
 
 // CascadeSuspendResult describes the outcome of a cascading suspend operation.
@@ -395,37 +418,33 @@ func (m *Manager) SuspendTenant(ctx context.Context, tenantID string) (*CascadeS
 		currentID := queue[0]
 		queue = queue[1:]
 
-		current, err := m.store.GetTenant(ctx, currentID)
-		if err != nil {
-			return nil, err
-		}
-
-		if currentID == tenantID {
-			current.DirectlySuspended = true
-			current.Status = business.TenantStatusSuspended
-		} else {
-			// Descendant: record cascade provenance. Keep DirectlySuspended if already set.
-			//
-			// Only claim provenance when the existing value names a tenant inside this
-			// subtree (BFS is level-order, so every already-visited ID is the target or a
-			// node above `current` within the target's subtree). Such a value is deeper
-			// than the target and is therefore superseded by it. A value naming a tenant
-			// outside the subtree is a strict ancestor of the target — a broader
-			// suspension — and must survive, otherwise restoring the target would
-			// reactivate a tenant contained by that outer suspension.
-			if current.CascadeSuspendedFrom == nil || visited[*current.CascadeSuspendedFrom] {
-				ancestorID := tenantID
-				current.CascadeSuspendedFrom = &ancestorID
-			}
-			if current.DirectlySuspended {
-				result.AlreadySuspended = append(result.AlreadySuspended, currentID)
-			} else {
+		_, err := m.changeRecord(ctx, currentID, func(current *business.TenantData) {
+			if currentID == tenantID {
+				current.DirectlySuspended = true
 				current.Status = business.TenantStatusSuspended
-				result.NewlyCascadeSuspended = append(result.NewlyCascadeSuspended, currentID)
+			} else {
+				// Descendant: record cascade provenance. Keep DirectlySuspended if already set.
+				//
+				// Only claim provenance when the existing value names a tenant inside this
+				// subtree (BFS is level-order, so every already-visited ID is the target or a
+				// node above `current` within the target's subtree). Such a value is deeper
+				// than the target and is therefore superseded by it. A value naming a tenant
+				// outside the subtree is a strict ancestor of the target — a broader
+				// suspension — and must survive, otherwise restoring the target would
+				// reactivate a tenant contained by that outer suspension.
+				if current.CascadeSuspendedFrom == nil || visited[*current.CascadeSuspendedFrom] {
+					ancestorID := tenantID
+					current.CascadeSuspendedFrom = &ancestorID
+				}
+				if current.DirectlySuspended {
+					result.AlreadySuspended = append(result.AlreadySuspended, currentID)
+				} else {
+					current.Status = business.TenantStatusSuspended
+					result.NewlyCascadeSuspended = append(result.NewlyCascadeSuspended, currentID)
+				}
 			}
-		}
-
-		if err := m.store.UpdateTenant(ctx, current); err != nil {
+		})
+		if err != nil {
 			return nil, err
 		}
 
@@ -500,16 +519,14 @@ func (m *Manager) RestoreTenant(ctx context.Context, tenantID string) (*CascadeR
 	}
 
 	// Clear the target's own direct suspension.
-	existing, err := m.store.GetTenant(ctx, tenantID)
+	existing, err := m.changeRecord(ctx, tenantID, func(td *business.TenantData) {
+		td.DirectlySuspended = false
+		// Keep cascade flag if it exists (target may be cascade-suspended by its own ancestor).
+		if td.CascadeSuspendedFrom == nil {
+			td.Status = business.TenantStatusActive
+		}
+	})
 	if err != nil {
-		return nil, err
-	}
-	existing.DirectlySuspended = false
-	// Keep cascade flag if it exists (target may be cascade-suspended by its own ancestor).
-	if existing.CascadeSuspendedFrom == nil {
-		existing.Status = business.TenantStatusActive
-	}
-	if err := m.store.UpdateTenant(ctx, existing); err != nil {
 		return nil, err
 	}
 
@@ -556,7 +573,10 @@ func (m *Manager) RestoreTenant(ctx context.Context, tenantID string) (*CascadeR
 				child.Status = business.TenantStatusActive
 				result.Restored = append(result.Restored, child.ID)
 			}
-			if err := m.store.UpdateTenant(ctx, child); err != nil {
+			// suspendMu keeps the suspension fields of child current since it was read.
+			if _, err := m.changeRecord(ctx, child.ID, func(td *business.TenantData) {
+				td.CascadeSuspendedFrom, td.Status = child.CascadeSuspendedFrom, child.Status
+			}); err != nil {
 				return nil, err
 			}
 			queue = append(queue, restoreWalkNode{id: child.ID, suspendedAncestor: childProvenanceAfterRestore(child)})

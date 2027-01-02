@@ -316,6 +316,7 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `rbac:revoke-role` | `DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}` |
 | `rbac:list-query-sets` | `GET /api/v1/rbac/query-sets`, `GET /api/v1/rbac/query-sets/kinds` |
 | `rbac:read-query-set` | `GET /api/v1/rbac/query-sets/{id}` |
+| `osquery:execute` | `POST /api/v1/query`, `POST /api/v1/query/raw` |
 | `api-key:delete` | `DELETE /api/v1/api-keys/{id}` |
 | `registration:create-token` | `POST /api/v1/registration/tokens` |
 | `registration:delete-token` | `DELETE /api/v1/registration/tokens/{token}` |
@@ -335,7 +336,7 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `refresh:approve` | `POST /api/v1/stewards/refresh/{pending_id}/approve` |
 | `refresh:reject` | `POST /api/v1/stewards/refresh/{pending_id}/reject` |
 | `steward:move` | `POST /api/v1/stewards/{id}/move` |
-| `steward:decommission` | `DELETE /api/v1/stewards/{id}` |
+| `steward:decommission` | `DELETE /api/v1/stewards/{id}`; `POST /api/v1/stewards/{id}/removal`; `POST /api/v1/stewards/{id}/actions/prepare` when the request body targets the steward |
 | `steward:rotate-credentials` | `POST /api/v1/stewards/{id}/credentials/rotate` |
 | `steward:move-identity` | `POST /api/v1/stewards/{id}/identity/move` |
 | `steward:tamper-restore` | `POST /api/v1/stewards/{id}/tamper/restore` |
@@ -415,7 +416,6 @@ The table lists every presence-gated permission. A route in the third column is 
 | `module:approve` | `POST /api/v1/modules/approvals/{address}/approve` | — | `403` |
 | `module:reject` | `POST /api/v1/modules/approvals/{address}/reject` | — | `403` |
 | `publisher-trust:add` | _(no route is registered for this permission)_ | — | `403` |
-| `osquery:execute` | `POST /api/v1/query`, `POST /api/v1/query/raw` | — | `403` |
 | `steward:execute-scripts` | _(none: a library script runs only as a workflow step, Epic #6900)_ | `POST /api/v1/runs/command`, `DELETE /api/v1/runs/{run_id}` | `403` |
 | `script:admin` | `PUT /api/v1/scripts/{id}/privilege`, `PUT /api/v1/scripts/{id}/versions/{version}/permissions` | `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}`, `GET /api/v1/scripts/{id}/versions/{version}/permissions` | `403` |
 | `script:publish` | `POST /api/v1/scripts`, `POST /api/v1/scripts/{id}/versions` | — | `403` |
@@ -440,11 +440,13 @@ The table lists every presence-gated permission. A route in the third column is 
 What the tap protects:
 
 - **Identities, credentials and authority:** creating or changing an account, registering a passkey, binding or rotating an admin certificate, allowing a software authenticator, creating an API key, writing or assigning a role, requesting a signing credential, approving a credential request, minting a rollout credential, and the one-time reveal of a directory credential.
-- **Code that runs on managed endpoints:** an approved module bundle is code that executes on every managed endpoint (`publisher-trust:add` is in the registry for the same reason); the same reach holds for a script run, a script's privilege, a Hyper-V provisioning profile, a workflow and its triggers, and installer artifacts, steward binaries and their rollout. An ad-hoc `osquery:execute` query dispatches SQL to fleet endpoints, and its rows may expose sensitive host state (process lists, open connections, listening ports).
+- **Code that runs on managed endpoints:** an approved module bundle is code that executes on every managed endpoint (`publisher-trust:add` is in the registry for the same reason); the same reach holds for a script run, a script's privilege, a Hyper-V provisioning profile, a workflow and its triggers, and installer artifacts, steward binaries and their rollout.
 - **Trust boundaries:** `registration:approve-by-cidr` admits every pending steward in an IP range in a single call; RFC1918 ranges collide across tenants, so the match set is a trust-boundary decision, not a convenience filter. A break-glass session, and its approval by a second root-scope operator, open a client tenant to a root-scope operator. `refresh:set-policy` sets a tenant's steward refresh policy. Approving a tenant deletion is irreversible — the subtree and all its resources are permanently removed.
 - **Who is warned:** the administrator contacts of a tenant receive its security notices (`PUT /api/v1/tenants/{id}/admin-contacts` under `tenant:update`).
 - **Standing permission for machines:** an automation grant, a content approval, a library's approval mode and the unattended-rollout setting each let automation act later with no person present.
 - **Content offered to other tenants:** sharing a published workflow lets every descendant tenant's users run it in their own tenants.
+
+`osquery:execute` takes no tap: a question reads devices and changes nothing (ADR-021 Decision 4). The query sets of the caller's roles limit what a question can read, an audit record is stored before a device is asked, each role has a limit on questions, and an unusual number of questions or devices raises an alarm.
 
 The exempt routes are reads, and actions that stop or remove something (cancel a run, halt a rollout, roll back an upgrade, disable or delete a trigger, delete a role, withdraw a workflow share). `POST /api/v1/runs/command` is exempt because each command already carries a per-action operator signature. For the same reason a signed-in account's run now of a library script needs no presence token: the execute handler refuses it without the account's signature over that exact run (`400 RUN_SIGNATURE_REQUIRED`). When the assurance policy of the account's own tenant or of a tenant above it requires presence for `workflow:execute`, the tap is needed as well.
 

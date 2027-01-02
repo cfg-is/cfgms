@@ -577,6 +577,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registration approval hook and approval resumes. Set the list once per version with
   `cfg workflow permissions set` or the drawer's Permissions tab. A run suspended at an approval gate
   before this change resumes under the received rule.
+- A question about the fleet needs no presence tap (Epic #6542). `POST /api/v1/query` and
+  `POST /api/v1/query/raw`, and with them `cfg query` and the web page `/query`, need a strong
+  sign-in and `osquery:execute`. API keys and scripts are refused.
 - **Breaking:** `PUT /api/v1/scripts/{id}/privilege` takes only `param_platform_bindings` and refuses
   `required_api_scope` with `400` `INVALID_REQUEST`; `cfg script set-privilege` has no `--scope`.
 - A library script's declared parameters now reach the script as environment variables

@@ -10,6 +10,8 @@ import (
 	"net/mail"
 	"sort"
 	"strings"
+
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 const (
@@ -97,29 +99,26 @@ func (m *Manager) SetAdminContacts(ctx context.Context, tenantID string, addrs [
 	if err != nil {
 		return nil, nil, err
 	}
-	m.contactsMu.Lock()
-	defer m.contactsMu.Unlock()
-	existing, err := m.store.GetTenant(ctx, tenantID)
-	if err != nil {
-		return nil, nil, err
-	}
-	before = AdminContactsFromMetadata(existing.Metadata)
-	md := make(map[string]string, len(existing.Metadata)+1)
-	for k, v := range existing.Metadata {
-		md[k] = v
-	}
-	if len(normalized) == 0 {
-		delete(md, MetaKeyAdminContacts)
-	} else {
-		encoded, err := json.Marshal(normalized)
-		if err != nil {
+	var encoded []byte
+	if len(normalized) > 0 {
+		if encoded, err = json.Marshal(normalized); err != nil {
 			return nil, nil, fmt.Errorf("failed to encode admin contacts: %w", err)
 		}
-		md[MetaKeyAdminContacts] = string(encoded)
 	}
-	existing.Metadata = md
-	if err := m.store.UpdateTenant(ctx, existing); err != nil {
-		return nil, nil, fmt.Errorf("failed to update tenant: %w", err)
+	_, err = m.changeRecord(ctx, tenantID, func(td *business.TenantData) {
+		before = AdminContactsFromMetadata(td.Metadata)
+		md := make(map[string]string, len(td.Metadata)+1)
+		for k, v := range td.Metadata {
+			md[k] = v
+		}
+		delete(md, MetaKeyAdminContacts)
+		if encoded != nil {
+			md[MetaKeyAdminContacts] = string(encoded)
+		}
+		td.Metadata = md
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return before, normalized, nil
 }

@@ -394,18 +394,18 @@ describe('QueryView refusals', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('no usable answer')
   })
 
-  it('a cancelled passkey tap asks nothing', async () => {
+  it('a cancelled step-up asks nothing', async () => {
     serve(() =>
       jsonResponse(
         401,
         { error: 'step_up_required' },
-        { 'WWW-Authenticate': 'CFGMS-StepUp realm="cfgms", required="strong", presence="required"' },
+        { 'WWW-Authenticate': 'CFGMS-StepUp realm="cfgms", required="strong"' },
       ),
     )
     renderView()
     await ask()
     fireEvent.click(await screen.findByTestId('step-up-cancel-btn'))
-    expect(await screen.findByRole('alert')).toHaveTextContent(/passkey check or tenant crossing was cancelled/)
+    expect(await screen.findByRole('alert')).toHaveTextContent(/sign-in check or tenant crossing was cancelled/)
     expect(queryCalls()).toHaveLength(1)
   })
 })

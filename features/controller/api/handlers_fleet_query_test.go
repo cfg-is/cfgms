@@ -136,7 +136,6 @@ func postFleetQuery(t *testing.T, server *Server, p *Principal, body any) *httpt
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/query", bytes.NewReader([]byte(encoded)))
 	req = req.WithContext(context.WithValue(withCallerTenant(req.Context(), p.TenantID), principalContextKey, p))
-	req.Header.Set(presenceTokenHeader, mintPresenceTokenFor(t, server, p.ID, req, "osquery:execute"))
 	rec := httptest.NewRecorder()
 	server.requirePermission("osquery", "execute")(http.HandlerFunc(server.handleFleetQuery)).ServeHTTP(rec, req)
 	return rec

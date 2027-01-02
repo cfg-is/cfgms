@@ -19,9 +19,10 @@ func init() { RegisterRoutes(registerStewardActionRoutes) }
 // the handler runs. The permission check is outermost: a caller without the grant
 // learns nothing about whether the steward exists.
 //
-// POST /stewards/{id}/actions/prepare serves both kinds from one path, so it picks
+// POST /stewards/{id}/actions/prepare serves every kind from one path, so it picks
 // the permission from the body's target_kind (see handlePrepareStewardAction) and
-// then applies the same gate as the action endpoint of that kind.
+// then applies the same gate as the endpoint of that kind. The kind "steward" is the
+// removal of the agent (routes_steward_removal.go).
 func registerStewardActionRoutes(s *Server, api *mux.Router) {
 	serviceHandler := s.tenantScopedStewardActionWrapper(s.handlePostStewardAction(stewardActionKindService))
 	processHandler := s.tenantScopedStewardActionWrapper(s.handlePostStewardAction(stewardActionKindProcess))
@@ -33,6 +34,8 @@ func registerStewardActionRoutes(s *Server, api *mux.Router) {
 
 	prepareService := s.requirePermission("steward", "service-control")(s.tenantScopedStewardActionWrapper(http.HandlerFunc(s.handlePrepareStewardAction)))
 	prepareProcess := s.requirePermission("steward", "process-control")(s.tenantScopedStewardActionWrapper(http.HandlerFunc(s.handlePrepareStewardAction)))
+	prepareRemoval := s.requirePermission("steward", "decommission")(s.recordScopedStewardWrapper(
+		"POST /api/v1/stewards/{id}/actions/prepare", http.HandlerFunc(s.handlePrepareStewardAction)))
 	api.Handle("/stewards/{id}/actions/prepare", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, stewardActionMaxBodyBytes)
 		raw, err := io.ReadAll(r.Body)
@@ -47,8 +50,10 @@ func registerStewardActionRoutes(s *Server, api *mux.Router) {
 			prepareService.ServeHTTP(w, r)
 		case stewardActionKindProcess:
 			prepareProcess.ServeHTTP(w, r)
+		case stewardActionKindSteward:
+			prepareRemoval.ServeHTTP(w, r)
 		default:
-			s.writeErrorResponse(w, http.StatusBadRequest, "target_kind must be service or process", "INVALID_ACTION")
+			s.writeErrorResponse(w, http.StatusBadRequest, "target_kind must be service, process or steward", "INVALID_ACTION")
 		}
 	})).Methods("POST")
 }
