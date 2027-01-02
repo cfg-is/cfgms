@@ -62,7 +62,7 @@ func invokeAs(t *testing.T, server *Server, caller *Principal, category string) 
 
 func setContacts(t *testing.T, server *Server, addrs ...string) {
 	t.Helper()
-	_, err := server.tenantManager.SetAdminContacts(context.Background(), "msp-a", addrs)
+	_, _, err := server.tenantManager.SetAdminContacts(context.Background(), "msp-a", addrs)
 	require.NoError(t, err)
 }
 

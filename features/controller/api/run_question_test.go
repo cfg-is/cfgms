@@ -302,7 +302,7 @@ func TestRunQuestion_TheAlarmNamesAWorkflow(t *testing.T) {
 	fqStored(t, server, nil, nil)
 	smtp := newEmailTestSMTPServer(t)
 	attachEmail(t, server, smtp)
-	_, err := server.tenantManager.SetAdminContacts(context.Background(), asMSPA, []string{"admin@acme-corp.example"})
+	_, _, err := server.tenantManager.SetAdminContacts(context.Background(), asMSPA, []string{"admin@acme-corp.example"})
 	require.NoError(t, err)
 	counters := pkgtesting.SetupTestRateCounterStore()
 	server.rateCounterStore = counters

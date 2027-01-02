@@ -5,9 +5,11 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -124,7 +126,7 @@ func TestAdminContacts_InvalidRejected(t *testing.T) {
 func TestAdminContacts_RootScopedCaller(t *testing.T) {
 	server := contactsTestTree(t)
 	ctx := context.Background()
-	_, err := server.tenantManager.SetAdminContacts(ctx, "msp-a", []string{"ops@example.com"})
+	_, _, err := server.tenantManager.SetAdminContacts(ctx, "msp-a", []string{"ops@example.com"})
 	require.NoError(t, err)
 	root := rootScopedPrincipal("root-op-1")
 
@@ -153,9 +155,9 @@ func TestAdminContacts_RootScopedCaller(t *testing.T) {
 func TestAdminContacts_TenantIsolation(t *testing.T) {
 	server := contactsTestTree(t)
 	ctx := context.Background()
-	_, err := server.tenantManager.SetAdminContacts(ctx, "msp-b", []string{"b@example.com"})
+	_, _, err := server.tenantManager.SetAdminContacts(ctx, "msp-b", []string{"b@example.com"})
 	require.NoError(t, err)
-	_, err = server.tenantManager.SetAdminContacts(ctx, "msp-a", []string{"a@example.com"})
+	_, _, err = server.tenantManager.SetAdminContacts(ctx, "msp-a", []string{"a@example.com"})
 	require.NoError(t, err)
 
 	adminA := contactsAdmin("msp-a")
@@ -180,7 +182,7 @@ func TestAdminContacts_TenantIsolation(t *testing.T) {
 func TestAdminContacts_GenericTenantEndpointsKeepAndRejectReservedKey(t *testing.T) {
 	server := contactsTestTree(t)
 	ctx := context.Background()
-	_, err := server.tenantManager.SetAdminContacts(ctx, "msp-a", []string{"a@example.com"})
+	_, _, err := server.tenantManager.SetAdminContacts(ctx, "msp-a", []string{"a@example.com"})
 	require.NoError(t, err)
 
 	// Update omitting metadata, and with other metadata, keeps the contacts.
@@ -227,4 +229,243 @@ func TestAdminContacts_AuditCarriesCountNotAddresses(t *testing.T) {
 	raw, _ := json.Marshal(entries[0])
 	assert.NotContains(t, string(raw), "secret-person@example.com")
 	assert.Contains(t, string(raw), "contact_count")
+}
+
+// routeContacts sends a request through the whole router with the Strong session in
+// auth, adding a presence tap for the request when tap is true.
+func routeContacts(t *testing.T, server *Server, path, auth, body string, tap bool) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(body))
+	req.Header.Set("Authorization", auth)
+	req.Header.Set("Content-Type", "application/json")
+	if tap {
+		withPresenceTap(t, server, req, "tenant:update")
+	}
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	return rec
+}
+
+const contactsPathMSPA = "/api/v1/tenants/msp-a/admin-contacts"
+
+func storedContacts(t *testing.T, server *Server) []string {
+	t.Helper()
+	got, err := server.tenantManager.GetAdminContacts(context.Background(), "msp-a")
+	require.NoError(t, err)
+	return got
+}
+
+func TestAdminContacts_RouterNeedsPresenceTap(t *testing.T) {
+	server := contactsTestTree(t)
+	setContacts(t, server, "old@acme-corp.example")
+	auth := newStrongBearerHeader(t, server, []string{"tenant:update"}, "msp-a")
+	body := `{"contacts":["new@acme-corp.example"]}`
+
+	rec := routeContacts(t, server, contactsPathMSPA, auth, body, false)
+	assertPresenceChallenge(t, rec, "tenant:update")
+	assert.Equal(t, []string{"old@acme-corp.example"}, storedContacts(t, server))
+
+	// A tap made for another request is refused.
+	other := httptest.NewRequest(http.MethodPut, contactsPathMSPA, strings.NewReader(`{"contacts":[]}`))
+	other.Header.Set("Authorization", auth)
+	withPresenceTap(t, server, other, "tenant:update")
+	req := httptest.NewRequest(http.MethodPut, contactsPathMSPA, strings.NewReader(body))
+	req.Header.Set("Authorization", auth)
+	req.Header.Set(presenceTokenHeader, other.Header.Get(presenceTokenHeader))
+	rec = httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+	assert.Equal(t, []string{"old@acme-corp.example"}, storedContacts(t, server))
+
+	rec = routeContacts(t, server, contactsPathMSPA, auth, body, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, []string{"new@acme-corp.example"}, storedContacts(t, server))
+
+	// The tenant update, the other route under tenant:update, takes no tap.
+	rec = routeContacts(t, server, "/api/v1/tenants/msp-a", auth, `{"name":"msp-a"}`, false)
+	assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+
+const contactsNotifiedAction = "tenant.admin_contacts_change_notified"
+
+// contactsChangeRecord returns the one record of the notice about a changed list.
+func contactsChangeRecord(t *testing.T, server *Server) *business.AuditEntry {
+	t.Helper()
+	entries := auditEntries(t, server, "msp-a")
+	require.Equal(t, 1, countAction(entries, contactsNotifiedAction))
+	e := findAuditEntryByAction(t, entries, contactsNotifiedAction)
+	assert.Equal(t, business.AuditSeverityHigh, e.Severity)
+	raw, err := json.Marshal(e)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "@acme-corp.example", "the record holds no address")
+	return e
+}
+
+func putContacts(t *testing.T, server *Server, p *Principal, body string) {
+	t.Helper()
+	rec := callContacts(t, server, http.MethodPut, "msp-a", p, body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+
+func TestAdminContacts_ChangeMailsTheListBefore(t *testing.T) {
+	smtp := newEmailTestSMTPServer(t)
+	server := contactsTestTree(t)
+	attachEmail(t, server, smtp)
+	setContacts(t, server, "old-one@acme-corp.example", "old-two@acme-corp.example")
+	rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: "carol-admin", TenantID: "msp-a", Permissions: []string{"tenant:read"}})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	acct, err := server.getAccount(context.Background(), "carol-admin")
+	require.NoError(t, err)
+	before := time.Now().UTC().Truncate(time.Second)
+
+	putContacts(t, server, &Principal{ID: acct.ID, TenantID: "msp-a", Assurance: session.AssuranceStrong},
+		`{"contacts":["fresh@acme-corp.example"]}`)
+
+	e := contactsChangeRecord(t, server)
+	assert.Equal(t, "sent", e.Details["outcome"])
+	assert.Equal(t, "platform", e.Details["sender"])
+	assert.Equal(t, acct.ID, e.UserID)
+
+	msgs := smtp.Messages()
+	require.Len(t, msgs, 1)
+	assert.Contains(t, msgs[0], "old-one@acme-corp.example")
+	assert.Contains(t, msgs[0], "old-two@acme-corp.example")
+	assert.Contains(t, msgs[0], "Subject: Administrator contacts changed on tenant msp-a")
+	assert.NotContains(t, msgs[0], "fresh@")
+	text := mailText(t, msgs[0])
+	assert.NotContains(t, text, "fresh@")
+	assert.Contains(t, text, "msp-a")
+	assert.Contains(t, text, "carol-admin")
+	assert.Contains(t, text, "tenant.admin_contacts_updated")
+	_, stamp, ok := strings.Cut(text, "Time: ")
+	require.True(t, ok, text)
+	at, err := time.Parse(time.RFC3339, strings.TrimSpace(strings.SplitN(stamp, "\n", 2)[0]))
+	require.NoError(t, err)
+	assert.False(t, at.Before(before))
+}
+
+// Clearing the list is a change: the addresses that were on it are told.
+func TestAdminContacts_ClearingTheListMailsIt(t *testing.T) {
+	smtp := newEmailTestSMTPServer(t)
+	server := contactsTestTree(t)
+	attachEmail(t, server, smtp)
+	setContacts(t, server, "old@acme-corp.example")
+
+	putContacts(t, server, contactsAdmin("msp-a"), `{"contacts":[]}`)
+
+	assert.Equal(t, "sent", contactsChangeRecord(t, server).Details["outcome"])
+	require.Len(t, smtp.Messages(), 1)
+	assert.Contains(t, smtp.Messages()[0], "old@acme-corp.example")
+}
+
+func TestAdminContacts_EmptyListBeforeSendsNoMail(t *testing.T) {
+	for name, configured := range map[string]bool{"email configured": true, "email not configured": false} {
+		t.Run(name, func(t *testing.T) {
+			smtp := newEmailTestSMTPServer(t)
+			server := contactsTestTree(t)
+			if configured {
+				attachEmail(t, server, smtp)
+			}
+			putContacts(t, server, contactsAdmin("msp-a"), `{"contacts":["first@acme-corp.example"]}`)
+			assert.Equal(t, "no_contacts", contactsChangeRecord(t, server).Details["outcome"])
+			assert.Empty(t, smtp.Messages())
+		})
+	}
+}
+
+func TestAdminContacts_UnchangedListSendsNothing(t *testing.T) {
+	smtp := newEmailTestSMTPServer(t)
+	server := contactsTestTree(t)
+	attachEmail(t, server, smtp)
+	setContacts(t, server, "a@acme-corp.example", "b@acme-corp.example")
+
+	putContacts(t, server, contactsAdmin("msp-a"),
+		`{"contacts":["B@Acme-Corp.example","a@acme-corp.example","a@acme-corp.example"]}`)
+
+	assert.False(t, hasAction(auditEntries(t, server, "msp-a"), contactsNotifiedAction))
+	assert.Empty(t, smtp.Messages())
+}
+
+func TestAdminContacts_MailProblemDoesNotFailTheChange(t *testing.T) {
+	for name, tc := range map[string]struct {
+		configured bool
+		outcome    string
+		sender     string
+	}{
+		"mail refused":   {configured: true, outcome: "failed", sender: "platform"},
+		"not configured": {configured: false, outcome: "not_configured", sender: "none"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := &captureAllLogger{}
+			smtp := newEmailTestSMTPServer(t)
+			smtp.rejectRcpt = true
+			server := seedRootTenant(t, setupCrossingTestServerWithLogger(t, logs))
+			_, err := server.tenantManager.CreateTenant(context.Background(), &tenant.TenantRequest{ID: "msp-a", ParentID: testRootTenantID})
+			require.NoError(t, err)
+			if tc.configured {
+				attachEmail(t, server, smtp)
+			}
+			setContacts(t, server, "old@acme-corp.example")
+
+			putContacts(t, server, contactsAdmin("msp-a"), `{"contacts":["new@acme-corp.example"]}`)
+
+			e := contactsChangeRecord(t, server)
+			assert.Equal(t, tc.outcome, e.Details["outcome"])
+			assert.Equal(t, tc.sender, e.Details["sender"])
+			assert.Equal(t, []string{"new@acme-corp.example"}, storedContacts(t, server))
+			assert.NotContains(t, logs.captured(), "@acme-corp.example", "addresses are never logged")
+		})
+	}
+}
+
+// readLimitedTenantStore is the real tenant store, except that reading one tenant
+// fails after a number of reads.
+type readLimitedTenantStore struct {
+	tenant.Store
+	id string
+
+	mu     sync.Mutex
+	reads  int
+	writes int
+}
+
+func (s *readLimitedTenantStore) GetTenant(ctx context.Context, id string) (*business.TenantData, error) {
+	if id == s.id {
+		s.mu.Lock()
+		s.reads--
+		failed := s.reads < 0
+		s.mu.Unlock()
+		if failed {
+			return nil, errors.New("tenant read unavailable")
+		}
+	}
+	return s.Store.GetTenant(ctx, id)
+}
+
+func (s *readLimitedTenantStore) UpdateTenant(ctx context.Context, td *business.TenantData) error {
+	s.mu.Lock()
+	s.writes++
+	s.mu.Unlock()
+	return s.Store.UpdateTenant(ctx, td)
+}
+
+func TestAdminContacts_UnreadableListBeforeRefusesTheChange(t *testing.T) {
+	server := contactsTestTree(t)
+	setContacts(t, server, "old@acme-corp.example")
+	v, ok := testTenantStores.Load(server.tenantManager)
+	require.True(t, ok)
+	real := v.(tenant.Store)
+	// One read finds the tenant of the request; the read of the list then fails.
+	wrapped := &readLimitedTenantStore{Store: real, id: "msp-a", reads: 1}
+	server.tenantManager = tenant.NewManager(wrapped, nil)
+
+	rec := callContacts(t, server, http.MethodPut, "msp-a", contactsAdmin("msp-a"), `{"contacts":["new@acme-corp.example"]}`)
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "UPDATE_FAILED")
+	assert.Zero(t, wrapped.writes, "nothing is stored")
+	td, err := real.GetTenant(context.Background(), "msp-a")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"old@acme-corp.example"}, tenant.AdminContactsFromMetadata(td.Metadata))
+	assert.False(t, hasAction(auditEntries(t, server, "msp-a"), contactsNotifiedAction))
 }

@@ -388,6 +388,47 @@ describe('SupportAccessView — contacts', () => {
     expect(screen.getAllByTestId('contact-item')).toHaveLength(2)
   })
 
+  it('saves after the passkey tap the controller asks for', async () => {
+    const state = { contacts: [] as string[] }
+    const taps: (string | null)[] = []
+    renderSession(mspSession, (url, init) => {
+      if (url.endsWith('/api/v1/webauthn/presence/begin')) {
+        return jsonResponse(200, {
+          publicKey: { challenge: 'Y2hhbGxlbmdl', timeout: 60000, rpId: 'localhost', allowCredentials: [], userVerification: 'required' },
+        })
+      }
+      if (url.endsWith('/api/v1/webauthn/presence/finish')) {
+        return jsonResponse(200, { presence_token: 'tap-token-1', expires_in: 30 })
+      }
+      if (url === contactsUrl && init?.method === 'PUT') {
+        const tap = new Headers(init.headers).get('X-Presence-Token')
+        taps.push(tap)
+        if (tap === null) {
+          return jsonResponse(401, { error: { code: 'STEP_UP', message: 'step-up required' } }, {
+            'WWW-Authenticate': 'CFGMS-StepUp realm="cfgms", required="strong", presence="required", permission="tenant:update"',
+          })
+        }
+      }
+      return contactsHandler(state)(url, init)
+    })
+    await signIn()
+    await screen.findByTestId('contacts-empty')
+    fireEvent.change(screen.getByTestId('contact-input'), { target: { value: 'ops@acme-corp.example' } })
+    fireEvent.click(screen.getByTestId('contact-add-btn'))
+    fireEvent.click(screen.getByTestId('contacts-save-btn'))
+    await waitFor(() => expect(screen.getByTestId('step-up-verify-btn')).toBeEnabled(), { timeout: 30_000 })
+    fireEvent.click(screen.getByTestId('step-up-verify-btn'))
+    expect(await screen.findByTestId('contacts-saved', {}, { timeout: 30_000 })).toBeInTheDocument()
+    expect(taps).toEqual([null, 'tap-token-1'])
+    expect(state.contacts).toEqual(['ops@acme-corp.example'])
+    const begin = fetchMock.mock.calls.find((c) => String(c[0]).endsWith('/presence/begin'))!
+    expect(JSON.parse(String((begin[1] as RequestInit).body))).toMatchObject({
+      method: 'PUT',
+      path: contactsUrl,
+      permission_id: 'tenant:update',
+    })
+  })
+
   it('shows a server validation error inline and keeps the draft', async () => {
     const state = { contacts: [] as string[] }
     renderSession(

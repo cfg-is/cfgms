@@ -89,7 +89,6 @@ var permissionAssurance = map[string]Requirement{
 	"notification:configure":              {Min: session.AssuranceStrong},                            // GET/PUT/POST /notifications/email... (Issue #4710)
 	"notification:configure-msp":          {Min: session.AssuranceStrong},                            // GET/PUT/DELETE /tenants/{id}/email-sender (Issue #6243)
 	"report:manage":                       {Min: session.AssuranceStrong},                            // POST/DELETE /reports/custom-templates, POST /reports/custom-templates/{id}/share
-	"tenant:update":                       {Min: session.AssuranceStrong},                            // PUT  /tenants/{id}
 	"tenant:manage":                       {Min: session.AssuranceStrong},                            // POST /tenants/{id}/suspend, POST /tenants/{id}/config-source/test
 	"tenant:crossing-grant":               {Min: session.AssuranceStrong},                            // POST /tenants/{id}/access-grants
 	"tenant:crossing-end":                 {Min: session.AssuranceStrong},                            // DELETE /tenants/{id}/access-grants/{crossing_id}
@@ -205,6 +204,11 @@ var permissionAssurance = map[string]Requirement{
 	// alert:acknowledge is intentionally absent: low-risk read-adjacent action.
 	"alert:silence":   {Min: session.AssuranceStrong},
 	"alert:unsilence": {Min: session.AssuranceStrong},
+
+	// A change of the administrator contacts, who receive the security notices of the
+	// tenant, takes a presence tap: PUT /tenants/{id}/admin-contacts (ADR-021 Decision 4).
+	// The tenant update itself, PUT /tenants/{id}, takes none.
+	"tenant:update": {Min: session.AssuranceStrong, RequireUserPresence: true, PresenceExemptRoutes: []string{"PUT /api/v1/tenants/{id}"}},
 
 	// Fleet queries (Issue #3569, #6542): gates POST /api/v1/query and
 	// POST /api/v1/query/raw.

@@ -3562,6 +3562,8 @@ Replace the tenant's administrator contact list.
 **Authentication:** Required  
 **Required permission:** `tenant:update`
 
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="tenant:update"` in the challenge. The token is bound to the exact request. `PUT /api/v1/tenants/{id}`, the other route under `tenant:update`, takes no tap. An API key is refused with `403`.
+
 **Request body:** `{"contacts": ["ops@example.com", "sec@example.com"]}`
 
 **Validation:**
@@ -3576,11 +3578,16 @@ Replace the tenant's administrator contact list.
 **Errors:**
 
 - `400 INVALID_CONTACTS`: an entry or the list failed validation. `400 INVALID_REQUEST`: the body is not JSON or lacks `contacts`.
+- `401` step-up challenge with `presence="required"`: no presence token, or one that does not match the request; the contacts are unchanged.
 - `401` tenant-crossing challenge: the caller is root-scoped and holds no active crossing on the tenant; the contacts are unchanged.
 - `403 ROOT_SCOPED_CANNOT_EDIT_CONTACTS`: the caller is root-scoped. This applies even with an active crossing, because the list is where the MSP is told about root's own access. Only the MSP edits it.
 - `404 TENANT_NOT_FOUND`: the tenant does not exist or is outside the caller's subtree. A client-tenant admin therefore cannot write its parent MSP's contacts.
 
 Every change is audited as `tenant.admin_contacts_updated` (tenant-scoped, high severity) with the number of addresses; the addresses themselves are not written to the audit detail.
+
+- `500 UPDATE_FAILED`: the stored list could not be read or the new one could not be written; nothing is changed.
+
+**Notice of a change.** When the stored list differs from the list before, the controller sends one mail through the controller-wide sender to the addresses of the list before. It names the tenant, the account that made the change (username) and the time, says that the list of administrator contacts was changed, and points to the console and the audit view. It does not name the addresses of the new list. The send is bounded at 20 seconds and runs after the response; a mail problem does not fail, delay or undo the change. The outcome is recorded as `tenant.admin_contacts_change_notified` (tenant-scoped, high severity) with `outcome` set to `sent`, `partial`, `failed`, `not_configured` or `no_contacts` (the list before was empty, so no mail is sent), and `sender` set to `platform` or `none`. The record holds no address. A request that leaves the list unchanged sends no mail and writes no such record.
 
 The reserved key cannot be set through the generic tenant endpoints: `POST /api/v1/tenants` and `PUT /api/v1/tenants/{id}` return `400 RESERVED_METADATA_KEY` when `metadata` contains `cfgms.admin_contacts`, and `PUT /api/v1/tenants/{id}` preserves the stored contacts when `metadata` is omitted or replaced.
 

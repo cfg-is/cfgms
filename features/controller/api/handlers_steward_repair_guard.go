@@ -362,7 +362,8 @@ func (s *Server) announceRepairContested(parent context.Context, record *busines
 				return s.composeRepairContestedEmail(ctx, record, source, contacts)
 			})
 		s.logger.Info("Repair contested notification",
-			"steward_id", logging.SanitizeLogValue(record.ID), "outcome", outcome, "sender", string(source))
+			"steward_id", logging.SanitizeLogValue(record.ID), "outcome", logging.SanitizeLogValue(outcome),
+			"sender", logging.SanitizeLogValue(string(source)))
 	}()
 }
 

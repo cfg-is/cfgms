@@ -141,8 +141,10 @@ func TestPermissionAssurance_TenantUpdateStrong(t *testing.T) {
 	require.True(t, found, "tenant:update must be in permissionAssurance")
 	assert.Equal(t, session.AssuranceStrong, req.Min,
 		"tenant:update must require AssuranceStrong (same bar as tenant:create)")
-	assert.False(t, req.RequireUserPresence,
-		"tenant:update must not require user presence (not a catastrophic operation)")
+	assert.True(t, req.RequireUserPresence,
+		"a change of the administrator contacts needs a presence tap")
+	assert.Equal(t, []string{"PUT /api/v1/tenants/{id}"}, req.PresenceExemptRoutes,
+		"the tenant update takes no tap; every other route under tenant:update does")
 }
 
 // TestPermissionAssurance_SubjectRoleBindingStrong is a REQUIRED test (Issue #3128 AC:
@@ -428,6 +430,7 @@ func TestPermissionAssurance_NonCatastrophicNoUserPresence(t *testing.T) {
 		"rbac:delete-query-set":       true,
 		"role:write":                  true,
 		"tenant:crossing-break-glass": true,
+		"tenant:update":               true, // The administrator contacts take a tap; the tenant update is exempt
 	}
 	for perm, req := range permissionAssurance {
 		if catastrophic[perm] {
