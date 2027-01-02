@@ -43,6 +43,8 @@ type diskHost struct {
 	// clusterDown makes the cluster cmdlets answer as they do for a cluster that is not
 	// there: the preamble asks with SilentlyContinue, so there is no error.
 	clusterDown bool
+	// answer replaces the output of a verb.
+	answer map[string]string
 	// before runs at the start of a verb, before it looks at anything.
 	before map[string]func()
 }
@@ -51,6 +53,7 @@ type hostFile struct {
 	content          string
 	locked           bool // the file cannot be removed
 	created, written int
+	parent           string // the disk that this one is a child of
 }
 
 type hostVM struct {
@@ -137,6 +140,9 @@ func (h *diskHost) ExecutePS(ctx context.Context, verb string, args map[string]s
 	if err := h.failEarly[verb]; err != nil {
 		return "", err
 	}
+	if out, ok := h.answer[verb]; ok {
+		return out, nil
+	}
 	out, err := h.run(verb, args)
 	if err == nil {
 		err = h.fail[verb]
@@ -156,7 +162,11 @@ func (h *diskHost) run(verb string, args map[string]string) (string, error) {
 		if f == nil {
 			return `{"exists":false}`, nil
 		}
-		return fmt.Sprintf(`{"exists":true,"created":"%d","content":"%d/%d"}`, f.created, f.written, len(f.content)), nil
+		checkpoint := h.files[strings.ToLower(checkpointOf(args["Path"]))]
+		return fmt.Sprintf(`{"exists":true,"created":"%d","content":"%d/%d","checkpoint":%t}`,
+			f.created, f.written, len(f.content), checkpoint != nil && checkpoint.written >= f.created), nil
+	case psFindDiskUser:
+		return h.findDiskUser(args["Path"], args["Created"])
 	case psRemoveDiskFile:
 		return "", h.removeDiskFile(args["Path"], args["Created"])
 	case psPrepRawImage:
@@ -238,6 +248,12 @@ func (h *diskHost) run(verb string, args map[string]string) (string, error) {
 	return "", nil
 }
 
+// checkpointOf returns the path of the checkpoint disk that the host makes for disk.
+func checkpointOf(disk string) string {
+	base, _ := splitWindowsExt(disk)
+	return base + "_6F9619FF-8B86-D011-B42D-00C04FC964FF.avhdx"
+}
+
 func (h *diskHost) describeVM(name string) (string, error) {
 	vm := h.vms[name]
 	if vm == nil {
@@ -266,6 +282,28 @@ func (h *diskHost) removeDiskFile(path, created string) error {
 	}
 	h.removeFile(path)
 	return nil
+}
+
+// findDiskUser does not model a disk file that cannot be read.
+func (h *diskHost) findDiskUser(path, created string) (string, error) {
+	if f := h.files[strings.ToLower(path)]; f == nil || fmt.Sprint(f.created) != created {
+		return "", fmt.Errorf("asked for a file that is not at %q", path)
+	}
+	for name, vm := range h.vms {
+		for _, disk := range vm.disks {
+			for disk != "" && !strings.EqualFold(disk, path) {
+				f := h.files[strings.ToLower(disk)]
+				if f == nil {
+					break
+				}
+				disk = f.parent
+			}
+			if strings.EqualFold(disk, path) {
+				return fmt.Sprintf(`{"vm":%q}`, name), nil
+			}
+		}
+	}
+	return `{"vm":""}`, nil
 }
 
 // startVM lets the guest write to its first disk.
@@ -363,7 +401,7 @@ func requireNothingMade(t *testing.T, h *diskHost) {
 	defer h.mu.Unlock()
 	for _, verb := range h.calls {
 		switch verb {
-		case psGetVM, psStatDiskFile, psGetClusterResourceOwner, psGetClusterOwnerNode:
+		case psGetVM, psStatDiskFile, psFindDiskUser, psGetClusterResourceOwner, psGetClusterOwnerNode:
 		default:
 			t.Errorf("a refused create ran %s", verb)
 		}

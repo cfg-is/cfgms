@@ -199,18 +199,71 @@ function Cfgms-IsPathTaken {
 
 # Cfgms-StatDiskFile reports whether anything is at $Path. created and content
 # make up the stamp that the provisioning record keeps of a file (DiskFile).
+# checkpoint is true when a file with the name that Hyper-V gives to a checkpoint disk
+# of $Path (<name>_<GUID>.avhdx, or .avhd; text after the GUID counts as well) is in the
+# same folder and can be a child of it.
 function Cfgms-StatDiskFile {
     param([Parameter(Mandatory)][string]$Path)
     if (-not (Cfgms-IsPathTaken -Path $Path)) { Write-Output '{"exists":false}'; return }
     $f = Get-Item -LiteralPath $Path -Force
     $length = 0
     if (-not $f.PSIsContainer) { $length = $f.Length }
+    $checkpoint = '^' + [regex]::Escape([System.IO.Path]::GetFileNameWithoutExtension($Path)) + '_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}.*\.avhdx?$'
+    $children = @([System.IO.Directory]::GetFiles([System.IO.Path]::GetDirectoryName($Path)) |
+        Where-Object { [System.IO.Path]::GetFileName($_) -match $checkpoint } |
+        Where-Object { Cfgms-CanBeChild -Disk $_ -Created $f.CreationTimeUtc.Ticks })
     $result = [ordered]@{
-        exists  = $true
-        created = [string]$f.CreationTimeUtc.Ticks
-        content = [string]$f.LastWriteTimeUtc.Ticks + '/' + [string]$length
+        exists     = $true
+        created    = [string]$f.CreationTimeUtc.Ticks
+        content    = [string]$f.LastWriteTimeUtc.Ticks + '/' + [string]$length
+        checkpoint = ($children.Count -gt 0)
     }
     ConvertTo-Json $result -Compress
+}
+
+# Cfgms-FindDiskUser reports the name of a VM on this host that has the file at $Path
+# (creation time $Created) as a disk or as a parent of one, also in a checkpoint; the
+# name is empty when there is none. It throws when it cannot tell.
+function Cfgms-FindDiskUser {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Created)
+    $user = ''
+    foreach ($vm in @(Get-VM)) {
+        try {
+            $drives = @(Get-VMHardDiskDrive -VM $vm) + @(Get-VMSnapshot -VM $vm | ForEach-Object { Get-VMHardDiskDrive -VMSnapshot $_ })
+            $disks = @($drives | ForEach-Object { $_.Path } | Where-Object { $_ -match '\.a?vhdx?$' } | Select-Object -Unique)
+            foreach ($disk in $disks) {
+                if (Cfgms-IsInDiskChain -Disk $disk -Path $Path -Created $Created) { $user = [string]$vm.Name }
+            }
+        } catch { throw ('the disks of VM ' + $vm.Name + ' cannot be read: ' + $_.Exception.Message) }
+        if ($user) { break }
+    }
+    ConvertTo-Json ([ordered]@{ vm = $user }) -Compress
+}
+
+# Cfgms-CanBeChild returns whether the disk file $Disk can be a child of a file with the
+# creation time $Created: it cannot when it was last written before that. Its own
+# creation time does not tell, because Windows can give a new file the one of a file that
+# was just removed. Five minutes are for hosts of a cluster whose clocks differ.
+function Cfgms-CanBeChild {
+    param([Parameter(Mandatory)][string]$Disk, [Parameter(Mandatory)][long]$Created)
+    return ((Get-Item -LiteralPath $Disk -Force).LastWriteTimeUtc.AddMinutes(5).Ticks -ge $Created)
+}
+
+# Cfgms-IsInDiskChain returns whether the file at $Path (creation time $Created) is
+# $Disk or one of its parents. The chain ends at a disk file that is gone or that is too
+# old to be a child of $Path.
+function Cfgms-IsInDiskChain {
+    param([Parameter(Mandatory)][string]$Disk, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][long]$Created)
+    $target = [System.IO.Path]::GetFullPath($Path)
+    $at = $Disk
+    while ($at) {
+        if ([System.IO.Path]::GetFullPath($at) -eq $target) { return $true }
+        if (-not (Cfgms-IsPathTaken -Path $at)) { return $false }
+        if ((Get-Item -LiteralPath $at -Force).CreationTimeUtc.Ticks -eq $Created) { return $true } # the same file by another path
+        if (-not (Cfgms-CanBeChild -Disk $at -Created $Created)) { return $false }
+        $at = (Get-VHD -Path $at).ParentPath
+    }
+    return $false
 }
 
 # Cfgms-RequireFreePath throws the text that the Go side looks for

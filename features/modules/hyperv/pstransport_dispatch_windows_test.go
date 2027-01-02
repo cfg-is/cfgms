@@ -430,6 +430,7 @@ var knownPSCommands = map[string]string{
 	"psPrepCloudBootDisk":             psPrepCloudBootDisk,
 	"psPrepRawImage":                  psPrepRawImage,
 	"psStatDiskFile":                  psStatDiskFile,
+	"psFindDiskUser":                  psFindDiskUser,
 	"psRemoveDiskFile":                psRemoveDiskFile,
 	"psCreateVMFromDisk":              psCreateVMFromDisk,
 	"psSetHddFirstBoot":               psSetHddFirstBoot,
@@ -789,6 +790,20 @@ func TestPSHost_ExistingFileIsNotReplaced(t *testing.T) {
 	assert.Equal(t, first, stat(disk), "the stamp of an unchanged file stays the same")
 	assert.True(t, DiskFile{Since: started}.fits(first), "the file's time is read as the time that it was made")
 
+	const guid = "_6F9619FF-8B86-D011-B42D-00C04FC964FF"
+	write("disk [1]_2"+guid+".avhdx", "checkpoint of disk [1]_2.vhdx")
+	write("disk 1"+guid+".avhdx", "checkpoint of disk 1.vhdx")
+	write("disk [1]"+guid+".txt", "another kind of file")
+	assert.Equal(t, first, stat(disk), "files of others do not count")
+	for _, name := range []string{"DISK [1]" + guid + ".avhdx", "disk [1]" + guid + "-AutoRecovery.avhdx"} {
+		checkpoint := write(name, "checkpoint")
+		assert.True(t, stat(disk).checkpoint, name)
+		require.NoError(t, os.Chtimes(checkpoint, lastYear, lastYear))
+		assert.False(t, stat(disk).checkpoint, "older than the disk")
+		require.NoError(t, os.Remove(checkpoint))
+	}
+	assert.Equal(t, first, stat(disk))
+
 	write(filepath.Base(disk), "kept data")
 	write(filepath.Base(temp), "kept data")
 	assert.Equal(t, first.created, stat(disk).created)
@@ -871,6 +886,79 @@ $script:drives | ForEach-Object { Write-Output ($_.VMName + '|' + $_.Path) }`, n
 	_, err := run(`Cfgms-AttachSeedDisk -Name 'web-01' -SeedPath 'C:\VMs\other.vhdx'`)
 	require.Error(t, err)
 	assert.Contains(t, strings.Join(strings.Fields(err.Error()), ""), "connectedtothevirtualmachineweb-02", "PowerShell can wrap the message")
+}
+
+// hyperVReadCmdlets stands in for the cmdlets that Cfgms-FindDiskUser reads the host
+// with. $vms holds the disks of each VM, $snapshots the disks of its checkpoint. A disk
+// file of this Get-VHD holds the path of its parent, or "unreadable".
+const hyperVReadCmdlets = `
+function Get-VM { foreach ($n in $vms.Keys) { [pscustomobject]@{ Name = $n } } }
+function Get-VMSnapshot { param($VM) if ($snapshots[$VM.Name]) { $VM } }
+function Get-VMHardDiskDrive {
+    param($VM, $VMSnapshot)
+    $paths = if ($VM) { $vms[$VM.Name] } else { $snapshots[$VMSnapshot.Name] }
+    foreach ($p in $paths) { [pscustomobject]@{ Path = $p } }
+}
+function Get-VHD {
+    param($Path)
+    $parent = [System.IO.File]::ReadAllText($Path)
+    if ($parent -eq 'unreadable') { throw 'the disk is damaged' }
+    [pscustomobject]@{ ParentPath = $parent }
+}
+`
+
+// TestPSHost_FindDiskUser runs the production function in a real PowerShell, with
+// stand-ins for the Hyper-V cmdlets that it calls.
+func TestPSHost_FindDiskUser(t *testing.T) {
+	tr := newTestPSHost(t)
+	dir := t.TempDir()
+	file := func(name, parent string) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(parent), 0o600))
+		return path
+	}
+	disk := file("disk [1].vhdx", "")
+	// Files that are made at once can have the same creation time.
+	_, err := tr.runFresh(context.Background(), "SetAge", fmt.Sprintf(
+		`[System.IO.File]::SetCreationTimeUtc('%s', [DateTime]::UtcNow.AddMinutes(-1))`, disk), nil)
+	require.NoError(t, err)
+	child := file("mine.vhdx", disk)
+	grandchild := file("mine_2.avhdx", child)
+	other := file("other.vhdx", "")
+	orphan := file("orphan.vhdx", filepath.Join(dir, "gone.vhdx"))
+	oldDamaged, newDamaged := file("old.vhdx", "unreadable"), file("new.vhdx", "unreadable")
+	lastHour := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(oldDamaged, lastHour, lastHour))
+	state, err := (&hypervModule{transport: tr}).statDiskFile(context.Background(), disk)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name, vms, snapshots, want string
+	}{
+		{"no VM", ``, ``, `{"vm":""}`},
+		{"VMs without disks", `'a' = @(); 'b' = @('')`, ``, `{"vm":""}`},
+		{"other disks", fmt.Sprintf(`'a' = @('%s', 'Disk 2 1.00 GB'); 'b' = @('%s', '%s')`, other, orphan, filepath.Join(dir, "none.vhdx")), ``, `{"vm":""}`},
+		{"the disk itself", fmt.Sprintf(`'a' = @('%s'); 'b' = @('%s')`, other, strings.ToUpper(disk)), ``, `{"vm":"b"}`},
+		{"a child of a child", fmt.Sprintf(`'a' = @('%s', '%s')`, other, grandchild), ``, `{"vm":"a"}`},
+		{"only in a checkpoint", fmt.Sprintf(`'a' = @('%s')`, other), fmt.Sprintf(`'a' = @('%s')`, child), `{"vm":"a"}`},
+		{"a damaged older disk", fmt.Sprintf(`'a' = @('%s')`, oldDamaged), ``, `{"vm":""}`},
+		{"a damaged newer disk", fmt.Sprintf(`'a' = @('%s')`, newDamaged), ``, ""},
+		{"a volume that is not there", `'a' = @('C:\ClusterStorage\cfgms-none\disk.vhdx')`, ``, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := tr.runFresh(context.Background(), "FindDiskUser", fmt.Sprintf(
+				"$vms = @{ %s }\n$snapshots = @{ %s }\n%s\nCfgms-FindDiskUser -Path '%s' -Created '%s'",
+				tc.vms, tc.snapshots, hyperVReadCmdlets, disk, state.created), nil)
+			if tc.want == "" {
+				require.Error(t, err)
+				assert.Contains(t, strings.Join(strings.Fields(err.Error()), ""), "thedisksofVMacannotberead", "PowerShell can wrap the message")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, strings.TrimSpace(out))
+		})
+	}
 }
 
 // TestPreamble_PossibleOwnersFilterUsesStringCoercion guards the regression the

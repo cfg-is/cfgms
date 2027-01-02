@@ -147,8 +147,10 @@ var psDispatchTable = map[string]psVerbSpec{
 		psStr("ImagePath"), psStr("VhdPath"), psIntParam("ResizeBytes"),
 	}},
 	// Fresh process: the copy of a large image takes minutes.
-	psPrepRawImage:   {"PrepRawImage", psModeFresh, []psParamSpec{psStr("ImagePath"), psStr("TempPath")}},
-	psStatDiskFile:   {"StatDiskFile", psModeHost, []psParamSpec{psStr("Path")}},
+	psPrepRawImage: {"PrepRawImage", psModeFresh, []psParamSpec{psStr("ImagePath"), psStr("TempPath")}},
+	psStatDiskFile: {"StatDiskFile", psModeHost, []psParamSpec{psStr("Path")}},
+	// Fresh process: it reads the disks of every VM on the host.
+	psFindDiskUser:   {"FindDiskUser", psModeFresh, []psParamSpec{psStr("Path"), psStr("Created")}},
 	psRemoveDiskFile: {"RemoveDiskFile", psModeHost, []psParamSpec{psStr("Path"), psStr("Created")}},
 	// Persistent host (like Cfgms-CreateVM): New-VM does not mount the disk.
 	psCreateVMFromDisk: {"CreateVMFromDisk", psModeHost, []psParamSpec{

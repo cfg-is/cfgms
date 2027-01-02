@@ -1555,16 +1555,172 @@ func TestFailedStart_TriesUsedUp(t *testing.T) {
 	}
 }
 
-// TestExistingDisk_VHDPathOfTheSeedDisk: the disk and the seed disk cannot be one
-// file. The VM that a recreate would replace is kept.
+// TestExistingDisk_CheckpointOfTheHalfMadeDisk: a VM that somebody made from the
+// half-made disk can run on a checkpoint. The disk file does not change then, but the
+// checkpoint needs it.
+func TestExistingDisk_CheckpointOfTheHalfMadeDisk(t *testing.T) {
+	for _, tc := range diskCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.fail[tc.create] = errors.New("step failed")
+			require.ErrorContains(t, setDiskVM(m, tc.config(nil)), "step failed")
+			delete(host.fail, tc.create)
+			made := host.content(diskPath)
+			require.NotEmpty(t, made)
+
+			host.put(checkpointOf(diskPath), "guest data")
+			for range 2 { // the refusal does not change the record
+				host.forgetCalls()
+				requireRefused(t, setDiskVM(m, tc.config(nil)), diskPath)
+				requireNothingMade(t, host)
+			}
+			assert.Equal(t, made, host.content(diskPath))
+			assert.Equal(t, "guest data", host.content(checkpointOf(diskPath)))
+
+			host.removeFile(checkpointOf(diskPath))
+			require.NoError(t, setDiskVM(m, tc.config(nil)))
+			assert.Equal(t, "Running", host.vms[diskVM].state)
+		})
+	}
+}
+
+// TestExistingDisk_OldCheckpointFile: a checkpoint disk that is older than the
+// half-made disk belongs to an earlier disk with that name.
+func TestExistingDisk_OldCheckpointFile(t *testing.T) {
+	host := newDiskHost()
+	m := diskModule(t, host)
+	cfg := diskCases()[0].config(nil)
+	host.put(checkpointOf(diskPath), "old data")
+	host.fail[psPrepCloudBootDisk] = errors.New("step failed")
+	require.ErrorContains(t, setDiskVM(m, cfg), "step failed")
+	delete(host.fail, psPrepCloudBootDisk)
+	require.NoError(t, setDiskVM(m, cfg))
+	assert.Equal(t, "old data", host.content(checkpointOf(diskPath)))
+}
+
+// TestExistingDisk_AnotherVMUsesTheHalfMadeDisk: a VM on the host has the file as its
+// disk, or has a child disk of it with a name and folder of its own.
+func TestExistingDisk_AnotherVMUsesTheHalfMadeDisk(t *testing.T) {
+	const child, grandchild = `D:\disks\mine.vhdx`, `D:\disks\mine-2.vhdx`
+	for _, tc := range diskCases() {
+		for name, disk := range map[string]string{"itself": diskPath, "a child": child, "a child of a child": grandchild} {
+			t.Run(tc.name+", "+name, func(t *testing.T) {
+				host := newDiskHost()
+				m := diskModule(t, host)
+				host.fail[tc.create] = errors.New("step failed")
+				require.ErrorContains(t, setDiskVM(m, tc.config(nil)), "step failed")
+				delete(host.fail, tc.create)
+				made := host.content(diskPath)
+				require.NotEmpty(t, made)
+
+				host.put(child, "guest data")
+				host.files[strings.ToLower(child)].parent = diskPath
+				host.put(grandchild, "guest data")
+				host.files[strings.ToLower(grandchild)].parent = child
+				host.vms["by-hand"] = &hostVM{disks: []string{`D:\disks\gone.vhdx`, disk}, state: "Off"}
+				for range 2 { // the refusal does not change the record
+					host.forgetCalls()
+					requireRefused(t, setDiskVM(m, tc.config(nil)), diskPath)
+					requireNothingMade(t, host)
+				}
+				assert.Equal(t, made, host.content(diskPath))
+
+				host.vms["by-hand"].disks = []string{`D:\disks\gone.vhdx`}
+				require.NoError(t, setDiskVM(m, tc.config(nil)))
+				assert.Equal(t, "Running", host.vms[diskVM].state)
+			})
+		}
+	}
+}
+
+// TestExistingDisk_AnotherVMUsesTheTempFile: the temporary file is claimed in the same
+// way.
+func TestExistingDisk_AnotherVMUsesTheTempFile(t *testing.T) {
+	host := newDiskHost()
+	m := diskModule(t, host)
+	cfg := diskCases()[0].config(nil)
+	host.fail[psPrepRawImage] = errors.New("step failed")
+	require.ErrorContains(t, setDiskVM(m, cfg), "step failed")
+	delete(host.fail, psPrepRawImage)
+	host.vms["by-hand"] = &hostVM{disks: []string{diskTemp}, state: "Off"}
+	host.forgetCalls()
+	requireRefused(t, setDiskVM(m, cfg), diskTemp)
+	requireNothingMade(t, host)
+}
+
+// TestExistingDisk_DiskUserNotKnown: without an answer about the VMs of the host the
+// half-made disk stays, and the next try asks again.
+func TestExistingDisk_DiskUserNotKnown(t *testing.T) {
+	for name, answer := range map[string]string{"error": "", "empty": "", "no name": "{}", "not JSON": "VM"} {
+		t.Run(name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			cfg := diskCases()[0].config(nil)
+			host.fail[psPrepCloudBootDisk] = errors.New("step failed")
+			require.ErrorContains(t, setDiskVM(m, cfg), "step failed")
+			delete(host.fail, psPrepCloudBootDisk)
+			host.forgetCalls()
+			if name == "error" {
+				host.failEarly[psFindDiskUser] = errors.New("the disks of VM old-01 cannot be read")
+				require.ErrorContains(t, setDiskVM(m, cfg), "old-01")
+			} else {
+				host.answer = map[string]string{psFindDiskUser: answer}
+				require.ErrorContains(t, setDiskVM(m, cfg), "the host gave no answer")
+			}
+			requireNothingMade(t, host)
+			assert.Equal(t, "cloud image", host.content(diskPath))
+			host.failEarly, host.answer = map[string]error{}, nil
+			require.NoError(t, setDiskVM(m, cfg))
+		})
+	}
+}
+
+// TestFailedStart_SeedWithACheckpoint: a checkpoint of the VM whose first start failed
+// does not stop the next try, which makes a new seed disk.
+func TestFailedStart_SeedWithACheckpoint(t *testing.T) {
+	host := newDiskHost()
+	m := diskModule(t, host)
+	cfg := diskCases()[0].config(nil)
+	host.fail[psStartVM] = errors.New("not enough memory")
+	require.ErrorContains(t, setDiskVM(m, cfg), "not enough memory")
+	delete(host.fail, psStartVM)
+	host.put(checkpointOf(diskPath), "checkpoint")
+	host.put(checkpointOf(diskSeed), "checkpoint")
+	require.NoError(t, setDiskVM(m, cfg))
+	assert.Equal(t, "Running", host.vms[diskVM].state)
+	assert.Equal(t, 2, host.count(psNewSeedVHD))
+}
+
+// TestRecreate_DiskWithACheckpoint: recreate still replaces the disk of its VM.
+func TestRecreate_DiskWithACheckpoint(t *testing.T) {
+	for _, tc := range diskCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			require.NoError(t, setDiskVM(m, tc.config(nil)))
+			host.put(checkpointOf(diskPath), "guest data")
+			host.forgetCalls()
+			require.NoError(t, setDiskVM(m, tc.config(map[string]interface{}{"on_existing": "recreate"})))
+			assert.Equal(t, 1, host.count(psRemoveVM))
+			assert.Equal(t, 1, host.count(tc.create))
+		})
+	}
+}
+
+// TestExistingDisk_VHDPathOfTheSeedDisk: the disk cannot have the file name of the seed
+// disk, in the same folder or in another one. The VM that a recreate would replace is kept.
 func TestExistingDisk_VHDPathOfTheSeedDisk(t *testing.T) {
 	for _, c := range diskCases() {
 		t.Run(c.name, func(t *testing.T) {
 			host := newDiskHost()
 			m := diskModule(t, host)
 			atSeed := map[string]interface{}{"vhd_path": strings.ToUpper(diskSeed[:1]) + strings.ToLower(diskSeed[1:])}
-			require.ErrorContains(t, setDiskVM(m, c.config(atSeed)), "use another vhd_path")
-			requireNothingMade(t, host)
+			for _, seedDir := range []string{`C:\cfgms\seed`, ""} {
+				m.seedDir = seedDir
+				require.ErrorContains(t, setDiskVM(m, c.config(atSeed)), "use another vhd_path")
+				requireNothingMade(t, host)
+			}
 
 			require.NoError(t, setDiskVM(m, c.config(nil)))
 			atSeed["on_existing"] = "recreate"
@@ -2345,6 +2501,51 @@ func TestHARoleRemoved_RecordStaysOnTheCSV(t *testing.T) {
 	assert.Equal(t, "guest data", host.content(csvVHDPath))
 	requireRecordOnlyOn(t, m, diskVM, true)
 	require.NoError(t, setDiskVM(m, config(true, map[string]interface{}{"on_existing": "recreate"})))
+}
+
+// TestHARoleChanged_AfterAFailedCreate: a create with ha_role looks for the record on
+// the CSV, one without it in the host-local store. So the new try does not find the
+// record, keeps each file of the failed create and names it, until somebody has
+// removed them.
+func TestHARoleChanged_AfterAFailedCreate(t *testing.T) {
+	tempPath := tempDiskPath(&VMConfig{VHDPath: csvVHDPath, Source: &SourceConfig{OSFamily: "linux", Image: "image.raw"}})
+	cases := map[string]struct {
+		step string
+		left []string
+	}{
+		"temporary file": {psPrepRawImage, []string{tempPath}},
+		"disk":           {psCreateVMFromDisk, []string{csvVHDPath}},
+		"disk and seed":  {psStartVM, []string{csvVHDPath, seedVHDPath(diskVM, csvVHDPath, `C:\cfgms\seed`)}},
+	}
+	for name, tc := range cases {
+		changed := func(t *testing.T, haRole bool) {
+			host := newDiskHost()
+			m, config := clusterDiskModule(t, host)
+			host.fail[tc.step] = errors.New("step failed")
+			require.ErrorContains(t, setDiskVM(m, config(haRole, nil)), "step failed")
+			delete(host.fail, tc.step)
+			delete(host.vms, diskVM) // by hand, where there is one
+			files := maps.Clone(host.files)
+			require.Len(t, files, len(tc.left))
+
+			host.forgetCalls()
+			err := setDiskVM(m, config(!haRole, nil))
+			for _, path := range tc.left {
+				requireRefused(t, err, path)
+			}
+			requireNothingMade(t, host)
+			assert.Equal(t, files, host.files)
+			assert.Empty(t, host.roles)
+
+			for _, path := range tc.left {
+				host.removeFile(path)
+			}
+			require.NoError(t, setDiskVM(m, config(!haRole, nil)))
+			assert.Equal(t, "Running", host.vms[diskVM].state)
+		}
+		t.Run(name+", ha_role added", func(t *testing.T) { changed(t, false) })
+		t.Run(name+", ha_role removed", func(t *testing.T) { changed(t, true) })
+	}
 }
 
 // TestHARoleAdded_TwoRecords: when both places have a record, the one on the CSV

@@ -399,16 +399,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   disk of a linux source), and leaves that file as it is. Before, a VM from a cloud image replaced
   a file at `vhd_path` with no message. The error names the file and says what to do. A new try
   still replaces the unfinished files of an earlier try of the same VM, except a disk from which the
-  VM was started. With `on_existing: recreate` the check comes before the VM is removed, and the
-  VM's disk at `vhd_path` is replaced when the provisioning record names it, now also for an ISO
-  source. A VM that an earlier build made has no disk in its record: a rebuild at the same
-  `vhd_path` is refused, so use another path, and remove a seed disk file that the earlier build
-  left. When a VM that this build made on this host is gone during its install, the create is
-  refused while the disk is there; before, the module waited with no error. The clean-up of the seed
-  disk still goes by its file name. When `ha_role` is added to a VM on a Cluster Shared Volume, the
-  host that has the VM takes its provisioning record to that volume before it registers the cluster
-  role, so a rebuild still finds the disk that the record names. After `ha_role` is removed from a VM
-  with its record there, a rebuild at the same `vhd_path` is refused.
+  VM was started, a disk that another VM on the host uses or that has a checkpoint disk next to it,
+  and the files of a VM on a Cluster Shared Volume for which `ha_role` was added or removed in
+  between. With `on_existing: recreate` the check comes before the VM is removed, and the VM's disk
+  at `vhd_path` is replaced when the provisioning record names it, now also for an ISO source. A VM
+  that an earlier build made has no disk in its record: a rebuild at the same `vhd_path` is refused,
+  so use another path, and remove a seed disk file that the earlier build left. When a VM that this
+  build made on this host is gone during its install, the create is refused while the disk is there;
+  before, the module waited with no error. The clean-up of the seed disk still goes by its file
+  name. When `ha_role` is added to a VM on a Cluster Shared Volume, the host that has the VM takes
+  its provisioning record to that volume before it registers the cluster role, so a rebuild still
+  finds the disk that the record names. After `ha_role` is removed from a VM with its record there,
+  a rebuild at the same `vhd_path` is refused.
 - The configuration and reboot-window routes of a steward, the launcher rollout writes that name a
   steward and the rollback routes answer `500` when the recorded tenant of the steward cannot be
   read (Issue #7477). A write then stores, deletes and sends nothing.
@@ -730,7 +732,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enough free memory, can start on a later try. Before, each later try for a cloud image or a Linux
   ISO failed because the seed disk of the first one was still connected to the VM, and the reported
   error was about the seed disk. A later try also adds no second DVD drive for the same ISO. A create
-  from `source` with a `vhd_path` that is the path of the VM's own seed disk is refused.
+  from `source` with a `vhd_path` that has the file name of the VM's own seed disk is refused.
 - A steward run that a monitor event starts gives the module the same configuration, with the same
   values and types, as a normal run (Issue #7755). Such a run for a Hyper-V VM found no `memory_mb`,
   `cpu_count` and `generation` and failed, so a VM that somebody switched off stayed off until the

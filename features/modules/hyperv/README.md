@@ -420,10 +420,10 @@ A file at one of these paths that is not covered below stops the create. The err
 names the file, and no VM, no seed disk and no cluster role is made. To go on, use
 another `vhd_path`, or move or remove the file by hand; the next convergence cycle
 then creates the VM. A seed disk file has to be moved or removed: with `seed_dir` set,
-its path does not depend on `vhd_path`. `vhd_path` itself cannot be the path of the
-VM's seed disk. The create also leaves a file alone that
-appears after this first look, but what the create has made by then stays. When the
-volume of a path is not available, the create stops as well.
+its path does not depend on `vhd_path`. `vhd_path` itself cannot have the
+file name of the VM's seed disk. The create also leaves a file alone that appears after
+this first look, but what the create has made by then stays. When the volume of a path is
+not available, the create stops as well.
 
 So the create is also refused for:
 
@@ -449,8 +449,12 @@ Two kinds of files are replaced:
   because the steward stopped, the claim is good only for a file that was created
   within two minutes and last written within ten minutes of it. (Windows can give a new
   file the creation time of one that was just removed from its path; that time counts
-  too.) The claim on the disk ends before CFGMS starts the VM, when the module sees the
-  VM running, and after a storage move.
+  too.) The disk and the temporary file are also kept when a VM on this host has the file
+  as a disk, or as a parent of a disk or checkpoint, and when a checkpoint disk
+  (`<name>_<GUID>.avhdx`) that is not older than the file is next to it. When the module
+  cannot find this out, the create stops with an error.
+  The claim on the disk ends before CFGMS starts the VM, when the module sees the VM
+  running, and after a storage move.
 - **The old disk, with `on_existing: recreate`**: the file at `vhd_path`, when the
   provisioning record names it and it is the first disk of the VM that is removed. Any
   other file that stops the create is found *before* the VM is removed. When a rebuild
@@ -476,9 +480,16 @@ to the [shared volume](#cluster-visible-provisioning-record-for-ha_role-vms-2447
 before it registers the cluster role. When `ha_role` is removed, the record stays there
 and the module no longer reads it: a rebuild at the same `vhd_path` is then refused,
 before the VM is removed. So rebuild such a VM while `ha_role` is still declared, or use
-another `vhd_path` and remove a seed disk file that is left. A VM that
-never had a `source` block has no provisioning record, so its create is refused by any
-file at `vhd_path`.
+another `vhd_path` and remove a seed disk file that is left.
+
+On a Cluster Shared Volume, a new try finds the files of a failed create only when
+`ha_role` is as it was. When `ha_role` was added or removed in between and no VM is there,
+the new try stops at each file that the failed create left at a path it needs: the disk,
+the temporary file and the seed disk. The error names them. Move or remove them by hand;
+the next convergence cycle then creates the VM.
+
+A VM that never had a `source` block has no provisioning record, so its create is refused
+by any file at `vhd_path`.
 
 ### Provisioning state machine
 

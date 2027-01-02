@@ -36,8 +36,13 @@ var ErrDiskFileExists = errors.New("hyperv: a file is already at the path of a n
 
 const (
 	// psStatDiskFile reports whether a file is at $Path, as JSON
-	// {"exists":bool,"created":"<ticks>","content":"<last write>/<length>"}.
+	// {"exists":bool,"created":"<ticks>","content":"<last write>/<length>","checkpoint":bool}.
 	psStatDiskFile = `Cfgms-StatDiskFile`
+
+	// psFindDiskUser reports, as JSON {"vm":"<name>"}, a VM on this host that has the
+	// file at $Path with the creation time $Created in the parent chain of a disk. The
+	// name is empty when there is none.
+	psFindDiskUser = `Cfgms-FindDiskUser`
 
 	// psRemoveDiskFile removes the file at $Path when its creation time is
 	// $Created. It does nothing when no file is there.
@@ -93,6 +98,9 @@ type diskFileState struct {
 	exists  bool
 	created string // creation time in ticks; stays the same while the file is written to
 	content string // last write time and length
+	// checkpoint is true when a checkpoint disk next to it can be one of this file. The
+	// VM that has the checkpoint writes there, so the file itself does not change.
+	checkpoint bool
 }
 
 // stamp identifies a file together with its content.
@@ -210,8 +218,13 @@ func (m *hypervModule) unclaimed(claims []DiskFile, path string) []DiskFile {
 
 // claimed reports whether the record shows that the file at path was made by a
 // create of this VM and holds no data of a guest. A file that another host made
-// counts only when the attempt there has failed without making a VM.
+// counts only when the attempt there has failed without making a VM. A file with a
+// checkpoint disk does not count, since a VM that somebody made from it can need it;
+// for the seed disk that makes no difference.
 func (m *hypervModule) claimed(record *ProvisionRecord, path string, state diskFileState) bool {
+	if state.checkpoint && !isSeedDisk(record.VMName, path) {
+		return false
+	}
 	if sameWindowsPath(record.Disk, path) && !endedBeforeStart(record) {
 		return false
 	}
@@ -251,9 +264,10 @@ func (m *hypervModule) statDiskFile(ctx context.Context, path string) (diskFileS
 		return diskFileState{}, fmt.Errorf("hyperv: look for a file at %q: %w", path, err)
 	}
 	var parsed struct {
-		Exists  *bool  `json:"exists"`
-		Created string `json:"created"`
-		Content string `json:"content"`
+		Exists     *bool  `json:"exists"`
+		Created    string `json:"created"`
+		Content    string `json:"content"`
+		Checkpoint bool   `json:"checkpoint"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(output)), &parsed); err != nil {
 		return diskFileState{}, fmt.Errorf("hyperv: parse the file check for %q: %w", path, err)
@@ -261,20 +275,64 @@ func (m *hypervModule) statDiskFile(ctx context.Context, path string) (diskFileS
 	if parsed.Exists == nil {
 		return diskFileState{}, fmt.Errorf("hyperv: the file check for %q gave no answer", path)
 	}
-	state := diskFileState{exists: *parsed.Exists, created: parsed.Created, content: parsed.Content}
+	state := diskFileState{exists: *parsed.Exists, created: parsed.Created, content: parsed.Content, checkpoint: parsed.Checkpoint}
 	if _, _, err := state.times(); state.exists && err != nil {
 		return diskFileState{}, fmt.Errorf("hyperv: the file check for %q gave no file times", path)
 	}
 	return state, nil
 }
 
+// isOwnLeftover reports whether the file at path is claimed and no VM on this host
+// needs it. Somebody can have made a VM from it, or from a child disk of it with any
+// name; the file itself does not change then. For the seed disk the claim is enough.
+// An answer that cannot be read is an error.
+func (m *hypervModule) isOwnLeftover(ctx context.Context, record *ProvisionRecord, path string, state diskFileState) (bool, error) {
+	claimed := m.claimed(record, path, state)
+	if !claimed || isSeedDisk(record.VMName, path) {
+		return claimed, nil
+	}
+	output, err := m.transport.ExecutePS(ctx, psFindDiskUser, map[string]string{"Path": path, "Created": state.created})
+	if err != nil {
+		return false, fmt.Errorf("hyperv: look for a VM that uses the file at %q: %w", path, err)
+	}
+	var parsed struct {
+		VM *string `json:"vm"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(output)), &parsed); err != nil || parsed.VM == nil {
+		return false, fmt.Errorf("hyperv: look for a VM that uses the file at %q: the host gave no answer", path)
+	}
+	if *parsed.VM == "" {
+		return true, nil
+	}
+	if logger, ok := m.GetLogger(); ok {
+		logger.Warn("hyperv: another VM uses a file of an earlier create, so the create keeps the file",
+			"vm_name", logging.SanitizeLogValue(record.VMName),
+			"used_by", logging.SanitizeLogValue(*parsed.VM))
+	}
+	return false, nil
+}
+
+// lookAtPath returns what is at path and whether the create may replace it.
+func (m *hypervModule) lookAtPath(ctx context.Context, record *ProvisionRecord, cfg, existing *VMConfig, path string) (state diskFileState, replace bool, err error) {
+	state, err = m.statDiskFile(ctx, path)
+	if err != nil || !state.exists {
+		return state, false, err
+	}
+	if m.isRebuiltDisk(record, cfg, existing, path, state) {
+		return state, true, nil
+	}
+	replace, err = m.isOwnLeftover(ctx, record, path, state)
+	return state, replace, err
+}
+
 // planDiskFiles decides whether the VM can be created without touching a file
 // that can hold data. It changes nothing on the host and nothing in the store.
 // existing is the VM that on_existing: recreate is about to remove, or nil.
 func (m *hypervModule) planDiskFiles(ctx context.Context, cfg *VMConfig, vmName string, existing *VMConfig) (*diskPlan, error) {
-	if sameWindowsPath(cfg.VHDPath, seedVHDPath(vmName, cfg.VHDPath, m.seedDir)) {
-		// The seed disk would take the place of the disk that the same create made.
-		return nil, fmt.Errorf("hyperv: create VM %q: vhd_path %q is the path of the VM's seed disk; use another vhd_path", vmName, cfg.VHDPath)
+	if isSeedDisk(vmName, cfg.VHDPath) {
+		// The seed disk would take the place of the disk that the same create made, or
+		// in another folder the disk would pass for the seed disk (see isOwnLeftover).
+		return nil, fmt.Errorf("hyperv: create VM %q: vhd_path %q has the file name of the VM's seed disk; use another vhd_path", vmName, cfg.VHDPath)
 	}
 	record, err := m.loadOrInitProvision(ctx, cfg, vmName)
 	if err != nil {
@@ -287,13 +345,13 @@ func (m *hypervModule) planDiskFiles(ctx context.Context, cfg *VMConfig, vmName 
 		if path == "" {
 			continue
 		}
-		state, err := m.statDiskFile(ctx, path)
+		state, replace, err := m.lookAtPath(ctx, record, cfg, existing, path)
 		switch {
 		case err != nil:
 			return nil, err
 		case !state.exists:
 			record.Made = m.unclaimed(record.Made, path)
-		case m.isRebuiltDisk(record, cfg, existing, path, state), m.claimed(record, path, state):
+		case replace:
 			plan.remove = append(plan.remove, DiskFile{Path: path, Stamp: state.created})
 		default:
 			inWay = append(inWay, path)
