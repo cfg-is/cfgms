@@ -197,6 +197,49 @@ func TestStewardRemovalList_WorkedThroughAfterAHangUp(t *testing.T) {
 	}
 }
 
+// The time for a list can end before its last steward. Each steward that the controller
+// answers for still has its audit entry.
+func TestStewardRemovalList_AuditedAfterTheTimeIsOver(t *testing.T) {
+	n := newRemovalX509Node(t)
+	var records []*business.StewardRecord
+	var targets []string
+	for i := range 3 * stewardRemovalListWorkers {
+		id := fmt.Sprintf("steward-late-%d", i)
+		n.addSteward(id, saTenant, business.StewardStatusLost)
+		records, targets = append(records, n.record(id)), append(targets, id)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	list := stewardSignedTarget{tenantID: saTenant, stewardID: stewardRemovalListName, principalID: testSignerAccountID, action: stewardRemovalListAction()}
+	results := n.server.requestRemovals(ctx, n.server.agentRemovalService(), records, list,
+		signedStewardRequest{targets: targets, justification: "left the customer"}, "credential-1")
+	require.Len(t, results, len(targets))
+
+	var audited []string
+	for _, e := range n.auditEntries("steward_action.request") {
+		assert.Equal(t, testSignerAccountID, e.UserID)
+		assert.Equal(t, "credential-1", e.Details["signer_id"])
+		assert.Equal(t, "left the customer", e.Details["justification"])
+		audited = append(audited, e.ResourceID)
+	}
+	assert.ElementsMatch(t, targets, audited)
+}
+
+// A panic in the work for one steward is that steward's error, and is audited.
+func TestStewardRemovalList_PanicIsAudited(t *testing.T) {
+	n := newRemovalX509Node(t)
+	n.store.onWrite = func() { panic("store gone") }
+	results := listResults(t, n.postList(actionPrincipal(testSignerAccountID), n.listBody(actionOpts{}, removalSteward)))
+	require.NotNil(t, results[0].Error)
+	assert.Equal(t, "INTERNAL_ERROR", results[0].Error.Code)
+
+	entries := n.auditEntries("steward_action.request")
+	require.Len(t, entries, 1)
+	assert.Equal(t, removalSteward, entries[0].ResourceID)
+	assert.Equal(t, business.AuditResultError, entries[0].Result)
+	assert.Equal(t, testSignerAccountID, entries[0].UserID)
+}
+
 // A steward store that cannot be read refuses the list and leaves the signature unused.
 // A write that fails for one steward is that steward's error alone.
 func TestStewardRemovalList_StoreFailures(t *testing.T) {
