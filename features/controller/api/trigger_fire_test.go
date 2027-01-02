@@ -22,7 +22,6 @@ import (
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // firerTrigger puts trigger.Firer behind the WorkflowTrigger seam the trigger manager
@@ -49,7 +48,7 @@ func newTriggerFireFixture(t *testing.T) *triggerFireFixture {
 	f := newTriggerSetupFixture(t)
 	logger := logging.NewNoopLogger()
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil,
-		workflow.WithExecutionStore(pkgtesting.SetupTestStorage(t).GetWorkflowExecutionStore()),
+		workflow.WithExecutionStore(storageOf(t, f.server).GetWorkflowExecutionStore()),
 		workflow.WithRunFinishedHook(RunFinishedAuditHook(f.server.auditManager, logger)),
 		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.server.workflowHandler.configStore)),
 		workflow.WithPublicationVerifier(engineVerifierOf(f.server)))
