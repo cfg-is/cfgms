@@ -30,19 +30,20 @@ var _ business.TriggerStateUpdater = (*SQLiteTriggerStore)(nil)
 // Compile-time assertion that SQLiteTriggerStore offers the conditional full-record write.
 var _ business.TriggerConditionalStorer = (*SQLiteTriggerStore)(nil)
 
-// UpdateTriggerState changes the status and payload of an existing trigger while its
-// updated_at still equals expectedUpdatedAt (business.TriggerStateUpdater).
-func (s *SQLiteTriggerStore) UpdateTriggerState(ctx context.Context, id string, expectedUpdatedAt time.Time, status string, payload []byte, newUpdatedAt time.Time) (bool, error) {
+// UpdateTriggerState changes the status and payload of an existing trigger while it is still
+// the expected version (business.TriggerStateUpdater).
+func (s *SQLiteTriggerStore) UpdateTriggerState(ctx context.Context, id string, expected business.TriggerVersion, status string, payload []byte, newUpdatedAt time.Time) (bool, error) {
 	if id == "" {
 		return false, fmt.Errorf("sqlite: trigger ID is required")
 	}
-	next := expectedUpdatedAt
+	next := expected.UpdatedAt
 	if !newUpdatedAt.IsZero() {
 		next = newUpdatedAt
 	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE triggers SET status = ?, payload = ?, updated_at = ? WHERE id = ? AND updated_at = ?`,
-		status, payload, formatTime(next), id, formatTime(expectedUpdatedAt))
+		`UPDATE triggers SET status = ?, payload = ?, updated_at = ?
+		WHERE id = ? AND updated_at = ? AND (? OR payload = ?)`,
+		status, payload, formatTime(next), id, formatTime(expected.UpdatedAt), expected.ConfigPayload == nil, expected.ConfigPayload)
 	if err != nil {
 		return false, fmt.Errorf("sqlite: failed to update trigger %s: %w", id, err)
 	}

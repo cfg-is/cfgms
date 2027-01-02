@@ -90,43 +90,6 @@ func TestStore_Delete_Idempotent(t *testing.T) {
 	assert.NoError(t, store.Delete(ctx, "no-such-steward"))
 }
 
-func TestStore_GetAll(t *testing.T) {
-	store := newTestStore(t)
-	ctx := context.Background()
-
-	require.NoError(t, store.Set(ctx, "steward-a", []string{"env-prod", "region-us"}))
-	require.NoError(t, store.Set(ctx, "steward-b", []string{"env-staging"}))
-
-	all, err := store.GetAll(ctx)
-	require.NoError(t, err)
-	require.Len(t, all, 2)
-	assert.Equal(t, []string{"env-prod", "region-us"}, all["steward-a"])
-	assert.Equal(t, []string{"env-staging"}, all["steward-b"])
-}
-
-func TestStore_GetAll_Empty(t *testing.T) {
-	store := newTestStore(t)
-	all, err := store.GetAll(context.Background())
-	require.NoError(t, err)
-	assert.Empty(t, all)
-}
-
-func TestStore_TagsFor(t *testing.T) {
-	store := newTestStore(t)
-	ctx := context.Background()
-
-	require.NoError(t, store.Set(ctx, "steward-1", []string{"env-prod"}))
-
-	tags := store.TagsFor("steward-1")
-	assert.Equal(t, []string{"env-prod"}, tags)
-}
-
-func TestStore_TagsFor_NotFound(t *testing.T) {
-	store := newTestStore(t)
-	tags := store.TagsFor("no-such-steward")
-	assert.Empty(t, tags)
-}
-
 func TestStore_Set_InvalidTag_Rejected(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()
@@ -211,14 +174,9 @@ func TestStore_DurabilityAcrossRestart(t *testing.T) {
 	require.NoError(t, err, "tags must survive a controller restart (SQLite durability)")
 	assert.Equal(t, []string{"env-prod", "region-eu"}, tags)
 
-	all, err := store2.GetAll(ctx)
+	other, err := store2.Get(ctx, "steward-other")
 	require.NoError(t, err)
-	require.Len(t, all, 2)
-	assert.Equal(t, []string{"env-prod", "region-eu"}, all["steward-persist"])
-	assert.Equal(t, []string{"env-staging"}, all["steward-other"])
-
-	// TagsFor must also return durable results.
-	assert.Equal(t, []string{"env-prod", "region-eu"}, store2.TagsFor("steward-persist"))
+	assert.Equal(t, []string{"env-staging"}, other)
 }
 
 // ---- Update tests -----------------------------------------------------------
@@ -391,10 +349,10 @@ func TestStore_WriteWaitsForWriteLock(t *testing.T) {
 		assert.NoError(t, errs[i], "writer %d", i)
 		assert.False(t, returned[i].Before(released), "writer %d returned before the lock was released", i)
 	}
-	all, err := store.GetAll(ctx)
+	stored, err := store.TaggedFor(ctx, ids)
 	require.NoError(t, err)
-	got := make([]string, 0, len(all))
-	for id := range all {
+	got := make([]string, 0, len(stored))
+	for id := range stored {
 		got = append(got, id)
 	}
 	assert.ElementsMatch(t, ids, got)
@@ -409,4 +367,62 @@ func waitOrFatal(t *testing.T, ctx context.Context, wg *sync.WaitGroup, msg stri
 	case <-ctx.Done():
 		t.Fatal(msg)
 	}
+}
+
+func TestStore_TaggedFor(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "tags.db")
+	store, err := tagstore.NewFromDSN("file:"+dbPath, logging.NewNoopLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	require.NoError(t, store.Initialize(ctx))
+
+	before := time.Now()
+	ids := make([]string, 0, 2500)
+	for i := range 2500 {
+		ids = append(ids, fmt.Sprintf("steward-%04d", i))
+	}
+	for _, id := range []string{ids[0], ids[1200], ids[2499], ids[7]} {
+		require.NoError(t, store.Set(ctx, id, []string{"env-prod"}))
+	}
+	require.NoError(t, store.Set(ctx, ids[7], nil))
+	require.NoError(t, store.Set(ctx, "not-asked", []string{"env-prod"}))
+
+	tagged, err := store.TaggedFor(ctx, ids)
+	require.NoError(t, err)
+	require.Len(t, tagged, 4)
+	assert.Equal(t, []string{"env-prod"}, tagged[ids[1200]].Tags)
+	assert.Empty(t, tagged[ids[7]].Tags)
+	for id, entry := range tagged {
+		assert.False(t, entry.ChangedAt.Before(before), id)
+		assert.False(t, entry.ChangedAt.After(time.Now()), id)
+	}
+
+	first := tagged[ids[0]].ChangedAt
+	require.NoError(t, store.Set(ctx, ids[0], []string{"env-test"}))
+	tagged, err = store.TaggedFor(ctx, ids[:1])
+	require.NoError(t, err)
+	assert.True(t, tagged[ids[0]].ChangedAt.After(first))
+
+	db, err := sql.Open("sqlite", "file:"+dbPath)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	_, err = db.Exec(`UPDATE steward_tags SET tags = '{' WHERE steward_id = ?`, ids[0])
+	require.NoError(t, err)
+	_, err = db.Exec(`UPDATE steward_tags SET updated_at = 'never' WHERE steward_id = ?`, ids[1200])
+	require.NoError(t, err)
+	tagged, err = store.TaggedFor(ctx, ids)
+	require.NoError(t, err)
+	assert.Equal(t, tagstore.Tagged{Unreadable: true}, tagged[ids[0]])
+	assert.Equal(t, tagstore.Tagged{Tags: []string{"env-prod"}, Unreadable: true}, tagged[ids[1200]])
+	assert.Equal(t, []string{"env-prod"}, tagged[ids[2499]].Tags)
+
+	none, err := store.TaggedFor(ctx, nil)
+	require.NoError(t, err)
+	assert.Empty(t, none)
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = store.TaggedFor(cancelled, ids)
+	assert.ErrorIs(t, err, context.Canceled)
 }

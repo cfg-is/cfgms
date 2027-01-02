@@ -204,7 +204,7 @@ func TestCronScheduler_ScheduleWorkflow(t *testing.T) {
 		},
 	}
 
-	err := scheduler.ScheduleWorkflow(ctx, trigger)
+	err := scheduler.ScheduleWorkflow(ctx, trigger, time.Now())
 	assert.NoError(t, err)
 
 	// Verify trigger is scheduled
@@ -237,7 +237,7 @@ func TestCronScheduler_UnscheduleWorkflow(t *testing.T) {
 	}
 
 	// Schedule first
-	err := scheduler.ScheduleWorkflow(ctx, trigger)
+	err := scheduler.ScheduleWorkflow(ctx, trigger, time.Now())
 	assert.NoError(t, err)
 
 	// Then unschedule
@@ -294,7 +294,7 @@ func TestCronScheduler_InvalidTrigger(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := scheduler.ScheduleWorkflow(ctx, tt.trigger)
+			err := scheduler.ScheduleWorkflow(ctx, tt.trigger, time.Now())
 			assert.Error(t, err)
 		})
 	}
@@ -360,6 +360,13 @@ func TestCronField_Parsing(t *testing.T) {
 			min:      0,
 			max:      59,
 			expected: []int{1, 3, 5},
+		},
+		{
+			name:     "Overlapping list",
+			field:    "3,1-4,3,4",
+			min:      0,
+			max:      59,
+			expected: []int{3, 1, 2, 4},
 		},
 		{
 			name:     "Step values",

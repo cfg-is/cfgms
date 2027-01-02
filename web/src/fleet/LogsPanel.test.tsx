@@ -375,7 +375,7 @@ describe('filters', () => {
     await screen.findByTestId('logs-empty')
     expect(lastQuery()).toEqual({
       since: '2026-12-24T08:00:00Z',
-      until: '2026-12-24T09:30:00Z',
+      until: '2026-12-24T09:30:59.999999999Z',
     })
 
     const calls = fetchMock.mock.calls.length

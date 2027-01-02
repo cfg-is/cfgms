@@ -303,7 +303,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
-			w.Header().Set("Access-Control-Expose-Headers", "X-Total-Count")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Total-Count, "+stewardsUndecidedHeader+", "+stewardsUndecidedByTagsHeader)
 		}
 
 		// Handle preflight requests
@@ -2250,9 +2250,10 @@ type permissionRequest struct {
 	machineAllowed bool
 	// relayListed: a script relay principal whose permission list names the
 	// permission skips the Min floor and the presence check (Epic #6900). The list
-	// is its run's content permission list, and the person who set it held each
-	// item, with a presence tap, when they set it. RBAC (the list itself), the
-	// exact-tenant lock and tenant scoping still apply; anything not listed is 403.
+	// is its run's content permission list: the account that added an item held it
+	// and gave a presence tap for that edit, and a later editor may keep the item
+	// without holding it. RBAC (the list itself), the exact-tenant lock and tenant
+	// scoping still apply; anything not listed is 403.
 	relayListed bool
 }
 
@@ -3206,4 +3207,89 @@ func matchedRouteListed(r *http.Request, routes []string) bool {
 		return false
 	}
 	return slices.Contains(routes, r.Method+" "+tmpl)
+}
+
+const (
+	// changePauseWait is how long a request waits for the end of a pause before it is
+	// refused. It leaves the larger part of the 15 seconds in which the HTTP servers
+	// answer (WriteTimeout in Server.Start) for the request itself. The refusal has as
+	// long again to reach the client.
+	changePauseWait = 5 * time.Second
+
+	// changeDrainLimit is how long PauseChanges waits for the changes in progress.
+	changeDrainLimit = 10 * time.Second
+
+	// changePauseRetryAfter is the Retry-After of a refused request.
+	changePauseRetryAfter = 30 * time.Second
+)
+
+// PauseChanges stops the requests that can write to the controller's database: those that
+// can change something (canChange), and the check of a session, which writes. It returns
+// once the ones in progress are over. Until resume is called, a new one waits for a moment
+// and is then refused with 503 and Retry-After, and nothing of it is carried out later.
+// Other requests go on.
+//
+// When a change takes too long to wait for, or ctx ends, PauseChanges returns an error
+// (changegate.ErrInProgress or that of ctx) and nothing is paused.
+func (s *Server) PauseChanges(ctx context.Context) (resume func(), err error) {
+	return s.changes.Pause(ctx, changeDrainLimit)
+}
+
+// changeGateMiddleware applies the pause of PauseChanges to the requests that can change
+// something. authenticationMiddleware applies it to the check of a session.
+func (s *Server) changeGateMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !canChange(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if leave, ok := s.passChangeGate(w, r); ok {
+			defer leave()
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+// passChangeGate passes the gate or answers the request with a refusal.
+func (s *Server) passChangeGate(w http.ResponseWriter, r *http.Request) (leave func(), ok bool) {
+	if leave = s.changes.Enter(r.Context(), changePauseWait); leave != nil {
+		return leave, true
+	}
+	// The body may have taken most of the time in which the server answers. A writer without
+	// a deadline, as in a test, needs none.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(changePauseWait))
+	w.Header().Set("Retry-After", strconv.Itoa(int(changePauseRetryAfter.Seconds())))
+	s.writeErrorResponse(w, http.StatusServiceUnavailable,
+		"The controller is not accepting changes at the moment. This request was not carried out; send it again later",
+		"CHANGES_PAUSED")
+	return nil, false
+}
+
+// registrationStatusPath is the prefix of the one read that changes something without a
+// session: the poll of an approved registration claims it (handleRegistrationStatus).
+const registrationStatusPath = "/api/v1/registration/status/"
+
+// canChange reports whether r can change something by itself, apart from its session.
+func canChange(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodOptions:
+		return false
+	case http.MethodGet, http.MethodHead:
+		return strings.HasPrefix(r.URL.Path, registrationStatusPath)
+	default:
+		return true
+	}
+}
+
+// presentsSession reports whether r carries a session credential, valid or not, that
+// authenticate looks at: a cookie beside a header credential is not one.
+func presentsSession(r *http.Request) bool {
+	if _, _, present := sessionBearerToken(r); present {
+		return true
+	}
+	if hasHeaderCredentials(r) {
+		return false
+	}
+	_, err := r.Cookie(cookieWebSession)
+	return err == nil
 }

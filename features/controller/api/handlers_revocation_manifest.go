@@ -7,12 +7,14 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
 	"time"
 
 	"github.com/cfgis/cfgms/features/config/signature"
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
@@ -559,6 +561,10 @@ func (s *Server) handleGetRevocationManifest(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+// errNotRegisteredSteward says that a request carries no certificate of a registered,
+// non-terminal steward, or a revoked one.
+var errNotRegisteredSteward = errors.New("no certificate of a registered steward")
+
 // stewardTenantFromPeerCertificate resolves the tenant path of the steward whose mTLS
 // certificate authenticated this request (handleGetStewardRevocationManifest), the
 // non-admin counterpart to extractAdminPrincipal. By the time this runs, the TLS layer
@@ -585,11 +591,11 @@ func (s *Server) handleGetRevocationManifest(w http.ResponseWriter, r *http.Requ
 //
 // Second, the certificate's CommonName must resolve to a known device — the same
 // "known identity, not just a valid chain" bar pkg/transport/quic.PeerStewardID applies
-// on the gRPC control plane (registeredStewardTenant). The node's live registry is asked
-// first (fleetStewardInfo). A steward not in it is resolved from the durable steward
-// store (durableStewardRecord), so this check accepts a steward that registered through
-// a peer node of a controller cluster on every node (Issue #6806); a durable record with
-// no tenant is refused. Third, that device's fleet status (service.FleetStatus, or the
+// on the gRPC control plane (registeredStewardTenant). The durable steward store and the
+// node's live registry are both asked, so this check accepts a steward that registered
+// through a peer node of a controller cluster on every node (Issue #6806). A durable
+// record that cannot be read is refused, and so is one with no tenant when the node has
+// no entry. Third, that device's fleet status (service.FleetStatus, or the
 // status of the durable record when the node has no entry) must not be one of the
 // terminal states (terminalStewardManifestStatuses). The status check is required because
 // decommissioning a steward never revokes its mTLS certificate or removes its registry
@@ -598,14 +604,24 @@ func (s *Server) handleGetRevocationManifest(w http.ResponseWriter, r *http.Requ
 // unknown CommonName, or a known one in a terminal status is refused even though its
 // certificate chain is genuine — none of those has any legitimate call to see any part
 // of this manifest.
-func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID string, ok bool) {
+//
+// The error is errNotRegisteredSteward for a caller that is none, and another error when
+// the controller could not tell. Every caller refuses the request on both.
+func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID string, err error) {
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		return "", false
+		return "", errNotRegisteredSteward
 	}
 	peerCert := r.TLS.PeerCertificates[0]
 	stewardID := peerCert.Subject.CommonName
-	if stewardID == "" || s.controllerService == nil {
-		return "", false
+	if stewardID == "" {
+		return "", errNotRegisteredSteward
+	}
+	if s.controllerService == nil {
+		return "", errors.New("controller service not available")
+	}
+	// The CommonName of an operator certificate is an account name, never a steward ID.
+	if cert.HasAdminMarker(peerCert) || cert.HasPayloadSigningMarker(peerCert) {
+		return "", errNotRegisteredSteward
 	}
 	// certManager may be nil in deployments that have not initialised certificate
 	// management; the caller refuses such a request with 503 before serving anything,
@@ -618,41 +634,44 @@ func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID str
 				"cert_serial", logging.SanitizeLogValue(serial),
 				"steward_id", logging.SanitizeLogValue(stewardID),
 				"error", logging.SanitizeLogValue(err.Error()))
-			return "", false
+			return "", fmt.Errorf("check certificate revocation: %w", err)
 		}
 		if revoked {
 			s.logger.Warn("Refused request from a revoked steward certificate",
 				"cert_serial", logging.SanitizeLogValue(serial),
 				"steward_id", logging.SanitizeLogValue(stewardID))
-			return "", false
+			return "", errNotRegisteredSteward
 		}
 	}
 	return s.registeredStewardTenant(r.Context(), stewardID)
 }
 
 // registeredStewardTenant is the identity step of stewardTenantFromPeerCertificate: it
-// returns the tenant of a registered, non-terminal steward. For a steward in the node's
-// live registry the fleet status decides (fleetStewardInfo), so a status that another node
-// set or ended counts here too. A steward that registered or is
+// returns the tenant of a registered, non-terminal steward. The durable record is read
+// first, and a record that cannot be read refuses the steward, whatever the node's live
+// registry holds: the record is where a status that another node set is found. For a
+// steward in the live registry the fleet status decides (service.FleetStatus), with the
+// entry's own status when there is no store or no record. A steward that registered or is
 // connected through a peer node of a controller cluster is not in this node's live
-// registry; it is resolved read-only from the shared durable steward store, the same
-// fallback stewardOwnerTenant uses (Issue #6806). A nil record (no store, not found,
-// or a store read error), a terminal status, or a record with no tenant is refused.
-func (s *Server) registeredStewardTenant(ctx context.Context, stewardID string) (string, bool) {
-	if info, known := s.fleetStewardInfo(ctx, stewardID); known {
-		if _, terminal := terminalStewardManifestStatuses[info.Status]; terminal {
-			return "", false
-		}
-		return info.TenantID, true
+// registry; its record alone decides, the same fallback stewardOwnerTenant uses (Issue
+// #6806). Without a record, or with one that names no tenant, that steward is refused.
+func (s *Server) registeredStewardTenant(ctx context.Context, stewardID string) (string, error) {
+	rec, err := s.readStewardRecord(ctx, stewardID)
+	if err != nil {
+		return "", fmt.Errorf("read steward record: %w", err)
 	}
-	rec := s.durableStewardRecord(ctx, stewardID)
-	if rec == nil || rec.TenantID == "" {
-		return "", false
+	var tenantID, status string
+	if info, known := s.controllerService.GetStewardInfo(stewardID); known {
+		tenantID, status = info.TenantID, service.FleetStatus(info.Status, info.LastContact, rec)
+	} else if rec != nil && rec.TenantID != "" {
+		tenantID, status = rec.TenantID, string(rec.Status)
+	} else {
+		return "", errNotRegisteredSteward
 	}
-	if _, terminal := terminalStewardManifestStatuses[string(rec.Status)]; terminal {
-		return "", false
+	if _, terminal := terminalStewardManifestStatuses[status]; terminal {
+		return "", errNotRegisteredSteward
 	}
-	return rec.TenantID, true
+	return tenantID, nil
 }
 
 // filterWebAuthnCredentialsForSteward narrows creds to the entries a requesting steward
@@ -761,8 +780,8 @@ func (s *Server) rosterEntryCoversSteward(ctx context.Context, rootScope bool, t
 // re-signed-by-a-relay payload would defeat the steward's own chain verification
 // (operatorroster.RevocationVerifier.VerifyManifest, strict mode).
 func (s *Server) handleGetStewardRevocationManifest(w http.ResponseWriter, r *http.Request) {
-	stewardTenant, ok := s.stewardTenantFromPeerCertificate(r)
-	if !ok {
+	stewardTenant, err := s.stewardTenantFromPeerCertificate(r)
+	if err != nil {
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"A registered steward mTLS certificate is required", "FORBIDDEN")
 		return

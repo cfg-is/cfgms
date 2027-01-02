@@ -121,7 +121,8 @@ func TestRoleSubjectError_Sentences(t *testing.T) {
 		{"ROLE_TENANT_MISMATCH", `act: role "r?1" belongs to another tenant than the account`},
 		{"ROLE_NOT_FOUND", `act: role "r?1" not found in a tenant you can reach`},
 		{"SYSTEM_ROLE_IMMUTABLE", `act: role "r?1" is a system role, which cannot be assigned to an account this way`},
-		{"ESCALATION_BLOCKED", `act: the privilege escalation prevention of the controller refused role "r?1"`},
+		{"ESCALATION_BLOCKED", `act: the privilege escalation prevention of the controller refused role "r?1"; ` +
+			"after many role changes in a short time, wait 10 minutes and try again"},
 		{"REVOKE_SET_UP_NOT_PERMITTED", "act: revoking what this account set up needs account:update and an account of " +
 			"the role's tenant within your scope; nothing was revoked, the role included"},
 		{"SERVICE_UNAVAILABLE", "act: the controller's RBAC service is not available"},

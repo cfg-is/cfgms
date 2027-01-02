@@ -61,6 +61,14 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/rbac/roles", "rbac:create-role"},
 	{"PUT", "/api/v1/rbac/roles/test-id", "rbac:update-role"},
 	{"DELETE", "/api/v1/rbac/roles/test-id", "rbac:delete-role"},
+	{"PUT", "/api/v1/rbac/roles/test-id/query-set", "rbac:update-role"},
+	{"PUT", "/api/v1/rbac/roles/test-id/query-limit", "rbac:update-role"},
+	{"GET", "/api/v1/rbac/query-sets", "rbac:list-query-sets"},
+	{"GET", "/api/v1/rbac/query-sets/kinds", "rbac:list-query-sets"},
+	{"GET", "/api/v1/rbac/query-sets/test-id", "rbac:read-query-set"},
+	{"POST", "/api/v1/rbac/query-sets", "rbac:create-query-set"},
+	{"PUT", "/api/v1/rbac/query-sets/test-id", "rbac:update-query-set"},
+	{"DELETE", "/api/v1/rbac/query-sets/test-id", "rbac:delete-query-set"},
 	{"POST", "/api/v1/rbac/subjects/test-id/roles", "rbac:assign-role"},                // Issue #3128: subject role binding
 	{"DELETE", "/api/v1/rbac/subjects/test-id/roles/test-role-id", "rbac:revoke-role"}, // Issue #3128: subject role binding
 	{"POST", "/api/v1/api-keys", "api-key:create"},
@@ -109,6 +117,9 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/stewards/test-steward-id/processes/4242/actions", "steward:process-control"},   // Issue #4628
 	{"POST", "/api/v1/reports/custom-templates", "report:manage"},                                    // Issue #5686: custom template writes
 	{"DELETE", "/api/v1/stewards/test-steward-id", "steward:decommission"},
+	{"POST", "/api/v1/stewards/test-steward-id/removal", "steward:decommission"},
+	{"POST", "/api/v1/stewards/removals", "steward:decommission"},
+	{"POST", "/api/v1/stewards/removals/prepare", "steward:decommission"},
 	{"POST", "/api/v1/accounts", "account:create"},
 	{"PUT", "/api/v1/accounts/test-user", "account:update"}, // Issue #3126: update permissions/disabled (Tier-3: can disable accounts)
 	{"DELETE", "/api/v1/accounts/test-user", "account:delete"},
@@ -154,11 +165,12 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/accounts/test-user/certs/bind", "cert-binding:bind"},
 	{"POST", "/api/v1/accounts/test-user/certs/revoke/testserial", "cert-binding:revoke"},
 	{"POST", "/api/v1/accounts/test-user/certs/rotate/testserial", "cert-binding:rotate"},
-	// OSquery ad-hoc fleet query dispatch (Issue #3569) — catalog queries may reach sensitive
-	// host state; RequireUserPresence mirrors module:approve/module:reject.
-	{"POST", "/api/v1/osquery/query", "osquery:execute"},
-	// osquery:list-catalog (Issue #5449) is intentionally absent: a read of catalog ids and
-	// parameter schemas, mirroring enrolment-token:list.
+	// A question about the fleet, and a raw query (Issue #3569, #6542): a strong session,
+	// no presence tap.
+	{"POST", "/api/v1/query", "osquery:execute"},
+	{"POST", "/api/v1/query/raw", "osquery:execute"},
+	// osquery:list-catalog (Issue #5449) is intentionally absent: a read of the names of
+	// what may be asked, mirroring enrolment-token:list.
 	// Strong-credential floor for script execution (Issue #3687) - a compromised or
 	// stolen API key can no longer dispatch/cancel scripts or command runs.
 	{"POST", "/api/v1/runs/command", "steward:execute-scripts"},

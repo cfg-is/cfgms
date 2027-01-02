@@ -114,7 +114,7 @@ func TestStorageMigrator_OSStoOSSRoundTrip(t *testing.T) {
 	// Verify counts for all seeded store kinds, including RBAC.
 	wantKinds := []string{
 		"tenant", "config", "audit",
-		"rbac_permission", "rbac_role", "rbac_subject", "rbac_role_assignment",
+		"rbac_permission", "rbac_role", "rbac_subject", "rbac_role_assignment", "rbac_query_set",
 		"registration_token", "session", "steward", "command",
 		"trigger", "push",
 		"ip_trust", "refresh_policy", "pending_refresh", "pending_registration",
@@ -297,6 +297,7 @@ func TestStorageMigrator_RBACUpsertOnRerun(t *testing.T) {
 		Name:          "seed-role-renamed",
 		Description:   "Seed role for migration tests (revised)",
 		PermissionIds: []string{"perm-seed-1"},
+		QueryLimit:    120,
 	}))
 	require.NoError(t, rbac.StoreSubject(ctx, &common.Subject{
 		Id:          "subject-seed-1",
@@ -315,6 +316,7 @@ func TestStorageMigrator_RBACUpsertOnRerun(t *testing.T) {
 	dstRole, err := dst.GetRBACStore().GetRole(ctx, "role-seed-1")
 	require.NoError(t, err)
 	assert.Equal(t, "seed-role-renamed", dstRole.Name, "role update must reach the destination")
+	assert.Equal(t, int32(120), dstRole.QueryLimit, "a role the destination holds gets the limit of the source")
 	dstSubj, err := dst.GetRBACStore().GetSubject(ctx, "subject-seed-1")
 	require.NoError(t, err)
 	assert.False(t, dstSubj.IsActive, "subject update must reach the destination")
@@ -588,4 +590,45 @@ func TestImportRecord_ClientTenantKindRemoved(t *testing.T) {
 	tenants, err := dst.GetTenantStore().ListTenants(ctx, nil)
 	require.NoError(t, err)
 	assert.Empty(t, tenants, "the target manager must hold no record from the rejected stream")
+}
+
+// A query set that the destination holds with another content is a conflict, and a set
+// with the ID or name of a shipped one is refused; the destination keeps what it has.
+func TestStorageMigrator_QuerySetConflicts(t *testing.T) {
+	ctx := context.Background()
+	set := func(id, name, table string, version int64) *business.QuerySet {
+		return &business.QuerySet{ID: id, TenantID: "tenant-a", Name: name, Tables: []string{table}, Version: version}
+	}
+	for name, tc := range map[string]struct {
+		source, held *business.QuerySet
+		says         string
+	}{
+		"other content":        {set("s1", "desk", "uptime", 1), set("s1", "desk", "processes", 1), "holds another content"},
+		"other content, older": {set("s1", "desk", "uptime", 1), set("s1", "desk", "processes", 2), "holds another content"},
+		"name taken":           {set("s1", "desk", "uptime", 1), set("s2", "Desk", "uptime", 1), "name is taken"},
+		"shipped id":           {set("all", "desk", "uptime", 1), nil, "shipped set all"},
+		"shipped name":         {set("s1", "Agent_Default", "uptime", 1), nil, "shipped set agent-default"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			src, dst := newOSSManager(t), newOSSManager(t)
+			require.NoError(t, src.GetRBACStore().StoreQuerySet(ctx, tc.source))
+			var before []*business.QuerySet
+			if tc.held != nil {
+				first := *tc.held
+				first.Version = 1
+				require.NoError(t, dst.GetRBACStore().StoreQuerySet(ctx, &first))
+				if tc.held.Version > 1 {
+					require.NoError(t, dst.GetRBACStore().StoreQuerySet(ctx, tc.held))
+				}
+				var err error
+				before, err = dst.GetRBACStore().ListQuerySets(ctx, "")
+				require.NoError(t, err)
+			}
+			_, err := migratestorage.NewStorageMigrator(src, dst).Run(ctx)
+			require.ErrorContains(t, err, tc.says)
+			after, err := dst.GetRBACStore().ListQuerySets(ctx, "")
+			require.NoError(t, err)
+			assert.Equal(t, before, after)
+		})
+	}
 }

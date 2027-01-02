@@ -50,9 +50,10 @@ Sources (--source): steward, launcher, events, or all of them (the default).
 Each entry is one line: time, level, source, component, message and then the
 other fields as key=value. The entries go to stdout. How complete the answer is
 goes to stderr: up to what time the controller has each log, each gap, when the
-steward was last seen and whether --tail cut older entries.
+steward was last seen and whether older entries were left out. With --json all
+of it goes to stdout.
 
-A steward that never registered, or cannot connect, has no log at the controller.
+A steward that never connected has no log at the controller.
 A steward that does not send its log has only events there. The answer says for
 each log when the controller has not received it.
 
@@ -226,7 +227,7 @@ func stewardLogsQuery() (url.Values, error) {
 		return nil, fmt.Errorf("invalid --tail %d: use 1 to 1000", stewardLogsTail)
 	}
 	if len(stewardLogsModule) > 128 {
-		return nil, errors.New("invalid --module: longer than 128 characters")
+		return nil, errors.New("invalid --module: longer than 128 bytes")
 	}
 	v := url.Values{}
 	v.Set("tail", fmt.Sprintf("%d", stewardLogsTail))
@@ -362,8 +363,8 @@ func printStewardLogEntries(w io.Writer, items []stewardLogItem) {
 	}
 }
 
-// stewardLogShownFields are fields whose value the entry already shows.
-var stewardLogShownFields = []string{"steward_id", "service_name", "component"}
+// stewardLogHiddenFields say nothing new: every entry of a steward has the same value.
+var stewardLogHiddenFields = []string{"steward_id", "service_name"}
 
 // formatStewardLogEntry renders one entry as one line. Every part is text from
 // an endpoint, so control characters are removed before it reaches the terminal.
@@ -371,7 +372,8 @@ func formatStewardLogEntry(e *stewardLogEntry) string {
 	parts := []string{e.Timestamp, e.Level, e.Source, dashIfEmpty(e.Component), e.Message}
 	keys := make([]string, 0, len(e.Fields))
 	for k := range e.Fields {
-		if !strings.HasPrefix(k, "log_") && !slices.Contains(stewardLogShownFields, k) {
+		shown := k == "component" && e.Component != ""
+		if !shown && !strings.HasPrefix(k, "log_") && !slices.Contains(stewardLogHiddenFields, k) {
 			keys = append(keys, k)
 		}
 	}
@@ -383,7 +385,7 @@ func formatStewardLogEntry(e *stewardLogEntry) string {
 }
 
 // oneLine replaces every control character and does not shorten s: the controller
-// already bounds an entry, and what it holds is shown whole.
+// already bounds an entry.
 func oneLine(s string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
@@ -433,7 +435,7 @@ func printStewardLogCompleteness(w io.Writer, name string, answer stewardLogAnsw
 		say("The controller has no record of when this steward was last seen.")
 	}
 	if c.Truncated {
-		say("The list is cut: older entries or gaps are left out. Raise --tail (now %d) or narrow the time range.", stewardLogsTail)
+		say("The list is cut: older entries or gaps are left out. Narrow the time range, or raise --tail (now %d, 1000 at most).", stewardLogsTail)
 	}
 }
 

@@ -27,7 +27,7 @@ type tagsResponse struct {
 // handleListStewardTags handles GET /api/v1/stewards/{id}/tags.
 // Returns the current tag list for the steward.
 func (s *Server) handleListStewardTags(w http.ResponseWriter, r *http.Request) {
-	stewardID, ok := s.resolveStewardForTags(w, r)
+	stewardID, _, ok := s.resolveStewardForTags(w, r)
 	if !ok {
 		return
 	}
@@ -85,7 +85,7 @@ func (s *Server) handleAddStewardTags(w http.ResponseWriter, r *http.Request) {
 		"steward_id", logging.SanitizeLogValue(stewardID),
 		"count", len(merged))
 	if changed {
-		s.syncStewardAfterTagChange(r, stewardID, change.principal.ID)
+		s.syncStewardAfterTagChange(r, change)
 	}
 	s.writeSuccessResponse(w, tagsResponse{Tags: merged})
 }
@@ -117,16 +117,16 @@ func (s *Server) handleDeleteStewardTags(w http.ResponseWriter, r *http.Request)
 		"removed", len(toRemove),
 		"remaining", len(remaining))
 	if changed {
-		s.syncStewardAfterTagChange(r, stewardID, change.principal.ID)
+		s.syncStewardAfterTagChange(r, change)
 	}
 	s.writeSuccessResponse(w, tagsResponse{Tags: remaining})
 }
 
 // syncStewardAfterTagChange pushes the steward's new effective configuration after
-// its tag set changed (role fragments are selected by tag).
-func (s *Server) syncStewardAfterTagChange(r *http.Request, stewardID, issuedBy string) {
-	tenantID, _ := s.stewardOwnerTenant(r.Context(), stewardID)
-	s.syncStewardConfig(r.Context(), stewardID, tenantID, issuedBy)
+// its tag set changed (role fragments are selected by tag). The delivery is recorded under
+// the tenant the change was authorized for.
+func (s *Server) syncStewardAfterTagChange(r *http.Request, change *tagChange) {
+	s.syncStewardConfig(r.Context(), change.stewardID, change.tenantID, change.principal.ID)
 }
 
 // sameTagSet reports whether a and b hold the same tags, ignoring order and duplicates.
@@ -150,28 +150,45 @@ func sameTagSet(a, b []string) bool {
 // response and returns false. Out-of-scope and not-found both return 404
 // STEWARD_NOT_FOUND (authorizeStewardScope) so a cross-tenant caller cannot use the
 // response code as an existence oracle for steward IDs — replaces the prior 403
-// FORBIDDEN on cross-tenant, which let the two responses be told apart.
-func (s *Server) resolveStewardForTags(w http.ResponseWriter, r *http.Request) (string, bool) {
-	vars := mux.Vars(r)
-	stewardID := vars["id"]
+// FORBIDDEN on cross-tenant, which let the two responses be told apart. When the
+// tags are shared by the nodes of a cluster, a steward with an entry on this node whose
+// recorded tenant cannot be read is refused with 500 INTERNAL_ERROR: the entry may name a
+// tenant it has left. It returns the steward ID and the tenant that access was granted for.
+func (s *Server) resolveStewardForTags(w http.ResponseWriter, r *http.Request) (stewardID, tenantID string, ok bool) {
+	stewardID = mux.Vars(r)["id"]
 
 	if !identifierRegex.MatchString(stewardID) {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid steward ID format", "INVALID_STEWARD_ID")
-		return "", false
+		return "", "", false
 	}
 
-	if !s.authorizeStewardScope(w, r, stewardID, "/api/v1/stewards/{id}/tags") {
-		return "", false
+	tenantID, ok = s.authorizeStewardScopeTenant(w, r, stewardID, "/api/v1/stewards/{id}/tags")
+	if !ok {
+		return "", "", false
+	}
+	s.mu.RLock()
+	shared := s.tagStore != nil && s.tagStore.Shared()
+	s.mu.RUnlock()
+	if !shared {
+		return stewardID, tenantID, true
+	}
+	if err := s.controllerService.CheckStewardTenant(r.Context(), stewardID, tenantID); err != nil {
+		s.logger.Error("Steward tags withheld: the tenant of the steward is not confirmed",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read the tenant of the steward", "INTERNAL_ERROR")
+		return "", "", false
 	}
 
-	return stewardID, true
+	return stewardID, tenantID, true
 }
 
 // tagChange is what a handler that changes a steward's tags has resolved before it
-// changes anything: the in-scope steward, the principal the change and its config sync
+// changes anything: the in-scope steward and its tenant, the principal the change and its config sync
 // are recorded under, the tag store and the tags from the request body.
 type tagChange struct {
 	stewardID string
+	tenantID  string
 	principal *Principal
 	store     *tagstore.Store
 	tags      []string
@@ -182,7 +199,7 @@ type tagChange struct {
 // none), the tag store and the request body. It writes the refusal and returns false
 // when any of them is missing or invalid.
 func (s *Server) beginTagChange(w http.ResponseWriter, r *http.Request) (*tagChange, bool) {
-	stewardID, ok := s.resolveStewardForTags(w, r)
+	stewardID, tenantID, ok := s.resolveStewardForTags(w, r)
 	if !ok {
 		return nil, false
 	}
@@ -204,7 +221,7 @@ func (s *Server) beginTagChange(w http.ResponseWriter, r *http.Request) (*tagCha
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid request body", "INVALID_BODY")
 		return nil, false
 	}
-	return &tagChange{stewardID: stewardID, principal: principal, store: ts, tags: req.Tags}, true
+	return &tagChange{stewardID: stewardID, tenantID: tenantID, principal: principal, store: ts, tags: req.Tags}, true
 }
 
 // callerTenantID returns the caller's tenant restriction (callerTenantFilter):

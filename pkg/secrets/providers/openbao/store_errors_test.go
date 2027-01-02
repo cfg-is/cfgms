@@ -116,3 +116,14 @@ func TestIsNotFound_ConnectionErrorMentioningNotFoundIsNotClassified(t *testing.
 	assert.False(t, isNotFound(err),
 		"a connection failure must not be classified as not-found merely because its text says \"not found\"")
 }
+
+// TestListSecrets_IncludeUnreadableIsRefused: the listing leaves out a secret whose metadata cannot
+// be fetched, so it does not answer a caller that asks for those secrets too.
+func TestListSecrets_IncludeUnreadableIsRefused(t *testing.T) {
+	store := kvServer(t, http.StatusOK, `{"data":{"keys":[]}}`)
+
+	_, err := store.ListSecrets(context.Background(), &interfaces.SecretFilter{TenantID: "root"})
+	require.NoError(t, err)
+	_, err = store.ListSecrets(context.Background(), &interfaces.SecretFilter{TenantID: "root", IncludeUnreadable: true})
+	require.ErrorContains(t, err, "not supported")
+}

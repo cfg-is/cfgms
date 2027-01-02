@@ -85,7 +85,7 @@ type RunSignatureRequest struct {
 // signed targets (Server.checkTargetBound).
 type runSignatureVerifier interface {
 	verifyRunSignature(ctx context.Context, envelope operatorpayload.Envelope, proof OperatorProof) (string, error)
-	checkTargetBound(ctx context.Context, principal *Principal, tenantID string, targets []string, content []byte, credentialID string) (string, bool)
+	checkTargetBound(ctx context.Context, principal *Principal, tenantID string, targets []string, payload auditedPayload, credentialID string) (string, bool)
 	// ScriptParamBindings reads the run tenant's admin parameter bindings of a
 	// library script, which the run step reads too (Server.ScriptParamBindings).
 	ScriptParamBindings(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
@@ -247,7 +247,7 @@ func (h *WorkflowHandler) admitRunSignature(w http.ResponseWriter, r *http.Reque
 	// The bound is checked after the proof verifies, as on the inline run route, so a
 	// forged request never trips it, and for either proof: a WebAuthn assertion may be
 	// over an envelope sign begin never built.
-	if refusal, within := h.runSignatures.checkTargetBound(r.Context(), principal, run.scope.tenant, envelope.Targets, content, credentialID); !within {
+	if refusal, within := h.runSignatures.checkTargetBound(r.Context(), principal, run.scope.tenant, envelope.Targets, payloadOf(envelope), credentialID); !within {
 		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"code": errCodeBlastRadiusExceeded, "error": refusal})
 		return false
 	}
@@ -411,14 +411,30 @@ func (h *WorkflowHandler) claimRunSignatureNonce(w http.ResponseWriter, r *http.
 }
 
 func runSignatureNonceKey(nonce string) *cfgconfig.ConfigKey {
-	sum := sha256.Sum256([]byte(nonce))
-	return &cfgconfig.ConfigKey{TenantID: runSignatureNonceTenant, Namespace: runSignatureNonceNamespace,
-		Name: "nonce-" + hex.EncodeToString(sum[:])}
+	return signatureNonceKey("nonce-", nonce)
 }
 
-// claimRunSignatureNonce stores the nonce's record only if none exists; exactly one
-// concurrent claimer gets true. A successful claim prunes records past retention.
+// removalSignatureNonceKey is the record of a nonce used to request the removal of
+// an agent. Its prefix keeps it apart from a run's nonce of the same value; it
+// shares the namespace, and so the pruning.
+func removalSignatureNonceKey(nonce string) *cfgconfig.ConfigKey {
+	return signatureNonceKey("removal-", nonce)
+}
+
+func signatureNonceKey(prefix, nonce string) *cfgconfig.ConfigKey {
+	sum := sha256.Sum256([]byte(nonce))
+	return &cfgconfig.ConfigKey{TenantID: runSignatureNonceTenant, Namespace: runSignatureNonceNamespace,
+		Name: prefix + hex.EncodeToString(sum[:])}
+}
+
+// claimRunSignatureNonce claims the nonce of a run signature (claimSignatureNonce).
 func claimRunSignatureNonce(ctx context.Context, store cfgconfig.ConfigStore, nonce string, expiresAt, now time.Time) (bool, error) {
+	return claimSignatureNonce(ctx, store, runSignatureNonceKey(nonce), expiresAt, now)
+}
+
+// claimSignatureNonce stores the nonce record key only if none exists; exactly one
+// concurrent claimer gets true. A successful claim prunes records past retention.
+func claimSignatureNonce(ctx context.Context, store cfgconfig.ConfigStore, key *cfgconfig.ConfigKey, expiresAt, now time.Time) (bool, error) {
 	if store == nil {
 		return false, errors.New("no config store for run signature nonces")
 	}
@@ -427,7 +443,7 @@ func claimRunSignatureNonce(ctx context.Context, store cfgconfig.ConfigStore, no
 		return false, fmt.Errorf("encode run signature nonce: %w", err)
 	}
 	entry := &cfgconfig.ConfigEntry{
-		Key: runSignatureNonceKey(nonce), Data: data, Format: cfgconfig.ConfigFormatJSON,
+		Key: key, Data: data, Format: cfgconfig.ConfigFormatJSON,
 		Checksum:  fmt.Sprintf("%x", sha256.Sum256(data)),
 		UpdatedAt: now, UpdatedBy: runSignatureNonceNamespace, Source: runSignatureNonceNamespace,
 	}

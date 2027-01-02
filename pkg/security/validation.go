@@ -100,6 +100,10 @@ func NewValidator() *Validator {
 	// '/' is not, and '..' is rejected by the dedicated check in validateURLParameters.
 	v.allowedCharsets["node_id"] = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 
+	// rbac_id: permission IDs ("steward.read") and role IDs ("<tenant>.tenant.viewer") are
+	// dotted names over the tenant ID alphabet.
+	v.allowedCharsets["rbac_id"] = regexp.MustCompile(`^[a-zA-Z0-9._\-]+$`)
+
 	v.dnsLookupTimeout = 5 * time.Second
 
 	return v

@@ -251,17 +251,25 @@ risk instead, and both are enforced, not advisory:
   through.
 - **Every operator payload dispatch is audited**, accepted or rejected, via
   `audit.NewEventBuilder` (`emitOperatorPayloadDispatchAudit`,
-  `features/controller/api/handlers_runs.go`), recording the payload's SHA-256 digest and
-  byte length (never its literal text — an operator payload is arbitrary script text and
-  routinely carries credentials inline, so storing it verbatim would violate the rule
-  against writing secrets to disk; a digest still lets an investigator holding a candidate
-  payload prove or disprove that it is the one dispatched), the
+  `features/controller/api/handlers_runs.go`), recording a keyed digest of the payload
+  (`payload_hmac_sha256`, never its literal text, because an operator payload is arbitrary
+  script text and routinely carries credentials inline) with the identifier of the
+  controller secret its key is derived from (`payload_key_id`), the byte length of an
+  inline payload (`payload_bytes`, left out for a library run), the
   resolved target list using each steward's cfg-declared resource id (never a live
   hostname), the signing credential's identifier (the X.509 certificate serial or the
   WebAuthn credential id), and the caller identity. A rejected-for-exceeding-the-bound
   attempt is itself audited as a bound violation, not silently dropped — an operator
   attempting to exceed the bound is a signal worth keeping in the trail, not a benign
-  no-op.
+  no-op. The digest is the HMAC-SHA256 of the entry's tenant ID, a zero byte and the
+  payload, so equal payloads of one tenant have equal digests. Its key is derived with
+  HKDF-SHA256 (info `cfgms/audit/signed-payload/v1`) from the controller secret
+  `sealing-key` of the tenant `system/execution-queue`. While the key cannot be
+  loaded the event is still recorded, with `unavailable` as the digest. Entries written by
+  an earlier version stay as they are.
+  [ADR-004](decisions/004-audit-chain-integrity.md) and
+  [ADR-021](decisions/021-identity-assurance-levels.md) say what the audit trail
+  establishes and what it does not.
 
 ## Failure Modes
 
@@ -460,8 +468,11 @@ level, when the configured SQLite file exists and may hold such legacy records.
 
 ### Rollback
 
-`POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` requires an explicit `version` field
-(named target, not most-recent). The rollback is a dispatch-equivalent action: it looks up the
+`POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` takes an optional `version` field, the target
+version. When an `UpgradeRecord` is created, the version its steward last reported running is stored
+in it (`PreviousVersion`, empty when the controller knows no valid one). A request without `version`
+targets the previous version of the named record; when that is empty, or the same version the record
+dispatched, the answer is 400 `MISSING_VERSION`. The rollback is a dispatch-equivalent action: it looks up the
 original steward, fetches the target-version blob (must be approved), creates a new `UpgradeRecord`,
 and fans out `CommandPushStewardBinary`. Requires `installer:dispatch:steward` permission.
 

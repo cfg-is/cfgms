@@ -68,6 +68,11 @@ var permissionAssurance = map[string]Requirement{
 	"rbac:create-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/roles
 	"rbac:update-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT  /rbac/roles/{id}
 	"rbac:delete-role":                    {Min: session.AssuranceStrong},                            // DELETE /rbac/roles/{id}
+	"rbac:list-query-sets":                {Min: session.AssuranceStrong},                            // GET /rbac/query-sets and /query-sets/kinds
+	"rbac:read-query-set":                 {Min: session.AssuranceStrong},                            // GET /rbac/query-sets/{id}
+	"rbac:create-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/query-sets
+	"rbac:update-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT  /rbac/query-sets/{id}
+	"rbac:delete-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // DELETE /rbac/query-sets/{id}
 	"rbac:assign-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/subjects/{id}/roles
 	"rbac:revoke-role":                    {Min: session.AssuranceStrong},                            // DELETE /rbac/subjects/{id}/roles/{role_id}
 	"api-key:create":                      {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /api-keys
@@ -201,10 +206,11 @@ var permissionAssurance = map[string]Requirement{
 	"alert:silence":   {Min: session.AssuranceStrong},
 	"alert:unsilence": {Min: session.AssuranceStrong},
 
-	// OSquery ad-hoc fleet query dispatch (Issue #3569): gates POST /api/v1/osquery/query.
-	// RequireUserPresence: true mirrors module:approve/module:reject — catalog templates
-	// may reach sensitive host state, so a fresh hardware-backed assertion is required.
-	"osquery:execute": {Min: session.AssuranceStrong, RequireUserPresence: true},
+	// Fleet queries (Issue #3569, #6542): gates POST /api/v1/query and
+	// POST /api/v1/query/raw.
+	// Strong sign-in with no presence tap: a question only reads, within the query sets and
+	// the query limit of the caller's roles, and is audited before anything is asked.
+	"osquery:execute": {Min: session.AssuranceStrong},
 
 	// Strong-credential floor for script execution and CSR/WebAuthn permission
 	// registry (Issue #3687, Epic #3665). Before this entry, resolveAssuranceRequirement
@@ -244,13 +250,12 @@ var permissionAssurance = map[string]Requirement{
 	// assurance floor at all. Gated at AssuranceStrong only, no RequireUserPresence:
 	// config push is a routine, often-automated operation (CI/CD, scheduled
 	// deploys), unlike the one-off admin actions that carry RequireUserPresence
-	// (module:approve, osquery:execute) — mirrors steward:execute-scripts and
-	// steward:move rather than those.
+	// (module:approve, module:reject) — mirrors steward:move rather than those.
 	"steward:write-config": {Min: session.AssuranceStrong}, // PUT /stewards/{id}/config
 
 	// Operator payload signing and signing-credential issuance (Issue #3687).
 	// signing-credential:request carries RequireUserPresence: true, mirroring
-	// module:approve/osquery:execute, because the operation mints a CSR-signing
+	// module:approve, because the operation mints a CSR-signing
 	// credential.
 	"operator-payload:sign":      {Min: session.AssuranceStrong},                            // POST /operator-payload/sign/begin|finish
 	"signing-credential:request": {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /signing-credential/request

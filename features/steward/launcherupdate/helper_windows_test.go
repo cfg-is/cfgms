@@ -165,10 +165,7 @@ func realGuardRegistration(root string) GuardRegistration {
 	if err != nil {
 		return missingRegistration{err: err}
 	}
-	return windowsTaskRegistration{
-		taskName:       strings.TrimSpace(string(name)),
-		definitionPath: guardTaskDefinitionPath(Paths{Root: root}),
-	}
+	return windowsGuardSpawner{taskName: strings.TrimSpace(string(name)), root: root}.registration()
 }
 
 // missingRegistration is the registration of a test guard whose task file is

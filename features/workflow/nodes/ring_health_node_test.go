@@ -322,7 +322,7 @@ func TestRingHealthNode_ConfiguredTenantMismatch_Refused(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, workflow.StatusFailed, result.Status)
 	assert.Contains(t, err.Error(), "tenant-a")
-	assert.Contains(t, err.Error(), "tenant-b")
+	assert.NotContains(t, err.Error(), "tenant-b")
 }
 
 func TestRingHealthNode_FleetQueryError_ReturnsError(t *testing.T) {
@@ -389,5 +389,39 @@ func newTestUpgradeRecordForRing(id, stewardID, version string) *business.Upgrad
 		CreatedAt:       time.Now().UTC(),
 		OperationNonce:  make([]byte, 32),
 		DispatchedAt:    time.Now().UTC(),
+	}
+}
+
+// Issue #7477: the ring of a steward with unread DNA is unknown. Its failed or rolled
+// back upgrade is still counted; without one it is left out and listed.
+func TestRingHealthNode_StewardsWithUnreadDNA(t *testing.T) {
+	const version = "v2.0.0"
+	unread := func(id string) fleet.StewardData {
+		return fleet.StewardData{ID: id, TenantID: "test-tenant", Status: "online", LastHeartbeat: time.Now(), DNAUnread: true}
+	}
+	for _, tc := range []struct {
+		name      string
+		stewards  []fleet.StewardData
+		failedPct float64
+	}{
+		{"a failed upgrade is counted", []fleet.StewardData{unread("unread-failed"), unread("unread-other")}, 100},
+		{"nothing is counted", []fleet.StewardData{unread("unread-other")}, 0},
+	} {
+		for _, status := range []business.UpgradeStatus{business.UpgradeStatusFailed, business.UpgradeStatusRolledBack} {
+			t.Run(tc.name+" "+string(status), func(t *testing.T) {
+				ctx := context.Background()
+				upgrades := newTestUpgradeStore()
+				require.NoError(t, upgrades.CreateUpgrade(ctx, newTestUpgradeRecordForRing("upg-1", "unread-failed", version)))
+				require.NoError(t, upgrades.UpdateUpgradeStatus(ctx, "upg-1", status, "health check failed"))
+				executor := NewRingHealthNodeExecutor(fleet.NewMemoryQuery(&testStewardProvider{stewards: tc.stewards}), upgrades)
+
+				result, err := executor.ExecuteRingHealthStep(ctx, newRingHealthStep("check", "canary", version), newRingExecution())
+
+				require.NoError(t, err)
+				assert.InDelta(t, tc.failedPct, result.Output["failed_pct"], 0.001)
+				assert.Equal(t, 0, result.Output["pending_count"])
+				assert.Equal(t, []string{"unread-other"}, result.Output[outputUndecidedDevices])
+			})
+		}
 	}
 }

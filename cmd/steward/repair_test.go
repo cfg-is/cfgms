@@ -114,6 +114,9 @@ type repairController struct {
 	refuse      int // answer this status instead of completing
 	dropFirst   bool
 	onComplete  func()
+	issuer      *cert.Manager // issues the client certificate; nil: the CA of the link server
+	// answer replaces the response while it is set; the completion itself is recorded.
+	answer func(csrPEM string) []byte
 }
 
 type repairResult struct {
@@ -196,8 +199,33 @@ func (c *repairController) serve(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close()
 		return
 	}
+	c.mu.Lock()
+	answer := c.answer
+	c.mu.Unlock()
+	if answer != nil {
+		resp = answer(body["csr_pem"])
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(resp)
+}
+
+func (c *repairController) setAnswer(answer func(csrPEM string) []byte) {
+	c.mu.Lock()
+	c.answer = answer
+	c.mu.Unlock()
+}
+
+// issueRepairCert signs the key of csrPEM as issuer and returns the certificate and
+// the issuer chain the controller sends with it.
+func (c *repairController) issueRepairCert(issuer *cert.Manager, csrPEM string) *cert.Certificate {
+	block, _ := pem.Decode([]byte(csrPEM))
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	require.NoError(c.t, err)
+	issued, err := issuer.SignClientCertificateRequest(csr.PublicKey, &cert.ClientCertConfig{
+		CommonName: c.stewardID, ClientID: c.stewardID, ValidityDays: 30,
+	})
+	require.NoError(c.t, err)
+	return issued
 }
 
 func (c *repairController) complete(deviceID string, body map[string]string) ([]byte, int) {
@@ -231,10 +259,10 @@ func (c *repairController) complete(deviceID string, body map[string]string) ([]
 		!ed25519.Verify(ed25519.PublicKey(newPub), digest, newProof) {
 		return []byte("proof-of-possession verification failed"), http.StatusUnauthorized
 	}
-	block, _ := pem.Decode([]byte(body["csr_pem"]))
-	csr, err := x509.ParseCertificateRequest(block.Bytes)
-	require.NoError(c.t, err)
-
+	issuer := c.issuer
+	if issuer == nil {
+		issuer = c.srv.mgr
+	}
 	c.used[repairID] = true
 	oldDevice := c.deviceID
 	sum := sha256.Sum256(newPub)
@@ -242,12 +270,9 @@ func (c *repairController) complete(deviceID string, body map[string]string) ([]
 	for _, serial := range c.oldSerials {
 		c.srv.revoked.Store(serial, true)
 	}
-	issued, err := c.srv.mgr.SignClientCertificateRequest(csr.PublicKey, &cert.ClientCertConfig{
-		CommonName: c.stewardID, ClientID: c.stewardID, ValidityDays: 30,
-	})
-	require.NoError(c.t, err)
+	issued := c.issueRepairCert(issuer, body["csr_pem"])
 	c.oldSerials = append(c.oldSerials, issued.SerialNumber)
-	resp, err := json.Marshal(map[string]string{"status": "approved", "client_cert": string(issued.CertificatePEM)})
+	resp, err := json.Marshal(map[string]string{"status": "approved", "client_cert": string(issued.CertificatePEM), "issuer_chain": string(issued.IssuerChainPEM)})
 	require.NoError(c.t, err)
 	c.results[repairID] = &repairResult{oldDeviceID: oldDevice, newKey: body["new_identity_key_pub"], csr: body["csr_pem"], response: resp}
 	return resp, http.StatusOK
@@ -764,6 +789,63 @@ func TestRepair_LostResponse_RetriedWithTheSameNewKey(t *testing.T) {
 	assert.Equal(t, calls[0].Body["csr_pem"], calls[1].Body["csr_pem"], "the same new mTLS key")
 	assert.Equal(t, calls[0].DeviceID, calls[1].DeviceID, "the retry is addressed to the same, still-current device ID")
 	assert.NotEqual(t, f.oldSerial, clientSerials(t, f.env.f.dir)[0])
+}
+
+// TestRepair_AnswerUnderAnotherRootIsRetried: an answer that names another CA, or
+// whose certificate does not chain to the stored one, stores nothing. The next
+// genuine answer completes the same repair with the same keys.
+func TestRepair_AnswerUnderAnotherRootIsRetried(t *testing.T) {
+	for name, namesCA := range map[string]bool{"names another CA": true, "names no CA": false} {
+		t.Run(name, func(t *testing.T) {
+			f := newRepairFixture(t, repairFixtureOpts{})
+			sink := observeRootRefusals(t)
+			other, _ := newPooledCA(t)
+			f.ctrl.setAnswer(func(csrPEM string) []byte {
+				resp := map[string]string{"status": "approved", "client_cert": string(f.ctrl.issueRepairCert(other, csrPEM).CertificatePEM)}
+				if namesCA {
+					resp["ca_cert"] = caCertOf(t, other)
+				}
+				data, err := json.Marshal(resp)
+				require.NoError(t, err)
+				return data
+			})
+			identityBefore, err := os.ReadFile(filepath.Join(f.env.f.dir, identityFileName)) // #nosec G304 -- test-owned directory
+			require.NoError(t, err)
+			f.start()
+			f.env.dirBad.Store(false)
+			f.ctrl.allow("repair-root")
+			f.send(f.request("repair-root", requestOpts{}))
+
+			require.Eventually(t, func() bool { return len(f.ctrl.callList()) >= 3 }, 30*time.Second, 20*time.Millisecond)
+			identityAfter, err := os.ReadFile(filepath.Join(f.env.f.dir, identityFileName)) // #nosec G304 -- test-owned directory
+			require.NoError(t, err)
+			assert.Equal(t, string(identityBefore), string(identityAfter))
+			assert.Equal(t, []string{f.oldSerial}, clientSerials(t, f.env.f.dir))
+			assert.FileExists(t, filepath.Join(f.env.f.dir, repairStateFileName))
+			assert.True(t, hasControllerRootReason(startupReasons.List()))
+			assert.Equal(t, []string{controllerRootRefusedCode}, sink.written())
+
+			f.ctrl.setAnswer(nil)
+			awaitOutcome(t, f, cpTypes.ReasonCodeRepairCompleted)
+			assert.False(t, hasControllerRootReason(startupReasons.List()))
+			calls := f.ctrl.callList()
+			assert.Equal(t, calls[0].Body["csr_pem"], calls[len(calls)-1].Body["csr_pem"])
+			assert.NotContains(t, clientSerials(t, f.env.f.dir), f.oldSerial)
+		})
+	}
+}
+
+func TestRepair_CertificateOfAnIntermediateCACompletes(t *testing.T) {
+	f := newRepairFixture(t, repairFixtureOpts{})
+	f.ctrl.issuer = newIntermediateCertManager(t, f.env.f.srv.mgr, "repair intermediate")
+	f.start()
+	f.env.dirBad.Store(false)
+	f.ctrl.allow("repair-chain")
+	f.send(f.request("repair-chain", requestOpts{}))
+	awaitOutcome(t, f, cpTypes.ReasonCodeRepairCompleted)
+
+	assert.Len(t, f.ctrl.callList(), 1)
+	assert.NotContains(t, clientSerials(t, f.env.f.dir), f.oldSerial)
 }
 
 func TestRepair_RestartMidRepair_ResumesWithTheSameRepairID(t *testing.T) {

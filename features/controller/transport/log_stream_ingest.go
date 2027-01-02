@@ -39,6 +39,7 @@ type logStreamIngest struct {
 	frames   int64               // number of frames in batch
 	held     int                 // wire size of batch
 	missed   bool                // a frame was dropped or not stored
+	dropped  bool                // the rate limit dropped a frame
 	received int64               // frames to acknowledge
 }
 
@@ -120,7 +121,7 @@ func (in *logStreamIngest) store(ctx context.Context, batch timeseries.LogBatch)
 	for i := range batch.Entries {
 		batch.Entries[i].TenantID = tenantID
 	}
-	// A steward that disconnects does not undo what it has sent.
+	// A steward that disconnects does not end a write that has begun.
 	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logStoreTimeout)
 	defer cancel()
 	return in.h.logStore.Append(storeCtx, batch)

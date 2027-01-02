@@ -47,8 +47,8 @@ different keys can repeat.
 
 Every route and command that takes a selector refuses one that does not parse. The
 message names the repeated term, except where the route answers with a fixed text: the
-steward list with `?q=` (the web search box), an osquery query, and the set-up of a
-workflow trigger.
+steward list with `?q=` (the web search box), a question about the fleet, the set-up of a
+workflow trigger, and the step of a script run that reads its targets.
 
 ---
 
@@ -63,7 +63,7 @@ can never receive it:
 
 | Command | Deregistered and revoked stewards |
 |---------|-----------------------------------|
-| `cfg steward exec`, `run-command`, `run-script`, `upgrade`, `service`, `process`; `cfg job submit`; `cfg osquery query`; `cfg workflow promote-hv-role` | Never a target. They are not in the confirmation, the signed target list or the counts |
+| `cfg steward exec`, `run-command`, `run-script`, `upgrade`, `service`, `process`; `cfg job submit`; `cfg query`; `cfg workflow promote-hv-role` | Never a target. They are not in the confirmation, the signed target list or the counts |
 | `cfg steward list`, `status`, `dna`, `logs`, `modules`, `move`, `decommission` | Matched like any other steward. `move` accepts a deregistered steward and refuses a revoked one |
 
 A selector that matches only deregistered or revoked stewards, `id:<steward id>`
@@ -77,6 +77,25 @@ connects or the entry expires.
 The controller applies the same rule to the API routes, a config push and a script
 step of a workflow included; see
 [Targets of an action](../api/rest-api.md#action-targets).
+
+A selector on DNA, such as `os:linux`, cannot decide a steward whose stored DNA the
+controller needs and cannot read. Such a steward is left out. When the answer of the
+controller reports that, `cfg` prints a warning to stderr:
+
+```
+Warning: 2 stewards were left out because their stored DNA cannot be read: steward-a, steward-b
+```
+
+When the controller cannot read the tags it keeps for a steward, a `tag:` term matches the steward
+only by a tag in its DNA, and a `dna.tags:` term does not match it. A steward that does not match,
+but matches every term that is not on tags, has a warning of its own:
+
+```
+Warning: 1 steward was left out because its tags cannot be read: steward-c
+```
+
+`cfg steward list` shows `(DNA unreadable)` in the HOSTNAME column of a steward with unread DNA. See
+[Stewards a selector could not decide](../api/rest-api.md#undecided-stewards).
 
 ---
 
@@ -184,7 +203,7 @@ answer is `503`. No steward is matched and nothing runs.
 stewards the caller may not read, and a path that does not resolve matches no
 steward. A command that resolves its selector first therefore reports that it
 matched no stewards. An API request that acts on stewards (a batch job, an
-upgrade, an osquery query, an ad-hoc command, a config push, an operator-payload
+upgrade, a question about the fleet, an ad-hoc command, a config push, an operator-payload
 signature) needs an active crossing into the MSP the path names, or into a
 tenant below it that is the named tenant or above it. Without one, a root caller
 subject to the tenant-crossing boundary gets the crossing challenge for that
@@ -314,14 +333,14 @@ The `payload` field is verb-specific:
 
 | Verb | `payload` fields |
 |------|-----------------|
-| `status` | Full steward status record |
+| `status` | `data`: full steward status record. Its `compliance` holds `status`, `resources_not_applied` and `resources_not_applied_omitted`, or only `error`: `not_permitted` (without `steward:read-compliance`), `assurance_required` or `unavailable`. A controller of an earlier version sends no `compliance` |
 | `dna` | DNA snapshot record |
 | `modules` | Module list: the modules that own at least one resource on the steward, derived from DNA fragment authorities |
 | `exec` | `exit_code`, `output`, `stderr`, `status`, `result_code`, `result_detail` — all six on every entry with a job record. `result_code` and `result_detail` are empty for a job whose steward reported a result; a non-empty `result_code` marks an outcome the controller assigned itself. With `deduplicated` nothing was queued for the job. With `refused`, `rejected` or `not_delivered` the delivery was refused and did not start the command. With `no_result` it may have run and the controller holds no result; with `expired` it waited in the queue until it expired and the controller has no record that it was sent. `result_detail` is the controller's text for the code when it has one (otherwise the reason, if any, is in `stderr`). Strings are as the controller returned them, not truncated |
 | `move` | `steward_id`, `tenant_id`, `previous_tenant`, `status` |
 | `decommission` | `status: "decommissioned"` |
 | `upgrade`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets). A steward that `run-command --skip-offline` left out has no payload ([below](#run-command---skip-offline)) |
-| `run-script` | `run_id` (shared across all targets) and `execution_id` (the workflow execution that started the run) |
+| `run-script` | `run_id` (shared across all targets) and `execution_id` (the workflow execution that started the run). With `--wait` also the job's `exit_code` (`null` when the script reported none: the job has a `result_code`, was cancelled or has not ended, or the script timed out or did not start), `output`, `stderr`, `status`, `result_code`, `result_detail` and, when it has one, `note`; `success` is true only for a job that ended `completed`, a device `cfg` could not list has its steward ID as `key`, and a matched steward the run has no job for has an `error` and no `payload` |
 
 ### Exit status of `exec` and `--wait`
 
@@ -338,13 +357,20 @@ result, or `Result:` with the same text as `cfg steward run-result` for a job th
 controller ended or that was cancelled. A job's stderr
 goes to cfg's stderr stream under `=== <key> stderr ===`, capped at 64 KB with a
 truncation warning, with every control character other than newline, carriage
-return and tab replaced by `?`.
+return and tab, and every Unicode bidirectional control, replaced by `?`.
 
 `cfg steward run-command --wait` and `cfg steward run-script --wait` exit
 non-zero when the run does not end `completed` with every job completed; the
-`Status:` and `Jobs:` lines are printed first. `run-script --json`, and
-`run-command --json` with `--target`, print the run ID and return at once without
-waiting, so their exit status does not reflect the run.
+`Status:` and `Jobs:` lines are printed first. `run-script --wait` then prints each
+device's exit code, output and error text as `cfg steward run-result` does, and also
+exits non-zero when the run has no job for a steward it matched. With `--json` it prints
+the results as JSON when the run has ended, its progress goes to stderr, and the exit
+status is the same. When the run has not ended within `--wait-timeout`, it prints no
+results and exits non-zero; the run goes on.
+
+`run-script --json` without `--wait`, and `run-command --json` with `--target`, print
+the run ID and return at once without waiting, so their exit status does not reflect
+the run.
 
 ### `run-command --skip-offline`
 
@@ -485,6 +511,13 @@ tenant (`acme-corp/web-01`) is refused before any request. Name a child tenant w
 `--tenant acme-corp --target web-01`; the confirmation count is then resolved inside
 that tenant. `--skip-offline` is not available for a library script. With `--json`
 each entry's payload carries the `run_id` and the workflow `execution_id`.
+
+Publish the version first with `cfg script publish <file> --id <id> --version <version>
+--shell <shell> --platform <platform>`, or with **Publish a script version** on the web
+Scripts page; `run-script` names the command when the version is not published. A steward that is not locked runs the version only with a detached signature
+from a key it trusts, made with `rsa-sha256`, `rsa-sha512`, `ecdsa-sha256` or
+`ecdsa-sha384`. A PowerShell file signed only with Authenticode counts as unsigned. See
+[Publishing a script version](workflows.md#publishing-a-script-version).
 
 `service <selector> <start|stop|restart> --name <service>` and
 `process <selector> <end|suspend|resume> --pid <n> --image <name>` sign one

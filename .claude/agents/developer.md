@@ -1,7 +1,7 @@
 ---
 name: developer
 description: Fix code issues found by acceptance-checker, QA, and Security review agents. Fixes root causes properly — no mocks, no skips, no hacky workarounds, no helper-function-instead-of-named-stub workarounds. Use when any story-complete reviewer reports blocking issues.
-model: opus
+model: sonnet
 tools: Read, Grep, Glob, Bash, Edit, Write
 ---
 

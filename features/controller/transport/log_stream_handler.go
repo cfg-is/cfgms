@@ -171,8 +171,9 @@ func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transpor
 		// Rate-limit: drop entries above per-steward budget without blocking.
 		if !bucket.tryConsume() {
 			h.incrementDropCounter(peerID)
-			in.missed = true
-			if h.logger != nil {
+			first := !in.dropped
+			in.missed, in.dropped = true, true
+			if first && h.logger != nil { // once for each stream: a flood must not fill this log
 				h.logger.Warn("LogStream entry dropped: rate limit exceeded",
 					"steward_id", logging.SanitizeLogValue(peerID),
 					"drops", h.GetDropCount(peerID))

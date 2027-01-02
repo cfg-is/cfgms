@@ -14,7 +14,10 @@ import (
 )
 
 // Compile-time assertion.
-var _ business.NonceStore = (*DatabaseNonceStore)(nil)
+var _ business.SealedNonceStore = (*DatabaseNonceStore)(nil)
+
+// expiredNonceBatch is how many expired nonces one statement deletes.
+const expiredNonceBatch = 1000
 
 // DatabaseNonceStore implements business.NonceStore using PostgreSQL.
 type DatabaseNonceStore struct {
@@ -81,4 +84,41 @@ func (s *DatabaseNonceStore) GetAndConsumeNonce(ctx context.Context, key string)
 		return nil, false, fmt.Errorf("database: failed to consume nonce: %w", err)
 	}
 	return entry, true, nil
+}
+
+// RemoveNoncesExpiredBefore implements business.NonceStore. It deletes in batches, each
+// its own transaction, and skips rows another statement holds, so nodes that remove at
+// the same time do not wait for each other. A key that is stored again meanwhile is kept.
+func (s *DatabaseNonceStore) RemoveNoncesExpiredBefore(ctx context.Context, before time.Time) (int64, error) {
+	var removed int64
+	for {
+		res, err := s.db.ExecContext(ctx, `
+			DELETE FROM refresh_nonces WHERE expires_at < $1 AND key IN (
+				SELECT key FROM refresh_nonces WHERE expires_at < $1
+				ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+			before.UTC(), expiredNonceBatch,
+		)
+		if err != nil {
+			return removed, fmt.Errorf("database: failed to remove expired nonces: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return removed, fmt.Errorf("database: failed to count removed nonces: %w", err)
+		}
+		removed += n
+		if n < expiredNonceBatch {
+			return removed, nil
+		}
+	}
+}
+
+// SealedNoncesAllowed implements business.SealedNonceStore. Unlike the formats that
+// contractSteps names, encrypted nonces raise no floor: an entry lives for minutes, so a
+// rollback leaves nothing behind that the previous version needs.
+func (s *DatabaseNonceStore) SealedNoncesAllowed(ctx context.Context) (bool, error) {
+	below, err := nodesBelow(ctx, s.db, sealedNonceReaderVersion)
+	if err != nil {
+		return false, fmt.Errorf("database: look for nodes that do not read encrypted nonces: %w", err)
+	}
+	return len(below) == 0, nil
 }

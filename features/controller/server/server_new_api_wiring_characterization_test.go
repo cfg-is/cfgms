@@ -110,8 +110,7 @@ func servernewapiwiringCharStatusRequest(t *testing.T, cfg *config.Config) (*Ser
 func TestServernewapiwiringChar_DataPlane(t *testing.T) {
 	t.Parallel()
 	t.Run("without a transport no data plane or config handler is built", func(t *testing.T) {
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
+		srv, logger := sharedServer(t, plainShape)
 
 		assert.Nil(t, srv.controlPlane)
 		assert.Nil(t, srv.dataPlaneProvider)
@@ -122,8 +121,7 @@ func TestServernewapiwiringChar_DataPlane(t *testing.T) {
 	})
 
 	t.Run("with a transport the grpc data plane and the config handler are wired", func(t *testing.T) {
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, servernewhatransportCharTransportConfig(t), logger)
+		srv, logger := sharedServer(t, transportShape)
 
 		require.NotNil(t, srv.controlPlane)
 		require.NotNil(t, srv.dataPlaneProvider)
@@ -140,8 +138,7 @@ func TestServernewapiwiringChar_DataPlane(t *testing.T) {
 func TestServernewapiwiringChar_HealthCollectors(t *testing.T) {
 	t.Parallel()
 	t.Run("collectors are built and handed to the Server", func(t *testing.T) {
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
+		srv, logger := sharedServer(t, plainShape)
 
 		assert.NotNil(t, srv.healthCollector)
 		assert.NotNil(t, srv.alertManager)
@@ -150,7 +147,7 @@ func TestServernewapiwiringChar_HealthCollectors(t *testing.T) {
 	})
 
 	t.Run("collectors are also built when a transport is configured", func(t *testing.T) {
-		srv := servernewCharNewServer(t, servernewhatransportCharTransportConfig(t), &recordingLogger{})
+		srv, _ := sharedServer(t, transportShape)
 
 		assert.NotNil(t, srv.healthCollector)
 		assert.NotNil(t, srv.alertManager)
@@ -160,11 +157,8 @@ func TestServernewapiwiringChar_HealthCollectors(t *testing.T) {
 
 func TestServernewapiwiringChar_InstallerBlobStore(t *testing.T) {
 	t.Run("single node uses a filesystem store rooted at the resolved path", func(t *testing.T) {
-		cfg := servernewCharConfig(t)
-		logger := &recordingLogger{}
-		servernewCharNewServer(t, cfg, logger)
-
-		root := resolveInstallerBlobRoot(cfg)
+		srv, logger := sharedServer(t, plainShape)
+		root := resolveInstallerBlobRoot(srv.cfg)
 		assert.DirExists(t, root)
 		assert.True(t, logger.containsAny("Installer artifact blob store initialized"))
 		assert.True(t, logger.containsAny(root))
@@ -187,7 +181,7 @@ func TestServernewapiwiringChar_InstallerBlobStore(t *testing.T) {
 		cfg.BlobStorage.Root = filepath.Join(file, "installers")
 		logger := &recordingLogger{}
 
-		srv, err := New(cfg, logger)
+		srv, err := newOnSeededDatabases(t, cfg, logger)
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize installer blob store: filesystem blob provider: failed to create root directory")
@@ -228,15 +222,14 @@ func TestServernewapiwiringChar_InstallerBlobStore(t *testing.T) {
 
 func TestServernewapiwiringChar_PlatformMonitor(t *testing.T) {
 	t.Parallel()
-	srv := servernewCharNewServer(t, servernewCharConfig(t), &recordingLogger{})
+	srv, _ := sharedServer(t, plainShape)
 
 	assert.NotNil(t, srv.systemMonitor)
 }
 
 func TestServernewapiwiringChar_APIServer(t *testing.T) {
 	t.Run("the API server is built and wired to the optional capabilities the region owns", func(t *testing.T) {
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
+		srv, logger := sharedServer(t, plainShape)
 
 		require.NotNil(t, srv.httpServer)
 		assert.True(t, logger.containsAny("HTTP API server initialized successfully"))
@@ -247,7 +240,7 @@ func TestServernewapiwiringChar_APIServer(t *testing.T) {
 	})
 
 	t.Run("the entity edge write path is the entity graph provider", func(t *testing.T) {
-		srv := servernewCharNewServer(t, servernewCharConfig(t), &recordingLogger{})
+		srv, _ := sharedServer(t, plainShape)
 
 		require.NotNil(t, srv.egProvider)
 		assert.NotNil(t, srv.httpServer.EntityGraphWriteProvider())
@@ -313,7 +306,7 @@ func TestServernewapiwiringChar_APIServer(t *testing.T) {
 		}
 		logger.hook = func() { t.Setenv("CFGMS_SECRETS_KEY_FILE", "") }
 
-		srv, err := New(servernewCharConfig(t), logger)
+		srv, err := newOnSeededDatabases(t, servernewCharConfig(t), logger)
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize HTTP API server: failed to initialize secret store:")
@@ -331,7 +324,7 @@ func TestServernewapiwiringChar_APIServer(t *testing.T) {
 		cfg.SessionKeyAlgorithms = []string{"no-such-algorithm"}
 		logger := &recordingLogger{}
 
-		srv, err := New(cfg, logger)
+		srv, err := newOnSeededDatabases(t, cfg, logger)
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no-such-algorithm")
@@ -343,28 +336,21 @@ func TestServernewapiwiringChar_APIServer(t *testing.T) {
 func TestServernewapiwiringChar_RegistrationApprovalHook(t *testing.T) {
 	t.Parallel()
 	t.Run("ip-trust is the default and wires no manual-review hook", func(t *testing.T) {
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
+		srv, logger := sharedServer(t, plainShape)
 
 		assert.Nil(t, srv.manualReviewHook)
 		assert.True(t, logger.containsAny("IP-trust registration approval hook wired (Issue #1695)"))
 	})
 
 	t.Run("manual-review keeps its hook on the Server", func(t *testing.T) {
-		cfg := servernewCharConfig(t)
-		cfg.Registration = &config.RegistrationConfig{Workflow: "manual-review"}
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, cfg, logger)
+		srv, logger := sharedServer(t, manualReviewShape)
 
 		assert.NotNil(t, srv.manualReviewHook)
 		assert.True(t, logger.containsAny("Manual-review registration approval hook wired (Issue #1599)"))
 	})
 
 	t.Run("auto-approve is wired with a deprecation warning", func(t *testing.T) {
-		cfg := servernewCharConfig(t)
-		cfg.Registration = &config.RegistrationConfig{Workflow: "auto-approve"}
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, cfg, logger)
+		srv, logger := sharedServer(t, autoApproveShape)
 
 		assert.Nil(t, srv.manualReviewHook)
 		assert.True(t, logger.containsAny("registration.workflow 'auto-approve' is deprecated"))
@@ -384,10 +370,8 @@ func TestServernewapiwiringChar_RegistrationApprovalHook(t *testing.T) {
 }
 
 func TestServernewapiwiringChar_ModuleCacheAndGitSync(t *testing.T) {
-	t.Parallel()
 	t.Run("a module cache is wired by default", func(t *testing.T) {
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
+		srv, logger := sharedServer(t, plainShape)
 
 		assert.NotNil(t, srv.moduleCache)
 		assert.NotNil(t, srv.observeManifestProvider)
@@ -408,14 +392,19 @@ func TestServernewapiwiringChar_ModuleCacheAndGitSync(t *testing.T) {
 	})
 
 	t.Run("git sync is wired only when a data directory is configured", func(t *testing.T) {
-		without := servernewCharNewServer(t, servernewCharConfig(t), &recordingLogger{})
+		// Taken before the environment changes below: the first call builds it.
+		with, logger := sharedServer(t, plainShape) // it has a data directory
+
+		cfg := servernewCharConfig(t)
+		seedDatabasesForTest(t, cfg)
+		t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(cfg.DataDir, secretsDirName))
+		cfg.DataDir = ""
+		without, err := New(cfg, &recordingLogger{})
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, without.Stop()) })
 		assert.Nil(t, without.gitSyncer)
 		assert.Nil(t, without.webhookHandler)
 
-		cfg := servernewCharConfig(t)
-		cfg.DataDir = t.TempDir()
-		logger := &recordingLogger{}
-		with := servernewCharNewServer(t, cfg, logger)
 		assert.NotNil(t, with.gitSyncer)
 		assert.NotNil(t, with.webhookHandler)
 		assert.True(t, logger.containsAny("git-sync: syncer started"))

@@ -515,18 +515,23 @@ func newRedialClient(t *testing.T) (*TransportClient, *startCountingDataPlane, *
 	c.transportAddress = "127.0.0.1:1"
 	c.controlPlane = cp
 	c.dataPlaneSession = nil
-	c.dataPlaneProviderOverride = dp
+	c.dataPlane = dp
 	return c, dp, cp
 }
 
 // readmissionFetchRunning reports whether a goroutine started by
 // ReconnectReadmitted is alive.
 func readmissionFetchRunning() bool {
+	return goroutineIn("(*TransportClient).ReconnectReadmitted")
+}
+
+// goroutineIn reports whether a goroutine of this process has function on its stack.
+func goroutineIn(function string) bool {
 	buf := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(buf, true)
 		if n < len(buf) {
-			return strings.Contains(string(buf[:n]), "(*TransportClient).ReconnectReadmitted")
+			return strings.Contains(string(buf[:n]), function)
 		}
 		buf = make([]byte, 2*len(buf))
 	}
@@ -740,8 +745,9 @@ func TestRenewDataPlaneKeepsALaterConnection(t *testing.T) {
 	assert.EqualValues(t, 2, dp.starts.Load())
 }
 
-// Right after a re-dial the provider can still report the old connection. That
-// is not the new one coming up.
+// The client does not take one connected report right after a re-dial for the new
+// connection. The gRPC provider reports connected only while its current stream is
+// open; the control plane of this test reports the old connection once.
 func TestReconnectReadmittedIgnoresTheOldConnection(t *testing.T) {
 	c, dp, cp := newRedialClient(t)
 	cp.onReconnect = func() error {

@@ -3,15 +3,19 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/rbac/ports"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // Import the actual protobuf types
@@ -137,6 +141,8 @@ func (s *Store) LoadRoles(roles []*common.Role) {
 			ChildRoleIds:    append([]string{}, role.ChildRoleIds...),
 			InheritanceType: role.InheritanceType,
 			IsSystemRole:    role.IsSystemRole,
+			QuerySetId:      s.loadedQuerySetID(role),
+			QueryLimit:      s.loadedQueryLimit(role),
 			CreatedAt:       now,
 			UpdatedAt:       now,
 		}
@@ -154,6 +160,18 @@ func (s *Store) LoadRoles(roles []*common.Role) {
 			}
 		}
 	}
+}
+
+// loadedQuerySetID is the set of a role that LoadRoles takes over. A role that
+// is already loaded keeps its set, so that loading the default roles does not
+// replace a chosen one. The caller holds s.mu.
+func (s *Store) loadedQuerySetID(role *common.Role) string {
+	return cmp.Or(s.roles[role.Id].GetQuerySetId(), role.QuerySetId, business.DefaultQuerySetID)
+}
+
+// loadedQueryLimit is loadedQuerySetID for the query limit. The caller holds s.mu.
+func (s *Store) loadedQueryLimit(role *common.Role) int32 {
+	return cmp.Or(s.roles[role.Id].GetQueryLimit(), role.QueryLimit, business.DefaultQueryLimit)
 }
 
 // Permission Store Implementation
@@ -227,12 +245,17 @@ func (s *Store) CreateRole(ctx context.Context, role *common.Role) error {
 	defer s.mu.Unlock()
 
 	if _, exists := s.roles[role.Id]; exists {
-		return fmt.Errorf("role %s already exists", role.Id)
+		return fmt.Errorf("role already exists: %s", role.Id)
 	}
 
 	now := time.Now().Unix()
 	role.CreatedAt = now
 	role.UpdatedAt = now
+	if err := business.CheckNamedQueryLimit(role.QueryLimit); err != nil {
+		return err
+	}
+	role.QuerySetId = cmp.Or(role.QuerySetId, business.DefaultQuerySetID)
+	role.QueryLimit = cmp.Or(role.QueryLimit, business.DefaultQueryLimit)
 	s.roles[role.Id] = role
 	return nil
 }
@@ -264,13 +287,23 @@ func (s *Store) ListRoles(ctx context.Context, tenantID string) ([]*common.Role,
 	return roles, nil
 }
 
-func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// CheckRoleUpdate returns the error UpdateRole would return for role, and changes
+// nothing. The caller that writes the durable store first asks it before that.
+func (s *Store) CheckRoleUpdate(role *common.Role) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, err := s.updatableRole(role)
+	return err
+}
 
+// updatableRole returns the loaded role that role may replace. s.mu must be held.
+func (s *Store) updatableRole(role *common.Role) (*common.Role, error) {
+	if err := business.CheckNamedQueryLimit(role.QueryLimit); err != nil {
+		return nil, err
+	}
 	existing, exists := s.roles[role.Id]
 	if !exists {
-		return fmt.Errorf("role %s not found", role.Id)
+		return nil, fmt.Errorf("role %s not found", role.Id)
 	}
 
 	// An update is a whole-record replacement, so tenant scope and system-role
@@ -279,10 +312,21 @@ func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
 	// IsSystemRole would make a tenant-owned role visible to every tenant.
 	// Callers that need to move a role delete and recreate it.
 	if role.TenantId != existing.TenantId {
-		return fmt.Errorf("role %s tenant cannot be changed", role.Id)
+		return nil, fmt.Errorf("role %s tenant cannot be changed", role.Id)
 	}
 	if role.IsSystemRole != existing.IsSystemRole {
-		return fmt.Errorf("role %s system-role status cannot be changed", role.Id)
+		return nil, fmt.Errorf("role %s system-role status cannot be changed", role.Id)
+	}
+	return existing, nil
+}
+
+func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, err := s.updatableRole(role)
+	if err != nil {
+		return err
 	}
 
 	// Preserve the creation timestamp when the caller supplies a partial record.
@@ -291,7 +335,14 @@ func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
 	}
 
 	role.UpdatedAt = time.Now().Unix()
-	s.roles[role.Id] = role
+	// A role that names no set or no limit keeps the current one.
+	stored := role
+	if role.QuerySetId == "" || role.QueryLimit == 0 {
+		stored = proto.Clone(role).(*common.Role)
+		stored.QuerySetId = cmp.Or(role.QuerySetId, existing.QuerySetId)
+		stored.QueryLimit = cmp.Or(role.QueryLimit, existing.QueryLimit)
+	}
+	s.roles[role.Id] = stored
 	return nil
 }
 
@@ -414,6 +465,18 @@ func (s *Store) deleteAssignmentsOf(subjectID string) {
 func (s *Store) ReplaceRole(role *common.Role) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.replaceRole(role)
+}
+
+// replaceRole is ReplaceRole for a caller that holds s.mu. The hierarchy of a role this
+// store holds stays as it is: SetRoleParent changes it here only, so the durable record
+// does not know it.
+func (s *Store) replaceRole(role *common.Role) {
+	if held := s.roles[role.Id]; held != nil {
+		role.ParentRoleId = held.ParentRoleId
+		role.InheritanceType = held.InheritanceType
+		role.ChildRoleIds = slices.Clone(held.ChildRoleIds)
+	}
 	s.roles[role.Id] = role
 }
 
@@ -432,7 +495,7 @@ func (s *Store) ReplaceSubject(subjectID string, subject *common.Subject, assign
 			delete(s.roles, id)
 			continue
 		}
-		s.roles[id] = role
+		s.replaceRole(role)
 	}
 	if subject == nil {
 		delete(s.subjects, subjectID)

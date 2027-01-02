@@ -96,7 +96,7 @@ func TestStewardLogs_OutputWithGap(t *testing.T) {
     gap: 12 entries missing between 2026-12-24T08:00:00Z and 2026-12-24T08:10:00Z.
   launcher log: the controller has not received this log, or only a part of it.
   Steward last seen 2026-12-24T09:30:00Z.
-  The list is cut: older entries or gaps are left out. Raise --tail (now 100) or narrow the time range.
+  The list is cut: older entries or gaps are left out. Narrow the time range, or raise --tail (now 100, 1000 at most).
 `, stderr)
 }
 
@@ -158,8 +158,8 @@ func TestStewardLogs_Query(t *testing.T) {
 	}{
 		"defaults": {nil, url.Values{"tail": {"100"}}},
 		"everything": {
-			map[string]string{"tail": "5", "since": "24h", "until": "2026-12-24T10:00:00Z", "level": "warn, ERROR", "module": "file", "source": "events,launcher"},
-			url.Values{"tail": {"5"}, "since": {"24h"}, "until": {"2026-12-24T10:00:00Z"}, "level": {"WARN,ERROR"}, "module": {"file"}, "source": {"events,launcher"}},
+			map[string]string{"tail": "5", "since": "24h", "until": "1h", "level": "warn, ERROR", "module": "file", "source": "events,launcher"},
+			url.Values{"tail": {"5"}, "since": {"24h"}, "until": {"1h"}, "level": {"WARN,ERROR"}, "module": {"file"}, "source": {"events,launcher"}},
 		},
 		"log sources": {map[string]string{"source": "steward,launcher"}, url.Values{"tail": {"100"}, "source": {"steward,launcher"}}},
 	} {
@@ -274,4 +274,12 @@ func TestStewardLogs_EventsOnlyHasNoCompleteness(t *testing.T) {
 	_, stderr, err := runLogs(t, "host-a")
 	require.NoError(t, err)
 	assert.Contains(t, stderr, "Stored events carry no completeness information.")
+}
+
+func TestFormatStewardLogEntry_ComponentIsShownOnce(t *testing.T) {
+	fields := map[string]interface{}{"component": "file", "steward_id": "s1"}
+	assert.Equal(t, "T INFO steward file m", formatStewardLogEntry(&stewardLogEntry{
+		Timestamp: "T", Level: "INFO", Source: "steward", Component: "file", Message: "m", Fields: fields}))
+	assert.Equal(t, "T INFO event - m component=file", formatStewardLogEntry(&stewardLogEntry{
+		Timestamp: "T", Level: "INFO", Source: "event", Message: "m", Fields: fields}))
 }

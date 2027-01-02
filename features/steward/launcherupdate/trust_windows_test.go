@@ -16,8 +16,22 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/windows"
 
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 	"github.com/cfgis/cfgms/pkg/security"
 	"github.com/cfgis/cfgms/pkg/testutil/winacct"
+)
+
+// The trust checks of detachedjob under the names these real-Windows tests use.
+var (
+	checkTrustedDir  = detachedjob.CheckTrustedDir
+	checkPrivateDir  = detachedjob.CheckPrivateDir
+	checkTrustedFile = detachedjob.CheckTrustedFile
+	securePrivateDir = detachedjob.SecurePrivateDir
+)
+
+const (
+	sidSystem         = "S-1-5-18"
+	sidAdministrators = "S-1-5-32-544"
 )
 
 const trustedDirSDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
@@ -219,22 +233,6 @@ func TestRealWindowsCheckTrustedFile_InstallerOwnedTreePassesOnceAdopted(t *test
 	mustNoError(t, checkTrustedDir(filepath.Dir(exe)))
 	mustNoError(t, checkTrustedFile(exe))
 	mustNoError(t, checkGuardExeTrusted(root, exe))
-}
-
-// TestWindowsCheckTrustedFile_DirectoryOrMissingIsRefused: a directory, or a
-// path with nothing behind it, is no trusted guard executable.
-func TestWindowsCheckTrustedFile_DirectoryOrMissingIsRefused(t *testing.T) {
-	ciReportOnFailure(t)
-	require.ErrorIs(t, checkTrustedFile(t.TempDir()), ErrUntrustedDir)
-	require.ErrorIs(t, checkTrustedFile(filepath.Join(t.TempDir(), "missing.exe")), ErrUntrustedDir)
-}
-
-func TestWindowsCheckTrustedDir_FileIsNotADirectory(t *testing.T) {
-	ciReportOnFailure(t)
-	f := filepath.Join(t.TempDir(), "f")
-	mustNoError(t, os.WriteFile(f, nil, 0o600))
-	require.ErrorIs(t, checkTrustedDir(f), ErrUntrustedDir)
-	require.ErrorIs(t, checkTrustedDir(filepath.Join(t.TempDir(), "missing")), ErrUntrustedDir)
 }
 
 // TestRealWindowsCheckPrivateDir_RefusesAnyOtherAllowACE: launchers\ and

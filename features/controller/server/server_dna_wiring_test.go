@@ -191,6 +191,7 @@ func sendStewardHeartbeat(t *testing.T, cp *testDNAWiringControlPlane, stewardID
 type postSyncFixture struct {
 	cp        *testDNAWiringControlPlane
 	svc       *service.ControllerService
+	storage   *fleetStorage.Manager
 	stewardID string
 	frags     []*commonpb.Fragment
 }
@@ -202,7 +203,8 @@ func newPostSyncFixture(t *testing.T) *postSyncFixture {
 	logger := logging.NewNoopLogger()
 	cp := &testDNAWiringControlPlane{}
 	heartbeatSvc, pub := newDNAWiringServices(t, cp)
-	svc := newDurableControllerService(t, logger)
+	storage := newDurableFleetStorage(t, logger)
+	svc := service.NewControllerServiceWithStorage(logger, storage)
 
 	wireDNAHashMismatchTrigger(logger, heartbeatSvc, pub)
 	wirePostDNASyncExpectedHash(logger, svc, heartbeatSvc)
@@ -212,7 +214,7 @@ func newPostSyncFixture(t *testing.T) *postSyncFixture {
 
 	frags := validDNA(stewardID, 1).GetFragments()
 	requireFullSync(t, svc, decodedDNA(stewardID, frags))
-	return &postSyncFixture{cp: cp, svc: svc, stewardID: stewardID, frags: frags}
+	return &postSyncFixture{cp: cp, svc: svc, storage: storage, stewardID: stewardID, frags: frags}
 }
 
 // TestServerWiring_DNAHashMismatch_TriggersDNASync is the REQUIRED TEST for AC5
@@ -272,6 +274,7 @@ func TestServerWiring_PostFullSyncHeartbeat_NoResync(t *testing.T) {
 // root reflects changed fragments requests exactly one full sync, and that
 // syncing the changed fragments closes the loop.
 func TestServerWiring_ChangedRoot_TriggersOneSync(t *testing.T) {
+	t.Parallel()
 	f := newPostSyncFixture(t)
 
 	changed := validDNA(f.stewardID, 2).GetFragments()
@@ -286,6 +289,20 @@ func TestServerWiring_ChangedRoot_TriggersOneSync(t *testing.T) {
 	sendStewardHeartbeat(t, f.cp, f.stewardID, changed)
 	assert.Len(t, f.cp.syncDNAStewardIDs(), 1,
 		"after syncing the changed fragments, their root must not request another sync")
+}
+
+// TestServerWiring_FullSyncNotStored_RequestsAgain verifies the wiring of the hook for a full
+// sync whose store write failed: the root that was expected before requests a sync too.
+func TestServerWiring_FullSyncNotStored_RequestsAgain(t *testing.T) {
+	f := newPostSyncFixture(t)
+	sendStewardHeartbeat(t, f.cp, f.stewardID, f.frags)
+	require.Empty(t, f.cp.syncDNAStewardIDs(), "precondition: the synced root is expected")
+
+	require.NoError(t, f.storage.Close(), "a write of a closed store fails")
+	requireFullSync(t, f.svc, decodedDNA(f.stewardID, validDNA(f.stewardID, 2).GetFragments()))
+
+	sendStewardHeartbeat(t, f.cp, f.stewardID, f.frags)
+	assert.Equal(t, []string{f.stewardID}, f.cp.syncDNAStewardIDs())
 }
 
 // TestServerWiring_StewardRegisteredAfterStart_GetsOneFullSync is the REQUIRED

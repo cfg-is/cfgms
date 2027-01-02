@@ -22,7 +22,6 @@ import (
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // firerTrigger puts trigger.Firer behind the WorkflowTrigger seam the trigger manager
@@ -49,7 +48,7 @@ func newTriggerFireFixture(t *testing.T) *triggerFireFixture {
 	f := newTriggerSetupFixture(t)
 	logger := logging.NewNoopLogger()
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil,
-		workflow.WithExecutionStore(pkgtesting.SetupTestStorage(t).GetWorkflowExecutionStore()),
+		workflow.WithExecutionStore(storageOf(t, f.server).GetWorkflowExecutionStore()),
 		workflow.WithRunFinishedHook(RunFinishedAuditHook(f.server.auditManager, logger)),
 		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.server.workflowHandler.configStore)),
 		workflow.WithPublicationVerifier(engineVerifierOf(f.server)))
@@ -361,8 +360,7 @@ func TestTriggerFire_AccountLookupErrorIsUnavailable(t *testing.T) {
 
 	// A malformed record in every directory of the account store makes every account
 	// listing fail.
-	root := os.Getenv("CFGMS_SECRETS_REPO_PATH")
-	require.NotEmpty(t, root)
+	root := filepath.Join(f.server.cfg.DataDir, "secrets")
 	dirs := map[string]bool{}
 	require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err == nil && !d.IsDir() && filepath.Ext(path) == ".json" {

@@ -17,8 +17,13 @@ package business
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 )
+
+// MaxRateCounterCount is the highest count a window holds: an addition that would pass
+// it leaves the count there. It is the maximum of the PostgreSQL INTEGER column.
+const MaxRateCounterCount = math.MaxInt32
 
 // ErrRateCounterCapacityExhausted reports that a store declined to begin
 // tracking a new key because doing so would push it past its bound on distinct
@@ -76,11 +81,17 @@ type RateCounterStore interface {
 	// whatever each node's clock reads. That makes it a stable identity for a
 	// window, which retryAfter (computed against the calling node's clock and
 	// clamped) is not. A new window has a later windowStart than the one it
-	// replaces. Increment is defined in terms of IncrementWindow.
+	// replaces. Increment is defined in terms of IncrementWindow, and
+	// IncrementWindow in terms of AddWindow.
 	//
 	// Capacity exhaustion is reported as for Increment: an error wrapping
 	// ErrRateCounterCapacityExhausted and a zero windowStart.
 	IncrementWindow(ctx context.Context, key string, window time.Duration) (count int, windowStart time.Time, err error)
+
+	// AddWindow records amount attempts in one atomic step and otherwise does what
+	// IncrementWindow does: a fresh window starts at amount. The count stops at
+	// MaxRateCounterCount. An amount below 1 is an error and records nothing.
+	AddWindow(ctx context.Context, key string, window time.Duration, amount int) (count int, windowStart time.Time, err error)
 
 	// Peek reports the count and remaining window time currently recorded for
 	// key, without recording a new attempt. found is false when key has no

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -32,10 +33,12 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/service"
+	"github.com/cfgis/cfgms/features/controller/tagstore"
 	cfgcert "github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/config"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	dataplaneTypes "github.com/cfgis/cfgms/pkg/dataplane/types"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -502,6 +505,59 @@ func TestHandleGRPC_NoConfigurationReturnsNotFound(t *testing.T) {
 	assert.Equal(t, 0, logger.ErrorCount(), "no configuration is a normal state: no Error")
 }
 
+// A steward that pulls from a node that knows it only from its durable record, and does not
+// know its tags, is answered codes.Internal when a role of its tenant selects by tag.
+// codes.NotFound would make it drop the configuration in force.
+func TestHandleGRPC_UnknownTagsAreNotNotFound(t *testing.T) {
+	const stewardID = "steward-of-a-peer"
+	ctx := ctxkeys.WithSystem(context.Background())
+
+	storageManager := pkgtesting.SetupTestStorage(t)
+	require.NoError(t, storageManager.GetTenantStore().CreateTenant(ctx,
+		&business.TenantData{ID: "tenant-a", Name: "tenant-a", Status: business.TenantStatusActive}))
+	require.NoError(t, storageManager.GetStewardStore().RegisterSteward(ctx,
+		&business.StewardRecord{ID: stewardID, TenantID: "tenant-a", Status: business.StewardStatusActive}))
+	role, err := json.Marshal(map[string]interface{}{"name": "kiosk", "selector": "tag:kiosk", "fragment": stewardtypes.StewardConfig{}})
+	require.NoError(t, err)
+	require.NoError(t, storageManager.GetConfigStore().StoreConfig(ctx, &cfgconfig.ConfigEntry{
+		Key:  &cfgconfig.ConfigKey{TenantID: "tenant-a", Namespace: "role-policies", Name: "kiosk"},
+		Data: role, Format: cfgconfig.ConfigFormatJSON,
+	}))
+
+	dnaConfig := fleetStorage.DefaultConfig()
+	dnaConfig.DataDir = t.TempDir()
+	dnaStorage, err := fleetStorage.NewManager(dnaConfig, logging.NewNoopLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dnaStorage.Close() })
+	osFragment, err := sdna.NewFragment("host:os", "test", sdna.MapState{"os": "linux"})
+	require.NoError(t, err)
+	require.NoError(t, dnaStorage.Store(ctx, stewardID, &common.DNA{Id: stewardID, Fragments: []*common.Fragment{osFragment}},
+		&fleetStorage.StoreOptions{TenantID: "tenant-a", Status: "active"}))
+	controllerSvc := service.NewControllerServiceWithStorage(logging.NewNoopLogger(), dnaStorage)
+	controllerSvc.SetStewardStore(storageManager.GetStewardStore())
+	tags, err := tagstore.NewFromDSN(filepath.Join(t.TempDir(), "tags.db"), logging.NewNoopLogger())
+	require.NoError(t, err)
+	require.NoError(t, tags.Initialize(ctx))
+	t.Cleanup(func() { _ = tags.Close() })
+	controllerSvc.SetTagStore(tags)
+	svc := service.NewConfigurationServiceV2(logging.NewNoopLogger(), storageManager, controllerSvc)
+	t.Cleanup(svc.Close)
+
+	ca := newTestCA(t)
+	h := NewConfigHandler(svc, logging.NewNoopLogger(), newTestSignerFromCA(t, ca)).WithControllerService(controllerSvc)
+	pull := func() (codes.Code, *testConfigStream) {
+		stream := &testConfigStream{}
+		return status.Code(h.HandleGRPC(peerContextWithCA(t, ca, stewardID), &transportpb.ConfigSyncRequest{StewardId: stewardID}, stream)), stream
+	}
+	code, _ := pull()
+	require.Equal(t, codes.NotFound, code, "precondition: with its tags known, the steward has no configuration")
+
+	controllerSvc.SetTagStore(nil)
+	code, stream := pull()
+	assert.Equal(t, codes.Internal, code)
+	assert.Empty(t, stream.chunks)
+}
+
 // TestHandleGRPC_UnknownStewardIsNotNotFound is the required test for Issue #7034:
 // the config service's "Steward not found" answer is a fault, so it must not reach
 // the steward as codes.NotFound (the steward would log it as "no configuration
@@ -807,7 +863,7 @@ func TestConfigContentID_FollowsSettingsADeviceDocumentCannotDeliver(t *testing.
 		t.Helper()
 		converted, err := stewardtypes.ToProto(cfg)
 		require.NoError(t, err)
-		contentID, err := configContentID(converted)
+		contentID, err := configContentID(checkTenant, converted)
 		require.NoError(t, err)
 		return contentID
 	}
@@ -855,6 +911,29 @@ func TestHandleGRPC_InheritedChangeKeepsVersionAndChangesContentID(t *testing.T)
 	assert.Equal(t, before.Version, after.Version)
 	assert.NotEqual(t, before.ContentID, after.ContentID)
 	assert.Contains(t, string(after.Data), "/tmp/after")
+	node.requireUnchanged(t, f.peer, after.ContentID)
+}
+
+// The identifier names the tenant too: a moved steward gets the configuration again,
+// also when the new tenant's one is equal, and reports its runs under the new tenant.
+func TestHandleGRPC_ContentIDFollowsTheTenant(t *testing.T) {
+	const newTenant = "other-tenant"
+	f := newConfigCheckFixture(t)
+	node := f.node(f.sm)
+	node.store(t, checkedConfig())
+	before := node.requireTransfer(t, f.peer, "")
+
+	require.NoError(t, f.sm.GetTenantStore().CreateTenant(ctxkeys.WithSystem(context.Background()),
+		&business.TenantData{ID: newTenant, Name: newTenant, Status: business.TenantStatusActive}))
+	require.NoError(t, node.controllerSvc.UpdateStewardTenant(checkSteward, newTenant))
+	require.NoError(t, node.configService.SetConfiguration(ctxkeys.WithSystem(context.Background()), newTenant, checkSteward, checkedConfig()))
+
+	after := node.requireTransfer(t, f.peer, before.ContentID)
+	_, contentBefore, _ := strings.Cut(before.ContentID, ".")
+	_, contentAfter, _ := strings.Cut(after.ContentID, ".")
+	assert.Equal(t, contentBefore, contentAfter)
+	assert.Equal(t, business.StewardConfigID(checkTenant, contentBefore), before.ContentID)
+	assert.Equal(t, business.StewardConfigID(newTenant, contentAfter), after.ContentID)
 	node.requireUnchanged(t, f.peer, after.ContentID)
 }
 

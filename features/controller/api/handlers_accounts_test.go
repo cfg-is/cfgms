@@ -2505,21 +2505,20 @@ func TestAccounts_UpdateDisableOnly_DoesNotEmitCredentialsReset(t *testing.T) {
 // ---- Issue #3311: cross-node disabled-status propagation ----
 
 // setupTwoNodeSharedStoreServers creates two independent Server instances that share a
-// single durable secret store. The secret-store env vars are set once before constructing
-// either server; both servers therefore resolve to the same on-disk path, which is how
-// a disable written through one node becomes visible to the other (Issue #3311).
+// single durable secret store. Both servers get the same data directory, so they resolve
+// to the same on-disk path, which is how a disable written through one node becomes
+// visible to the other (Issue #3311).
 //
 // Non-secret storage (RBAC, tenant, audit) is independent per node — only the secret
 // store needs to be shared for this test to be meaningful. Each node also runs its own
 // independent in-memory web session manager, modelling separate process memory.
 func setupTwoNodeSharedStoreServers(t *testing.T) (*Server, *Server) {
 	t.Helper()
-	// One call to setTestSecretsEnv so both servers share the same on-disk store.
-	// Calling it twice would give each server its own TempDir, preventing sharing.
-	setTestSecretsEnv(t)
+	dataDir := t.TempDir()
 
 	newNode := func() *Server {
 		cfg := config.DefaultConfig()
+		cfg.DataDir = dataDir
 		cfg.ExternalURL = "https://localhost:8080"
 		cfg.Certificate.EnableCertManagement = false
 		logger := logging.NewNoopLogger()

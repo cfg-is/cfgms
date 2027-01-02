@@ -6,56 +6,14 @@ package osquery
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
+	"strings"
 	"testing"
 
-	"github.com/cfgis/cfgms/features/config/stewardtypes"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/cfgis/cfgms/features/modules/conformance"
 )
-
-// moduleWithFakeOsquery installs a publisher-signed osquery bundle into a temp
-// root whose platform binary is an executable fake osquery, and returns a
-// module wired to that installation.
-//
-// No mocks are involved: the bundle carries a real Ed25519 signature over a
-// real content hash, and Get() runs the full production
-// PreExecVerifier.VerifyBeforeExec path (trust gate + on-disk content re-check)
-// before every invocation. Only the CFGMS publisher identity is injected, so
-// the test controls the signing key rather than the verification logic.
-func moduleWithFakeOsquery(t *testing.T, posixBody, windowsBody string) *osqueryModule {
-	t.Helper()
-
-	fake := newFakeOsquery(t, posixBody, windowsBody)
-	content, err := os.ReadFile(fake) // #nosec G304 -- test fixture written by newFakeOsquery
-	if err != nil {
-		t.Fatalf("read fake osquery binary: %v", err)
-	}
-
-	root, b, enforcer := installOsqueryBundleAs(t, filepath.Base(fake), content, 0o700)
-
-	return newForTesting(NewPreExecVerifierWithEnforcer(enforcer), Installation{
-		Bundle:    b,
-		Root:      root,
-		TrustMode: stewardtypes.ModuleTrustModeStrict,
-	})
-}
-
-// moduleReturning returns a module whose bundled osquery binary echoes the
-// given JSON rows to stdout, ignoring its stdin and arguments.
-//
-// jsonRows must be a valid JSON array of objects, e.g.
-//
-//	`[{"hostname":"myhost","os":"Ubuntu"}]`
-func moduleReturning(t *testing.T, jsonRows string) *osqueryModule {
-	t.Helper()
-	// On POSIX, printf avoids newline-interpretation issues with echo.
-	// On Windows, cmd.exe echo adds a trailing newline automatically.
-	return moduleWithFakeOsquery(t,
-		`printf '%s\n' '`+jsonRows+`'`,
-		"echo "+jsonRows+"\n",
-	)
-}
 
 // osqueryBanned returns the set of banned ephemeral fields for the osquery
 // module, extending the conformance package's default list with the
@@ -277,7 +235,7 @@ func TestGetBIOS_ConformanceNoEphemeralFields(t *testing.T) {
 // accidentally rely on a nil-checked state.
 func TestGet_ZeroRowsFailsClosed(t *testing.T) {
 	// Bundled fake binary always returns an empty JSON array regardless of query.
-	m := moduleWithFakeOsquery(t, `echo '[]'`, "echo []\n")
+	m := moduleReturning(t, `[]`)
 	ctx := context.Background()
 
 	for _, kind := range []string{"host:cpu", "host:memory", "host:os", "host:bios"} {
@@ -298,10 +256,7 @@ func TestGet_ZeroRowsFailsClosed(t *testing.T) {
 // schema change that returns the right columns with empty values.
 func TestGet_AllFieldsEmptyFailsClosed(t *testing.T) {
 	// Return a row with all fields set to "".
-	m := moduleWithFakeOsquery(t,
-		`echo '[{"physical_memory":""}]'`,
-		"echo [{\"physical_memory\":\"\"}]\n",
-	)
+	m := moduleReturning(t, `[{"physical_memory":""}]`)
 	state, err := m.Get(context.Background(), "host:memory")
 	if err == nil {
 		t.Error("Get(host:memory) with all-empty fields must return an error — fail-closed contract")
@@ -386,15 +341,13 @@ func TestGet_TamperedBinaryRefusedOnNextCall(t *testing.T) {
 		t.Fatalf("first Get(host:cpu) on an untampered bundle failed: %v", err)
 	}
 
-	binPath, err := m.verifiedBinPath()
+	binPath, err := m.runner.verifiedBinPath(m.runner.install)
 	if err != nil {
 		t.Fatalf("resolve verified binary path: %v", err)
 	}
 	// Replace the verified binary with one that reports different facts.
 	tampered := "#!/bin/sh\nprintf '%s\\n' '[{\"cpu_brand\":\"ATTACKER\"}]'\n"
-	if err := os.WriteFile(binPath, []byte(tampered), 0o700); err != nil { // #nosec G302 -- fixture must stay executable
-		t.Fatalf("tamper with installed binary: %v", err)
-	}
+	replaceBinary(t, binPath, []byte(tampered))
 
 	state, err := m.Get(ctx, "host:cpu")
 	if err == nil {
@@ -412,7 +365,7 @@ func TestGet_TamperedBinaryRefusedOnNextCall(t *testing.T) {
 // an unsigned bundle in strict mode is refused before any process starts.
 func TestGet_UntrustedBundleRefused(t *testing.T) {
 	m := moduleReturning(t, cpuJSON)
-	m.install.Bundle.Signatures = nil
+	m.runner.install.Bundle.Signatures = nil
 
 	state, err := m.Get(context.Background(), "host:cpu")
 	if err == nil {
@@ -444,6 +397,18 @@ func TestQueryOS_ContainsOSAlias(t *testing.T) {
 		t.Error("queryOS does not contain 'name AS os' alias — the 'os' key in host:os " +
 			"is a pinned contract required by every stdlib module.yaml (Issue #3319/#3358)")
 	}
+}
+
+// The update revision is a column of the Windows table only: a query that names it is
+// refused on the other platforms.
+func TestFactQuery_RevisionOnWindowsOnly(t *testing.T) {
+	for _, platform := range testPlatforms {
+		sql, ok := factQuery(platform, "host:os")
+		require.True(t, ok)
+		assert.Equal(t, platform == "windows", strings.Contains(sql, "os_version.revision"), platform)
+	}
+	_, ok := factQuery("windows", "host:unknown")
+	assert.False(t, ok)
 }
 
 // TestQueryOS_ContainsHostname verifies that the queryOS constant selects the

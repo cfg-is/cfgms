@@ -244,6 +244,8 @@ func TestRunStore_Init_OldSchema_MigratesStewardActionColumns(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, RunKindScript, got.Kind, "a pre-existing run reads back as script")
 	assert.Empty(t, got.ActionJSON)
+	assert.Empty(t, got.SignatureKind, "a pre-existing run records no signature")
+	assert.Empty(t, got.SignedBy())
 
 	cols, err := store.jobColumns()
 	require.NoError(t, err)

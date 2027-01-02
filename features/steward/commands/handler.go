@@ -602,16 +602,25 @@ func (h *Handler) HandleCommand(ctx context.Context, signed *cpTypes.SignedComma
 // admitCommand applies steps 2 to 5 of HandleCommand, in that order: steward ID,
 // timestamp freshness, replay deduplication and the params size bound.
 func (h *Handler) admitCommand(cmd *cpTypes.Command) error {
+	if err := h.checkAddressAndAge(cmd); err != nil {
+		return err
+	}
+	if !h.replayCache.Add(cmd.ID) {
+		return ErrCommandDuplicate
+	}
+	return h.checkParamsSize(cmd)
+}
+
+// checkAddressAndAge refuses a command for another steward and one outside the replay
+// window.
+func (h *Handler) checkAddressAndAge(cmd *cpTypes.Command) error {
 	if cmd.StewardID != h.stewardID {
 		return ErrWrongSteward
 	}
 	if time.Since(cmd.Timestamp) > h.replayWindow {
 		return ErrCommandStale
 	}
-	if !h.replayCache.Add(cmd.ID) {
-		return ErrCommandDuplicate
-	}
-	return h.checkParamsSize(cmd)
+	return nil
 }
 
 // verifyCommandSignature authenticates signed against the configured verifier. It is

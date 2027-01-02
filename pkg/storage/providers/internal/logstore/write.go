@@ -94,18 +94,22 @@ func encodeEntry(e timeseries.LogEntry) (Row, error) {
 		Level: e.Level, Component: e.Component, Message: e.Message, CorrelationID: e.CorrelationID,
 		Size: timeseries.LogEntrySize(e),
 	}
+	var err error
+	row.Fields, err = encodeFields(fields)
+	return row, err
+}
+
+// encodeFields returns fields as a JSON object, and the empty string for none.
+func encodeFields(fields map[string]string) (string, error) {
 	if len(fields) == 0 {
-		return row, nil
+		return "", nil
 	}
 	var encoded strings.Builder
 	encoder := json.NewEncoder(&encoded)
 	// Escaped for HTML, "<", ">" and "&" would take six times what the size counts.
 	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(fields); err != nil {
-		return Row{}, err
-	}
-	row.Fields = strings.TrimSuffix(encoded.String(), "\n")
-	return row, nil
+	err := encoder.Encode(fields)
+	return strings.TrimSuffix(encoded.String(), "\n"), err
 }
 
 // write runs w in one transaction and returns how many expired records it removed.
@@ -271,23 +275,8 @@ func (s *Store) removeExpired(ctx context.Context, tx *sql.Tx, w write, states m
 	if err != nil {
 		return 0, err
 	}
-	type part struct {
-		tenantID, source string
-		removal
-	}
-	var parts []part
-	if err := queryRows(ctx, tx, func(scan scanFunc) error {
-		var p part
-		err := scan(&p.tenantID, &p.source, &p.entries, &p.bytes, &p.newest)
-		// Another transaction may commit the first records of a source after this one
-		// locked the states; that source is not this transaction's to change.
-		if states[p.source] != nil {
-			parts = append(parts, p)
-		}
-		return err
-	}, `
-		SELECT tenant_id, source, COUNT(*), CAST(SUM(size) AS BIGINT), MAX(time_us) FROM `+EntriesTable+`
-		WHERE steward_id = $1 AND received_us < $2 GROUP BY tenant_id, source`, w.stewardID, cutoff); err != nil {
+	parts, err := findExpired(ctx, tx, w.stewardID, cutoff, states)
+	if err != nil {
 		return 0, err
 	}
 	var total int64
@@ -308,6 +297,30 @@ func (s *Store) removeExpired(ctx context.Context, tx *sql.Tx, w write, states m
 		return 0, nil
 	}
 	return total, s.setTenant(ctx, tx, "")
+}
+
+// expiredPart is the expired records of one source that belong to one tenant.
+type expiredPart struct {
+	tenantID, source string
+	removal
+}
+
+// findExpired counts the records received before cutoff, for each tenant and source.
+// Another transaction may commit the first records of a source after this one locked
+// the states; that source is not this transaction's to change and is left out.
+func findExpired(ctx context.Context, tx *sql.Tx, stewardID string, cutoff int64, states map[string]*state) ([]expiredPart, error) {
+	var parts []expiredPart
+	err := queryRows(ctx, tx, func(scan scanFunc) error {
+		var p expiredPart
+		err := scan(&p.tenantID, &p.source, &p.entries, &p.bytes, &p.newest)
+		if states[p.source] != nil {
+			parts = append(parts, p)
+		}
+		return err
+	}, `
+		SELECT tenant_id, source, COUNT(*), CAST(SUM(size) AS BIGINT), MAX(time_us) FROM `+EntriesTable+`
+		WHERE steward_id = $1 AND received_us < $2 GROUP BY tenant_id, source`, stewardID, cutoff)
+	return parts, err
 }
 
 // expiryCutoff returns the Received before which records are removed. When w bounds

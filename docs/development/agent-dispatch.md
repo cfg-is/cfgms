@@ -37,7 +37,7 @@ Developer (architect)
 ├── /dispatch <issue#>           deterministic, no LLM
 │     └── .claude/tooling/scripts/po-act.sh dispatch <N>
 │           ├── gates: capacity, image staleness, Dependencies, unfinished run
-│           ├── lease story-<item>, claim Ready → In Progress
+│           ├── lease story-x<hash>, claim Ready → In Progress
 │           └── supervisor.py run issue <N> --lease-handoff --detach   (host)
 │                 PREPARE   gates, candidate repo at main, workspace, context/ (spec from the project item)
 │                 AGENT     podman run cfg-agent:latest   (no GH_TOKEN, no gh/git credentials)
@@ -62,6 +62,13 @@ validator 75 min (`CFGMS_FSM_VALIDATE_TIMEOUT_MIN`), whole run 480 min
 (`CFGMS_FSM_RUN_TIMEOUT_MIN`). Agent and validator containers run with
 `--memory=4g --cpus=4`. `po-act.sh dispatch status` lists runs;
 `po-act.sh dispatch resume <RUN_ID>` resumes a crashed one.
+
+A private draft (marker `<!-- private-security-draft -->`, no issue) is built
+by an owner started with `po-act.sh dispatch --private <ITEM_ID>`. The run holds
+the lease `w-<T>`, works on `feature/slice-<T>-<n>` (`<T>`: eight characters of
+`a-z2-7`), and ships through plain public pull requests. The audit and the close
+of a private draft are by hand in this version; `/orc` ("Private items" in
+`.claude/commands/orc.md`) has the steps.
 
 ## Workflow Mapping: Interactive → Headless
 

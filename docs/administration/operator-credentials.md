@@ -719,8 +719,9 @@ The waiting machine polls this endpoint. Every response is one of:
 | `200 {"status": "pending"}` | Correct secret, but no admin decision yet — keep polling |
 | `200 {"status": "denied"}` | The request was denied; it will never become collectible |
 | `200 {"status": "expired"}` | The request (and its collect secret) passed its one-hour lifetime before it was collected |
+| `403 FORBIDDEN` | The account has the ID of a controller cluster node as its name, so no certificate is issued. The request is untouched |
 | `410 Gone` | Already collected — by this machine's own earlier call, or by the winner of a concurrent race. There is never a second certificate for one request |
-| `503` | Not the authoritative node for minting; the request is untouched — retry |
+| `503` | Not the authoritative node for minting, or the cluster membership cannot be read; the request is untouched — retry |
 | `200` with a certificate body | Success (below) |
 
 A successful collection returns:
@@ -992,7 +993,7 @@ session token, even if one happens to be active.
 | `credential-request:list-orphaned` | none | Read-only; outside the elevated-assurance surface |
 | `credential-request:revoke-orphaned` | `AssuranceStrong` | Revokes a listed orphaned certificate (Issue #3725) |
 | — (none) | — | `POST /api/v1/credential-renewal` (Issue #3724) has no permission gate; the presented certificate is itself the authorization |
-| `osquery:list-catalog` | none | Read-only; lists osquery catalog ids and parameter schemas, never query text (Issue #5449) |
+| `osquery:list-catalog` | none | Read-only; gates `GET /api/v1/query/kinds`, which lists the fact kinds, operators and raw-query tables the caller may ask, never query text (Issue #5449, #6542) |
 
 ## cfg account — Account Lifecycle and Certificate Credentials (Issue #3582)
 
@@ -1100,8 +1101,8 @@ software-authenticator policy permits gives that proof, tenant-scoped accounts
 included: a root-scope operator with a passkey, the
 [root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts), or a
 tenant-scoped account that holds `account:create`. The tap adds no permission. A
-tenant-scoped account creates accounts only in its own tenant and grants only
-permissions it holds itself. Without `account:create` the controller answers
+tenant-scoped account creates accounts in its own tenant and the tenants below it,
+and grants only permissions it holds itself. Without `account:create` the controller answers
 `403 INSUFFICIENT_PERMISSIONS`. [Presence-protected actions](#presence-protected-actions)
 describes the presence steps for a session opened with `--authenticator`.
 
@@ -1594,6 +1595,153 @@ needs `account:update`). Until it is used, a deleted person's triggers keep runn
 
 See [Workflow Triggers: when the owner's access changes](workflows.md#when-the-owners-access-changes)
 and [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up).
+
+## cfg query — Questions about the fleet
+
+A question names a kind of fact and filters, or it is a raw query in SQL. The controller picks
+the source of a kind of fact:
+*stored* facts come from the DNA and tags it holds, and no device is contacted; *live* facts
+are asked of the connected devices. A *mixed* kind is live on some platforms and stored on
+others: `software` asks Linux and macOS devices and reads the DNA of Windows devices, without
+contacting them; `firewall_state` asks macOS devices and reads the DNA of Windows devices. The Windows software list holds the programs installed for the whole machine only; the
+answer says so in a note under the first line. A question needs a role whose
+[query set](#cfg-query-set--query-sets) holds the kind. See
+[Questions about the fleet](../api/rest-api.md#questions-about-the-fleet) for the rules.
+
+A question needs a strong sign-in and no presence tap: an admin bundle (`--bundle` or
+`CFGMS_ADMIN_BUNDLE`), or a session opened with `--authenticator`. A stored `cfg login` session is
+Basic: it can list the kinds, and a question with it ends with a message that names `--bundle`.
+
+```bash
+cfg query kinds
+cfg query os --selector all
+cfg query services --selector acme/all --where "status equals failed"
+cfg query os --device <device-id> --device <device-id>
+cfg query raw "SELECT name, version FROM os_version" --selector all
+cfg query raw - --selector acme/all < query.sql
+```
+
+`cfg query kinds` lists the kinds your roles allow in your own tenant, with their source, the
+platforms of each live and mixed kind, their columns and the operators. Then it says whether raw
+queries are allowed there. When they are, it lists the raw tables with their platforms and
+columns.
+
+`cfg query raw "<sql>"` sends one `SELECT` to the connected devices. It needs a query set with
+`allow_raw`, and it may read only the tables of such sets. It takes the same `--selector`,
+`--device`, `--within` and `--json` as `cfg query <kind>`, and prints and exits in the same way.
+The columns of a device come back sorted by name, not in the order of the `SELECT`. An account can run 2 raw
+queries at the same time on one controller node; the message of one more says so.
+It does not take `--where`: write the condition in the SQL. `-` in place of the SQL reads it from
+standard input; `--within -` cannot be used with it. When the controller refuses the query, `cfg`
+prints the reason. The page `/query` offers the same choice, **By kind** or **Raw query**, to an
+account whose sets allow both, and only the SQL field when they allow raw queries and no kind.
+
+`cfg query <kind>` takes exactly one of `--selector`, `--device` (repeatable) and `--within`.
+`--where "<column> <operator> <value>"` is repeatable; the value may be empty and may hold spaces, but not at its start.
+The operators are `equals`, `not_equals`, `contains`, `starts_with`, `greater` and `less`. The last two
+take a column of numbers or versions, and compare a version part by part: `1.10` is greater than `1.9`.
+In the kind `os` the numbers at the start decide for a version with more text: `13 (trixie)` is greater than `12`.
+The answer says how many rows it could not compare, for example a package version with letters, or
+`13 (trixie)` with `13`.
+
+To narrow in steps, save an answer with `--json` and ask only the devices that had rows:
+
+```bash
+cfg query services --selector acme/all --where "name equals sshd.service" --json > a.json
+cfg query processes --within a.json --where "name equals sshd"
+```
+
+`--within -` reads the answer from standard input. A saved answer of `cfg query raw --json` works
+with `--within` in the same way.
+
+The first line of the text output counts the devices by outcome and names the source and the time
+of the question. One table holds the rows of all devices; `AGE` is the age of the facts of the
+device when the question was asked, or `time unknown`. When the source of the answer is `mixed`,
+a `SOURCE` column after `AGE` says `live` or `stored` for the device of each row, and the lists
+of devices that answered in part or with no matching rows say it too. The page `/query` shows the
+same beside the name of the device, and in those two lists. Blocks after it list the devices that
+answered in part, answered with no matching rows, were not reached (with the time last seen and the reason),
+failed, have no data, cannot be asked on their platform, or that your roles do not allow you to
+ask. Every device of the answer is shown. When a role's question limit is reached, `cfg` says
+after how many seconds to try again.
+
+### Devices need the osquery module for live questions
+
+A device answers a live question, or a raw query, only when the `osquery` module of the publisher
+`cfgms` is installed on it. The steward installer does not carry this module. Without it the
+device is `failed` with "osquery is not installed on this device". Stored facts do not need it.
+The steps are those of every module that is not in the installer:
+
+1. A signed bundle is in the git repository `osquery` below the `cfgms` entry of
+   `module_sources`, with its version as the tag
+   ([publishing](../operations/module-publishing.md#2-publishing-a-module)).
+   `scripts/osquery-release` builds this bundle.
+2. The configuration of the device names the module and the version of that bundle:
+
+   ```yaml
+   required_modules:
+     - name: "cfgms/osquery"
+       version: "0.2.0"
+   ```
+
+3. The first upload of such a configuration fetches the bundle and is refused with
+   `REQUIRED_MODULE_NOT_APPROVED`. [Approve it](../operations/module-publishing.md#4-approving-a-module)
+   with `cfg module approve cfgms/osquery@0.2.0`, then upload the configuration again.
+
+The device installs the module when it applies the configuration, and answers live questions from
+then on, without a restart.
+
+"no connection of the device for live questions was found" has another cause than the module: the
+device is `not_reached`. It is off or cannot reach the controller, its steward is a version that
+cannot answer live questions, or its steward only reports a security refusal and takes no requests.
+In a cluster where [`internal_delivery_listen_addr`](../reference/config-schema.md) is not set on every
+node, it can also be connected to another node.
+Look at the last contact and the steward version of the device (`cfg steward status`).
+
+## cfg query-set — Query Sets
+
+A query set names what a role may ask devices for. The controller uses the set of a role for
+a [question about the fleet](../api/rest-api.md#questions-about-the-fleet). See
+[Query sets](../api/rest-api.md#query-sets) for the rules.
+
+```bash
+cfg query-set list
+cfg query-set show <set-id>
+cfg query-set kinds
+cfg query-set create --name helpdesk --fact-kind os,uptime --table uptime
+cfg query-set create --file set.yaml
+cfg query-set update <set-id> --fact-kind uptime,processes --table uptime,processes
+cfg query-set delete <set-id>
+cfg role set-query-set <role-id> --query-set <set-id> --justification "<text>"
+cfg role set-query-limit <role-id> --per-minute <n> --justification "<text>"
+cfg role assigned --account <username>
+```
+
+`cfg query-set create --help` lists the flags and the YAML file fields (`name`,
+`description`, `tenant_id`, `fact_kinds`, `tables`, `allow_raw`). `allow_raw` allows raw queries,
+for people and agent accounts alike; API keys and scripts may not write one. Create, update, delete and
+`cfg role set-query-set` each ask for a passkey tap, and automation cannot do them.
+`cfg query-set kinds` marks the tables that show command lines or script text, and lists the
+risky tables, with the platforms on which a query over them is refused, and the reason.
+`set-query-set` changes the query set
+alone, so a permission change made to the same role at the same time is kept.
+
+`cfg role set-query-limit` sets the questions one holder of the role may ask in a minute (1 to
+6000); it asks for a passkey tap too, and automation cannot do it. `POST /api/v1/query`
+and `POST /api/v1/query/raw` count the questions and enforce the limit.
+`cfg role assigned` shows the set and limit of each role. For the Tenant Agent role, and what
+to do for an existing tenant, see [Query limit](../api/rest-api.md#query-limit).
+
+### Query sets in the web console
+
+The **Query sets** page (`/query-sets`) lists the sets and shows the fact kinds and tables of
+each. It creates, changes, copies and deletes the sets of a tenant. A shipped set, and a set of
+a tenant above yours, can only be copied. In the form a fact kind brings the tables it needs, and
+removing it removes them again, except a table that another picked kind needs or that was picked
+before without a kind. The **Roles** tab of **Accounts** shows the query set and question limit of each role and
+changes them, with a justification. Each change asks for a passkey tap. The page offers a change
+only to a root-scope account, or to an account whose own permissions include it and that can
+read its own account record.
 
 ## Agent software authenticator
 

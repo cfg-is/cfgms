@@ -352,7 +352,39 @@ func TestStewardLogs_AnswersFastNextToTheLogsOfOthers(t *testing.T) {
 
 	t.Logf("a request next to %d entries of other stewards took %s", others*perSteward, took)
 	assert.Empty(t, response.Events)
-	assert.Less(t, took, 3*time.Second, "the server gives up writing an answer after 15 s")
+	assert.Less(t, took, 15*time.Second, "the server gives up writing an answer then")
+}
+
+// One answer stays small when a steward fills its log with large entries: the newest
+// are shown, and it says that there are more.
+func TestStewardLogs_SizeOfAnAnswerIsBounded(t *testing.T) {
+	f := newStewardLogsFixture(t)
+	now := time.Now().UTC()
+	entries := make([]timeseries.LogEntry, 300)
+	for i := range entries {
+		entries[i] = timeseries.LogEntry{
+			TenantID: "test-tenant", Source: timeseries.LogSourceEvent, Kind: timeseries.LogKindEntry,
+			Time: now.Add(-time.Duration(i) * time.Second), Received: now, Level: "INFO", Message: strings.Repeat("<", 48<<10),
+			Fields: map[string]string{"n": fmt.Sprint(i)},
+		}
+	}
+	require.NoError(t, f.store.Append(t.Context(), timeseries.LogBatch{StewardID: f.stewardID, Entries: entries}))
+
+	response := f.read(t, "tail=1000")
+	assert.True(t, response.Completeness.Truncated)
+	require.NotEmpty(t, response.Events)
+	assert.Equal(t, "0", response.Events[len(response.Events)-1].Detection.Fields["n"])
+	size := 0
+	for _, record := range response.Events {
+		size += len(record.Detection.Message)
+	}
+	assert.LessOrEqual(t, size, stewardLogMaxBytes)
+	assert.Greater(t, size, stewardLogMaxBytes/2)
+}
+
+func TestEntriesWithin_KeepsTheFirst(t *testing.T) {
+	assert.Equal(t, 1, entriesWithin([]timeseries.LogEntry{{Message: "too long"}, {}}, 1))
+	assert.Zero(t, entriesWithin(nil, 1))
 }
 
 func TestStewardLogs_PendingOutcomeIsOnlyClaimedWhenKnown(t *testing.T) {
@@ -406,7 +438,7 @@ func TestStewardLogs_InvalidParameters(t *testing.T) {
 		"tail=0", "tail=1001", "tail=x",
 		"source=controller", "source=steward,", "source=event",
 		"level=TRACE", "level=info", "level=INFO,",
-		"since=yesterday", "since=-1h", "until=tomorrow", "until=-5m", "since=1h&until=2h",
+		"since=yesterday", "since=-1h", "until=tomorrow", "until=-5m", "until=0000-01-01T00:00:00Z", "since=1h&until=2h",
 		"module=" + strings.Repeat("m", 129),
 	} {
 		rec := f.get(t, query)

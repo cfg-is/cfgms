@@ -51,7 +51,7 @@ func newFSBlobStore(t *testing.T) blob.BlobStore {
 }
 
 // setupTestServerWithBlobStore creates a test server wired with a real filesystem BlobStore.
-// setupTestServer (called internally) already isolates CFGMS_SECRETS_REPO_PATH per test.
+// setupTestServer (called internally) already isolates the data directory per test.
 func setupTestServerWithBlobStore(t *testing.T) (*Server, blob.BlobStore) {
 	t.Helper()
 	store := newFSBlobStore(t)
@@ -160,7 +160,7 @@ func TestHandleUploadInstallerArtifact_ValidInput(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPut,
 		signedInstallerPath(t, "/api/v1/installer/artifacts/linux/amd64", content, testInstallerVersion, "linux", "amd64"),
 		bytes.NewReader(content))
-	req = withTenant(req, "test-tenant")
+	req = withTenant(req, testRootTenantID)
 	req = withVars(req, map[string]string{"platform": "linux", "arch": "amd64"})
 	rec := httptest.NewRecorder()
 
@@ -226,6 +226,106 @@ func TestHandleUploadInstallerArtifact_NoTenantScope(t *testing.T) {
 	server.handleUploadInstallerArtifact(rec, req)
 
 	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, rec.Body.String(), "TENANT_SCOPE_REQUIRED")
+}
+
+// TestHandleUploadInstallerArtifact_RootTenantOnly: the public download serves the root
+// tenant's artifacts only, so an upload for any other tenant is refused before the
+// handler reads its body, audited as a failure and stored nowhere. So is every upload
+// while no root tenant resolves. The same signed upload for the root tenant is accepted
+// and the public download serves it.
+func TestHandleUploadInstallerArtifact_RootTenantOnly(t *testing.T) {
+	content := []byte("signed-installer-bytes")
+	const path = "/api/v1/installer/artifacts/linux/amd64"
+	setup := func(t *testing.T) (*Server, blob.BlobStore) {
+		t.Helper()
+		server, store := setupTestServerWithBlobStore(t)
+		prepareSelectedTenantServer(t, server)
+		auditMgr, err := audit.NewManager(pkgtesting.SetupTestStorage(t).GetAuditStore(), "controller")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = auditMgr.Stop(context.Background()) })
+		server.auditManager = auditMgr
+		return server, store
+	}
+	// upload returns the response and the number of body bytes the handler left unread.
+	upload := func(t *testing.T, server *Server, target, callerTenant string) (*httptest.ResponseRecorder, int) {
+		t.Helper()
+		caller := certificateRootPrincipal()
+		if callerTenant != "" {
+			caller = &Principal{ID: "tenant-operator", TenantID: callerTenant, Assurance: session.AssuranceBasic}
+		}
+		body := bytes.NewReader(content)
+		req := installerRequestAs(t, http.MethodPut,
+			signedInstallerPath(t, target, content, testInstallerVersion, "linux", "amd64"), caller, nil, "linux", "amd64")
+		req.Body = io.NopCloser(body)
+		rec := httptest.NewRecorder()
+		server.handleUploadInstallerArtifact(rec, req)
+		return rec, body.Len()
+	}
+
+	for _, tc := range []struct{ name, target, callerTenant string }{
+		{"account of a child tenant", path, "msp-sel"},
+		{"root scope selects a child tenant", path + "?tenant=msp-sel", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store := setup(t)
+
+			rec, unread := upload(t, server, tc.target, tc.callerTenant)
+			require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+			var resp ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.NotNil(t, resp.Error)
+			assert.Equal(t, "INSTALLER_UPLOAD_ROOT_ONLY", resp.Error.Code)
+			assert.Contains(t, resp.Error.Message, "root tenant")
+			assert.Equal(t, len(content), unread, "the body must not be read")
+
+			for _, tenantID := range []string{"msp-sel", testRootTenantID} {
+				blobs, err := store.ListBlobs(context.Background(), blob.BlobKey{TenantID: tenantID})
+				require.NoError(t, err)
+				assert.Empty(t, blobs, "nothing may be stored under %s", tenantID)
+			}
+			entries := auditEntriesByAction(t, server, "installer.artifact.uploaded")
+			require.Len(t, entries, 1)
+			assert.Equal(t, business.AuditResultFailure, entries[0].Result)
+			assert.Equal(t, "msp-sel", entries[0].TenantID)
+		})
+	}
+
+	t.Run("no root tenant resolves", func(t *testing.T) {
+		server, store := setup(t)
+		server.tenantManager = nil // rootTenantID resolves "" without a tenant manager
+
+		rec, unread := upload(t, server, path, testRootTenantID)
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "ROOT_TENANT_UNAVAILABLE")
+		assert.Equal(t, len(content), unread, "the body must not be read")
+		blobs, err := store.ListBlobs(context.Background(), blob.BlobKey{TenantID: testRootTenantID})
+		require.NoError(t, err)
+		assert.Empty(t, blobs, "nothing may be stored")
+		entries := auditEntriesByAction(t, server, "installer.artifact.uploaded")
+		require.Len(t, entries, 1)
+		assert.Equal(t, business.AuditResultFailure, entries[0].Result)
+	})
+
+	for _, tc := range []struct{ name, target, callerTenant string }{
+		{"account of the root tenant", path, testRootTenantID},
+		{"root scope", path, ""},
+		{"root scope selects the root tenant", path + "?tenant=" + testRootTenantID, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := setup(t)
+
+			rec, _ := upload(t, server, tc.target, tc.callerTenant)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			entries := auditEntriesByAction(t, server, "installer.artifact.uploaded")
+			require.Len(t, entries, 1)
+			assert.Equal(t, business.AuditResultSuccess, entries[0].Result)
+
+			dl := downloadInstaller(server, "linux", "amd64")
+			require.Equal(t, http.StatusOK, dl.Code, dl.Body.String())
+			assert.Equal(t, content, extractTarGz(t, dl.Body.Bytes())["installer/linux-amd64/cfgms-steward-amd64"])
+		})
+	}
 }
 
 // --- List ---
@@ -381,7 +481,7 @@ func TestHandleDeleteInstallerArtifact_NoTenantScope(t *testing.T) {
 func TestInstallerArtifactRoundTrip(t *testing.T) {
 	server, _ := setupTestServerWithBlobStore(t)
 
-	const tenantID = "round-trip-tenant"
+	const tenantID = testRootTenantID
 	const platform = "darwin"
 	const arch = "arm64"
 	artifactContent := []byte("fake-darwin-arm64-installer-binary")
@@ -481,17 +581,8 @@ func TestInstallerArtifactRoundTrip(t *testing.T) {
 
 // TestInstallerArtifactTenantIsolation verifies that tenants cannot see each other's artifacts.
 func TestInstallerArtifactTenantIsolation(t *testing.T) {
-	server, _ := setupTestServerWithBlobStore(t)
-
-	// Upload for tenant-a
-	uploadReq := httptest.NewRequest(http.MethodPut,
-		signedInstallerPath(t, "/api/v1/installer/artifacts/linux/amd64", []byte("tenant-a-content"), testInstallerVersion, "linux", "amd64"),
-		bytes.NewBufferString("tenant-a-content"))
-	uploadReq = withTenant(uploadReq, "tenant-a")
-	uploadReq = withVars(uploadReq, map[string]string{"platform": "linux", "arch": "amd64"})
-	uploadRec := httptest.NewRecorder()
-	server.handleUploadInstallerArtifact(uploadRec, uploadReq)
-	require.Equal(t, http.StatusOK, uploadRec.Code)
+	server, store := setupTestServerWithBlobStore(t)
+	putInstaller(t, store, "tenant-a", "linux-amd64", []byte("tenant-a-content"))
 
 	// List as tenant-b — should see nothing
 	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/installer/artifacts", nil)
@@ -513,7 +604,7 @@ func TestInstallerArtifactRouterPermissions(t *testing.T) {
 	server, _ := setupTestServerWithBlobStore(t)
 
 	// Generate a key with installer:upload permission.
-	uploadKey := NewEphemeralTestKey(t, server, []string{"installer:upload"}, "test-tenant", 5*time.Minute)
+	uploadKey := NewEphemeralTestKey(t, server, []string{"installer:upload"}, testRootTenantID, 5*time.Minute)
 
 	content := []byte("test content")
 	req := httptest.NewRequest(http.MethodPut,
@@ -525,6 +616,14 @@ func TestInstallerArtifactRouterPermissions(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, rec.Code,
 		"installer:upload key should be allowed to PUT an artifact")
+
+	childKey := NewEphemeralTestKey(t, server, []string{"installer:upload"}, "test-tenant", 5*time.Minute)
+	childReq := httptest.NewRequest(http.MethodPut, req.URL.String(), bytes.NewReader(content))
+	childReq.Header.Set("X-API-Key", childKey)
+	childRec := httptest.NewRecorder()
+	server.router.ServeHTTP(childRec, childReq)
+	require.Equal(t, http.StatusForbidden, childRec.Code, childRec.Body.String())
+	assert.Contains(t, childRec.Body.String(), "INSTALLER_UPLOAD_ROOT_ONLY")
 }
 
 // TestInstallerArtifactRouterForbiddenWithoutPermission verifies that a key without
@@ -533,7 +632,7 @@ func TestInstallerArtifactRouterForbiddenWithoutPermission(t *testing.T) {
 	server, _ := setupTestServerWithBlobStore(t)
 
 	// Generate a key with read-only permission — no installer:upload.
-	readKey := NewEphemeralTestKey(t, server, []string{"installer:read"}, "test-tenant", 5*time.Minute)
+	readKey := NewEphemeralTestKey(t, server, []string{"installer:read"}, testRootTenantID, 5*time.Minute)
 
 	body := bytes.NewBufferString("test content")
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/installer/artifacts/linux/amd64", body)
@@ -543,6 +642,7 @@ func TestInstallerArtifactRouterForbiddenWithoutPermission(t *testing.T) {
 
 	assert.Equal(t, http.StatusForbidden, rec.Code,
 		"installer:read key must not be allowed to PUT an artifact")
+	assert.Contains(t, rec.Body.String(), "INSUFFICIENT_PERMISSIONS")
 }
 
 // TestInstallerArtifactRouterDeletePermission verifies that DELETE enforces installer:delete
@@ -715,6 +815,85 @@ func TestHandleDownloadInstallPackage_WithoutCA(t *testing.T) {
 	assert.Contains(t, files, "installer/README.txt")
 }
 
+// TestInstallPackageReadme_NamesWhatInstallNeeds downloads the package for each platform
+// and checks that its README names what the package lacks and what an install needs.
+func TestInstallPackageReadme_NamesWhatInstallNeeds(t *testing.T) {
+	download := func(t *testing.T, platform string, withCA bool) map[string][]byte {
+		t.Helper()
+		server, store := setupTestServerWithBlobStore(t)
+		if withCA {
+			caPath := t.TempDir()
+			server.certManager, _ = setupTestCertManager(t, caPath)
+			server.cfg.Certificate = &config.CertificateConfig{CAPath: caPath}
+		}
+		artifact := []byte("steward-binary-" + platform)
+		require.NoError(t, store.PutBlob(
+			context.Background(),
+			blob.BlobKey{TenantID: testRootTenantID, Namespace: "installers", Name: platform + "-amd64"},
+			bytes.NewReader(artifact),
+			signedInstallerMeta(t, artifact, testInstallerVersion, platform, "amd64"),
+		))
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/installer/download/"+platform+"/amd64", nil)
+		req = withVars(req, map[string]string{"platform": platform, "arch": "amd64"})
+		rec := httptest.NewRecorder()
+		server.handleDownloadInstallPackage(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		return extractTarGz(t, rec.Body.Bytes())
+	}
+
+	// parts splits the README into what the package holds, what it lacks and the steps.
+	parts := func(t *testing.T, readme string) (holds, lacks, steps string) {
+		t.Helper()
+		holds, rest, found := strings.Cut(readme, "This package does not hold:")
+		require.True(t, found, "README must say what the package does not hold")
+		lacks, steps, found = strings.Cut(rest, "To install:")
+		require.True(t, found, "README must give the install steps")
+		return holds, lacks, steps
+	}
+
+	for platform, want := range map[string]struct{ launcher, binary, ca, guard, fingerprint string }{
+		"linux":   {"cfgms-steward-launcher", "sudo ./cfgms-steward-amd64 install", "--controller-ca ../ca.crt", "FP=$(grep . ../ca.fingerprint) && ", `--fingerprint "$FP"`},
+		"darwin":  {"cfgms-steward-launcher", "sudo ./cfgms-steward-amd64 install", "--controller-ca ../ca.crt", "FP=$(grep . ../ca.fingerprint) && ", `--fingerprint "$FP"`},
+		"windows": {"cfgms-steward-launcher.exe", `.\cfgms-steward-amd64.exe install`, `--controller-ca ..\ca.crt`, "$fp = Get-Content ..\\ca.fingerprint\n   if ($fp) {\n     ", `--fingerprint "$fp"`},
+	} {
+		t.Run(platform, func(t *testing.T) {
+			files := download(t, platform, true)
+			holds, lacks, steps := parts(t, string(files["installer/README.txt"]))
+
+			assert.Contains(t, lacks, "the launcher, "+want.launcher+".")
+			assert.NotContains(t, holds, "launcher")
+			for name := range files {
+				assert.NotContains(t, name, "launcher", "the README says that the package has no launcher")
+			}
+			assert.Contains(t, steps, "Put "+want.launcher+" into")
+			assert.Contains(t, steps, "beside")
+			assert.Contains(t, steps, want.binary)
+			assert.Contains(t, steps, want.ca)
+			assert.Contains(t, steps, want.guard+want.binary, "an empty ca.fingerprint must stop the install")
+			assert.Contains(t, steps, want.fingerprint)
+			for _, flag := range []string{"--regtoken-file", "--controller-url", "--controller-ca", "--fingerprint"} {
+				assert.Contains(t, steps, flag)
+			}
+			assert.Equal(t, platform == "linux", strings.Contains(steps, "useradd"),
+				"only the Linux install needs the cfgms OS user")
+			assert.Equal(t, platform != "windows", strings.Contains(steps, "chmod +x"),
+				"package files have mode 0644, so Linux and macOS need chmod")
+
+			require.Contains(t, files, "installer/ca.crt")
+			assert.Contains(t, holds, "ca.crt")
+			assert.NotContains(t, lacks, "ca.crt")
+		})
+	}
+
+	t.Run("package without CA files", func(t *testing.T) {
+		files := download(t, "linux", false)
+		require.NotContains(t, files, "installer/ca.crt")
+		holds, lacks, _ := parts(t, string(files["installer/README.txt"]))
+		assert.NotContains(t, holds, "ca.crt", "the package has no CA certificate")
+		assert.Contains(t, lacks, "ca.crt")
+	})
+}
+
 func TestHandleDownloadInstallPackage_CacheValidatorsAndRanges(t *testing.T) {
 	server, store := setupTestServerWithBlobStore(t)
 	require.NoError(t, store.PutBlob(
@@ -843,7 +1022,7 @@ func TestInstallerHandlers_SucceedOnNonAuthoritativeNode(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPut,
 			signedInstallerPath(t, "/api/v1/installer/artifacts/linux/amd64", content, testInstallerVersion, "linux", "amd64"),
 			bytes.NewReader(content))
-		req = withTenant(req, "test-tenant")
+		req = withTenant(req, testRootTenantID)
 		req = withVars(req, map[string]string{"platform": "linux", "arch": "amd64"})
 		rec := httptest.NewRecorder()
 
@@ -853,7 +1032,7 @@ func TestInstallerHandlers_SucceedOnNonAuthoritativeNode(t *testing.T) {
 			"upload must succeed regardless of leadership: %s", rec.Body.String())
 
 		blobs, err := store.ListBlobs(context.Background(), blob.BlobKey{
-			TenantID:  "test-tenant",
+			TenantID:  testRootTenantID,
 			Namespace: "installers",
 		})
 		require.NoError(t, err)
@@ -901,7 +1080,7 @@ func TestInstallerHandlers_SucceedOnAuthoritativeNode(t *testing.T) {
 	uploadReq := httptest.NewRequest(http.MethodPut,
 		signedInstallerPath(t, "/api/v1/installer/artifacts/linux/amd64", content, testInstallerVersion, "linux", "amd64"),
 		bytes.NewReader(content))
-	uploadReq = withTenant(uploadReq, "test-tenant")
+	uploadReq = withTenant(uploadReq, testRootTenantID)
 	uploadReq = withVars(uploadReq, map[string]string{"platform": "linux", "arch": "amd64"})
 	uploadRec := httptest.NewRecorder()
 
@@ -909,7 +1088,7 @@ func TestInstallerHandlers_SucceedOnAuthoritativeNode(t *testing.T) {
 	require.Equal(t, http.StatusOK, uploadRec.Code, uploadRec.Body.String())
 
 	deleteReq := httptest.NewRequest(http.MethodDelete, "/api/v1/installer/artifacts/linux/amd64", nil)
-	deleteReq = withTenant(deleteReq, "test-tenant")
+	deleteReq = withTenant(deleteReq, testRootTenantID)
 	deleteReq = withVars(deleteReq, map[string]string{"platform": "linux", "arch": "amd64"})
 	deleteRec := httptest.NewRecorder()
 
@@ -1017,7 +1196,7 @@ func TestInstallerArtifact_UploadAndDeleteAreAudited(t *testing.T) {
 
 	principal := &Principal{ID: "admin-bob", Name: "bob", Assurance: session.AssuranceBasic}
 	prep := func(req *http.Request) *http.Request {
-		req = withTenant(req, "test-tenant")
+		req = withTenant(req, testRootTenantID)
 		req = req.WithContext(context.WithValue(req.Context(), principalContextKey, principal))
 		return withVars(req, map[string]string{"platform": "linux", "arch": "amd64"})
 	}
@@ -1043,7 +1222,7 @@ func TestInstallerArtifact_UploadAndDeleteAreAudited(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, uploads, 1)
 	assert.Equal(t, "admin-bob", uploads[0].UserID)
-	assert.Equal(t, "test-tenant", uploads[0].TenantID)
+	assert.Equal(t, testRootTenantID, uploads[0].TenantID)
 	assert.Equal(t, checksum, uploads[0].Details["checksum"])
 	assert.Equal(t, "linux", uploads[0].Details["platform"])
 	assert.Equal(t, "amd64", uploads[0].Details["arch"])
@@ -1076,7 +1255,7 @@ func TestInstallerArtifact_UploadAuditedWhenMetadataReReadFails(t *testing.T) {
 	payload := []byte("installer-bytes")
 	req := withTenant(httptest.NewRequest(http.MethodPut,
 		signedInstallerPath(t, "/api/v1/installer/artifacts/linux/amd64", payload, testInstallerVersion, "linux", "amd64"),
-		bytes.NewReader(payload)), "test-tenant")
+		bytes.NewReader(payload)), testRootTenantID)
 	req = req.WithContext(context.WithValue(req.Context(), principalContextKey, principal))
 	req = withVars(req, map[string]string{"platform": "linux", "arch": "amd64"})
 
@@ -1085,7 +1264,7 @@ func TestInstallerArtifact_UploadAuditedWhenMetadataReReadFails(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, rec.Code)
 
 	// The artifact is stored despite the failed re-read.
-	rc, _, err := store.GetBlob(context.Background(), blob.BlobKey{TenantID: "test-tenant", Namespace: "installers", Name: "linux-amd64"})
+	rc, _, err := store.GetBlob(context.Background(), blob.BlobKey{TenantID: testRootTenantID, Namespace: "installers", Name: "linux-amd64"})
 	require.NoError(t, err)
 	_ = rc.Close()
 
@@ -1134,7 +1313,7 @@ func TestHandleUploadInstallerArtifact_RefusesUnverifiedSignatures(t *testing.T)
 			if tc.sig != "" {
 				path += "&signature=" + tc.sig
 			}
-			req := withTenant(httptest.NewRequest(http.MethodPut, path, bytes.NewReader(content)), "test-tenant")
+			req := withTenant(httptest.NewRequest(http.MethodPut, path, bytes.NewReader(content)), testRootTenantID)
 			req = req.WithContext(context.WithValue(req.Context(), principalContextKey,
 				&Principal{ID: "admin-bob", Name: "bob", Assurance: session.AssuranceBasic}))
 			req = withVars(req, map[string]string{"platform": "linux", "arch": "amd64"})
@@ -1151,7 +1330,7 @@ func TestHandleUploadInstallerArtifact_RefusesUnverifiedSignatures(t *testing.T)
 			require.Len(t, entries, 1)
 			assert.Equal(t, business.AuditResultFailure, entries[0].Result)
 
-			getReq := withTenant(httptest.NewRequest(http.MethodGet, "/api/v1/installer/artifacts/linux/amd64", nil), "test-tenant")
+			getReq := withTenant(httptest.NewRequest(http.MethodGet, "/api/v1/installer/artifacts/linux/amd64", nil), testRootTenantID)
 			getReq = withVars(getReq, map[string]string{"platform": "linux", "arch": "amd64"})
 			getRec := httptest.NewRecorder()
 			server.handleGetInstallerArtifact(getRec, getReq)
@@ -1173,7 +1352,7 @@ func TestHandleUploadInstallerArtifact_SignedUploadRecordsPublisher(t *testing.T
 	content := []byte("signed-installer-bytes")
 	req := withTenant(httptest.NewRequest(http.MethodPut,
 		signedInstallerPath(t, "/api/v1/installer/artifacts/linux/amd64", content, testInstallerVersion, "linux", "amd64"),
-		bytes.NewReader(content)), "test-tenant")
+		bytes.NewReader(content)), testRootTenantID)
 	req = req.WithContext(context.WithValue(req.Context(), principalContextKey,
 		&Principal{ID: "admin-bob", Name: "bob", Assurance: session.AssuranceBasic}))
 	req = withVars(req, map[string]string{"platform": "linux", "arch": "amd64"})
@@ -1185,7 +1364,7 @@ func TestHandleUploadInstallerArtifact_SignedUploadRecordsPublisher(t *testing.T
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &up))
 
-	rc, meta, err := store.GetBlob(context.Background(), blob.BlobKey{TenantID: "test-tenant", Namespace: "installers", Name: "linux-amd64"})
+	rc, meta, err := store.GetBlob(context.Background(), blob.BlobKey{TenantID: testRootTenantID, Namespace: "installers", Name: "linux-amd64"})
 	require.NoError(t, err)
 	stored, err := io.ReadAll(rc)
 	require.NoError(t, err)
@@ -1195,7 +1374,7 @@ func TestHandleUploadInstallerArtifact_SignedUploadRecordsPublisher(t *testing.T
 	assert.NotEmpty(t, meta.Labels["signature"])
 	assert.NotEmpty(t, meta.Labels["signature_digest"])
 
-	listReq := withTenant(httptest.NewRequest(http.MethodGet, "/api/v1/installer/artifacts", nil), "test-tenant")
+	listReq := withTenant(httptest.NewRequest(http.MethodGet, "/api/v1/installer/artifacts", nil), testRootTenantID)
 	listRec := httptest.NewRecorder()
 	server.handleListInstallerArtifacts(listRec, listReq)
 	var list struct {
@@ -1226,12 +1405,12 @@ func TestHandleUploadInstallerArtifact_NoActor_Returns401(t *testing.T) {
 	server.auditManager = auditMgr
 
 	content := []byte("installer-bytes")
-	key := blob.BlobKey{TenantID: "test-tenant", Namespace: "installers", Name: "linux-amd64"}
+	key := blob.BlobKey{TenantID: testRootTenantID, Namespace: "installers", Name: "linux-amd64"}
 	upload := func(p *Principal) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPut,
 			signedInstallerPath(t, "/api/v1/installer/artifacts/linux/amd64", content, testInstallerVersion, "linux", "amd64"),
 			bytes.NewReader(content))
-		req = withTenantScope(req, "test-tenant")
+		req = withTenantScope(req, testRootTenantID)
 		req = req.WithContext(withActor(req.Context(), p))
 		req = withVars(req, map[string]string{"platform": "linux", "arch": "amd64"})
 		rec := httptest.NewRecorder()
@@ -1239,7 +1418,7 @@ func TestHandleUploadInstallerArtifact_NoActor_Returns401(t *testing.T) {
 		return rec
 	}
 
-	for _, tc := range noActorCases("test-tenant") {
+	for _, tc := range noActorCases(testRootTenantID) {
 		t.Run(tc.name, func(t *testing.T) {
 			assertAuthenticationRequired(t, upload(tc.principal))
 			exists, err := store.BlobExists(context.Background(), key)

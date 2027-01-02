@@ -33,10 +33,11 @@ import (
 // The run manager of a single-node controller encrypts the command text of a run
 // with a key from the secret store the server passes it, and reads it back.
 func TestInitializeRunManager_SingleNodeEncryptsTheCommandText(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "business.db")
-	cfg := &config.Config{Storage: &config.StorageConfig{
+	cfg := &config.Config{DataDir: dir, Storage: &config.StorageConfig{
 		Provider: "flatfile", SQLitePath: path, FlatfileRoot: filepath.Join(dir, "flatfile"),
 	}}
 	// How New builds the secret store it hands to the run manager.
@@ -98,8 +99,8 @@ func createGoldenRun(t *testing.T, dsn string) {
 // A started single-node controller opens an encrypted command text through the run
 // manager New builds.
 func TestServer_RunManagerOpensAnEncryptedCommandText(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
 	cfg := relayWiringConfig(t)
 	srv, _ := relayWiringStart(t, cfg)
 	createGoldenKey(t, srv.routerSecretStore)
@@ -118,7 +119,6 @@ const goldenTriggerConfig = `{"cfgms_sealed_trigger_config":{"v":1,"kid":"3287bd
 // manager New builds.
 func TestServer_TriggerManagerOpensAnEncryptedConfiguration(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
 	srv, _ := relayWiringStart(t, relayWiringConfig(t))
 	createGoldenKey(t, srv.routerSecretStore)
 	require.NoError(t, srv.storageManager.GetTriggerStore().StoreTrigger(ctx, &business.TriggerRecord{
@@ -132,7 +132,7 @@ func TestServer_TriggerManagerOpensAnEncryptedConfiguration(t *testing.T) {
 }
 
 // conversionLoops counts the running background conversions of the run and trigger
-// stores of this process.
+// stores and cleanups of stored executions of this process.
 func conversionLoops() int {
 	stacks := make([]byte, 1<<20)
 	for {
@@ -163,7 +163,6 @@ func steadyConversionLoops() int {
 // background conversion.
 func TestServer_TriggerConfigurationIsStoredEncrypted(t *testing.T) {
 	const value = "trigger-store-wiring-value"
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
 	loops := steadyConversionLoops()
 	cfg := relayWiringConfig(t)
 	record := func(id string) *business.TriggerRecord {
@@ -212,12 +211,13 @@ func TestServer_TriggerConfigurationIsStoredEncrypted(t *testing.T) {
 	require.Error(t, err, "the database is closed")
 }
 
-// The background conversion ends before the storage manager closes, also for a
-// controller that was never started and for one whose construction fails.
+// The background conversion and the cleanups of stored executions and of the log end with
+// the controller, also for a controller that was never started and for one whose
+// construction fails.
 func TestServer_TriggerConversionEndsWithoutAStart(t *testing.T) {
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
+	useFileLog(t, t.TempDir(), t.TempDir())
 	loops := steadyConversionLoops()
-	srv, err := New(relayWiringConfig(t), logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, relayWiringConfig(t), logging.NewNoopLogger())
 	require.NoError(t, err)
 	stopped := false
 	t.Cleanup(func() {
@@ -230,12 +230,14 @@ func TestServer_TriggerConversionEndsWithoutAStart(t *testing.T) {
 	// A count after a stop waits: the goroutine may end just after the stop returns.
 	started := conversionLoops()
 	controllerrun.StopTriggerConversion(srv.triggerStore)
-	require.Eventually(t, func() bool { return conversionLoops() == started-1 }, 5*time.Second, time.Millisecond)
+	srv.stopExecutionCleanup()
+	srv.stopLogCleanup()
+	require.Eventually(t, func() bool { return conversionLoops() == started-3 }, 5*time.Second, time.Millisecond)
 	running := conversionLoops()
 	var opened openedStoreList
 	w := &apiWiring{srv: srv, apiWiringInputs: apiWiringInputs{openedStores: &opened}}
 	require.NoError(t, w.wireWorkflow())
-	require.Equal(t, running+1, conversionLoops())
+	require.Equal(t, running+3, conversionLoops())
 	opened.releaseAll(logging.NewNoopLogger())
 	require.Eventually(t, func() bool { return conversionLoops() == running }, 5*time.Second, time.Millisecond)
 	_, err = srv.storageManager.GetTriggerStore().ListTriggers(context.Background(), business.TriggerStoreFilter{})
@@ -243,10 +245,80 @@ func TestServer_TriggerConversionEndsWithoutAStart(t *testing.T) {
 
 	// Stop, without a Start.
 	require.NoError(t, w.wireWorkflow())
-	require.Equal(t, running+1, conversionLoops())
+	require.Equal(t, running+3, conversionLoops())
 	stopped = true
 	require.NoError(t, srv.Stop())
 	assert.Eventually(t, func() bool { return conversionLoops() == loops }, 5*time.Second, time.Millisecond)
+}
+
+// A started controller removes the person's run signature and the values in older error
+// texts from a stored execution, and stopping the controller ends the cleanup.
+func TestServer_StoredExecutionLosesTheRunSignature(t *testing.T) {
+	const value = "execution-cleanup-wiring-value"
+	ctx := context.Background()
+	loops := steadyConversionLoops()
+	cfg := relayWiringConfig(t)
+	before, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
+	require.NoError(t, err)
+	require.NoError(t, before.GetWorkflowExecutionStore().Save(ctx, &business.WorkflowExecutionRecord{
+		TenantID: "tenant-x", ExecutionID: "stored", WorkflowName: "wf", Status: "completed",
+		StartTime: time.Now().UTC(), EndTime: time.Now().UTC(),
+		Payload: []byte(`{"run_origin":{"kind":"person","run_signature":{"nonce":"` + value + `"}},` +
+			`"error":"` + business.StoredErrorValueMarkers[0] + value + `",` +
+			`"step_results":{"a":{"error":"` + business.StoredErrorValueMarkers[0] + value + `"}}}`),
+	}))
+	require.NoError(t, before.Close())
+	srv, stop := relayWiringStart(t, cfg)
+	require.Greater(t, conversionLoops(), loops)
+	store := srv.storageManager.GetWorkflowExecutionStore()
+
+	require.Eventually(t, func() bool {
+		got, err := store.Get(ctx, "tenant-x", "stored")
+		return err == nil && !strings.Contains(string(got.Payload), value)
+	}, 30*time.Second, 20*time.Millisecond)
+	got, err := store.Get(ctx, "tenant-x", "stored")
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"run_origin":{"kind":"person"},"error":"unable to parse expression",`+
+		`"step_results":{"a":{"error":"unable to parse expression"}}}`, string(got.Payload))
+
+	stop()
+	assert.Eventually(t, func() bool { return conversionLoops() == loops }, 5*time.Second, time.Millisecond,
+		"no cleanup outlives the controller")
+}
+
+// A controller encrypts the pending signature record in the shared nonce store, removes
+// what has expired there, and ends that with the controller.
+func TestServer_PendingSignatureRecordFollowsTheAtRestRule(t *testing.T) {
+	const value = "pending-record-wiring-value"
+	ctx := context.Background()
+	loops := steadyConversionLoops()
+	cfg := relayWiringConfig(t)
+	before, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
+	require.NoError(t, err)
+	require.NoError(t, before.GetNonceStore().PutNonce(ctx, "expired", []byte(value), -time.Hour))
+	require.NoError(t, before.Close())
+	expired := filepath.Join(cfg.Storage.FlatfileRoot, "nonces", "refresh_nonces.json")
+	stored, err := os.ReadFile(expired)
+	require.NoError(t, err)
+	require.Contains(t, string(stored), `"expired"`)
+
+	srv, stop := relayWiringStart(t, cfg)
+	require.Eventually(t, func() bool {
+		stored, err := os.ReadFile(expired)
+		return err == nil && !strings.Contains(string(stored), `"expired"`)
+	}, 30*time.Second, 20*time.Millisecond)
+	require.NotEmpty(t, api.SealedNonceKeyPrefixes())
+	for _, prefix := range api.SealedNonceKeyPrefixes() {
+		require.NoError(t, srv.httpServer.NonceStore().PutNonce(ctx, prefix+"s1", []byte(value), time.Minute))
+		entry, found, err := srv.storageManager.GetNonceStore().GetAndConsumeNonce(ctx, prefix+"s1")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.NotContains(t, string(entry), value)
+	}
+
+	stop()
+	assert.Eventually(t, func() bool { return conversionLoops() == loops }, 5*time.Second, time.Millisecond,
+		"no cleanup outlives the controller")
 }
 
 // initializeRunManager builds a run manager that opens an encrypted command text
@@ -255,11 +327,10 @@ func TestInitializeRunManager_OpensAnEncryptedCommandText(t *testing.T) {
 	ctx := context.Background()
 	newConfig := func(t *testing.T) (*config.Config, secretsif.SecretStore) {
 		dir := t.TempDir()
-		cfg := &config.Config{Storage: &config.StorageConfig{
+		// A data directory of its own holds the secret store: this test fixes the sealing key.
+		cfg := &config.Config{DataDir: dir, Storage: &config.StorageConfig{
 			Provider: "flatfile", SQLitePath: filepath.Join(dir, "business.db"), FlatfileRoot: filepath.Join(dir, "flatfile"),
 		}}
-		// A secret store of its own: this test fixes the sealing key.
-		t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(dir, "secrets"))
 		// How New builds the secret store it hands to the run manager.
 		secrets, err := api.NewSecretStore(cfg)
 		require.NoError(t, err)

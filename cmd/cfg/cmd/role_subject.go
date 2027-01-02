@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -100,7 +101,8 @@ Examples:
 var roleAssignedCmd = &cobra.Command{
 	Use:   "assigned",
 	Short: "List the RBAC roles assigned to an account",
-	Long: `List the RBAC roles assigned to the account --account: ID, NAME, TENANT and DESCRIPTION
+	Long: `List the RBAC roles assigned to the account --account: ID, NAME, TENANT, QUERY SET,
+LIMIT/MIN (questions one holder may ask in a minute) and DESCRIPTION
 (GET /api/v1/rbac/subjects/{account-id}/roles, which needs rbac:list-subject-roles). cfg
 first looks the account up by username (GET /api/v1/accounts/{username}), which needs
 account:get. The ID is what 'cfg role revoke' takes. --output json prints the controller's
@@ -135,6 +137,8 @@ type apiSubjectRole struct {
 	Description string   `json:"description"`
 	Permissions []string `json:"permissions"`
 	TenantID    string   `json:"tenant_id"`
+	QuerySetID  string   `json:"query_set_id"`
+	QueryLimit  int32    `json:"query_limit"`
 }
 
 // roleSubjectJustificationValue is --justification as it is sent: trimmed, within the
@@ -253,7 +257,8 @@ func roleSubjectError(resp *http.Response, action, roleID string) error {
 	case "ROLE_TENANT_MISMATCH":
 		return fmt.Errorf("%s: role %q belongs to another tenant than the account", action, role)
 	case "ESCALATION_BLOCKED":
-		return fmt.Errorf("%s: the privilege escalation prevention of the controller refused role %q", action, role)
+		return fmt.Errorf("%s: the privilege escalation prevention of the controller refused role %q; "+
+			"after many role changes in a short time, wait 10 minutes and try again", action, role)
 	case "REVOKE_SET_UP_NOT_PERMITTED":
 		return fmt.Errorf("%s: revoking what this account set up needs account:update and an account of the role's "+
 			"tenant within your scope; nothing was revoked, the role included", action)
@@ -436,9 +441,10 @@ func runRoleAssigned(cmd *cobra.Command, _ []string) error {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Account %s has no roles assigned.\n", triggerText(username))
 		return nil
 	}
-	rows := [][]string{{"ID", "NAME", "TENANT", "DESCRIPTION"}}
+	rows := [][]string{{"ID", "NAME", "TENANT", "QUERY SET", "LIMIT/MIN", "DESCRIPTION"}}
 	for _, r := range roles {
-		rows = append(rows, []string{triggerCell(r.ID), triggerCell(r.Name), triggerCell(r.TenantID), triggerCell(r.Description)})
+		rows = append(rows, []string{triggerCell(r.ID), triggerCell(r.Name), triggerCell(r.TenantID),
+			triggerCell(r.QuerySetID), strconv.FormatInt(int64(r.QueryLimit), 10), triggerCell(r.Description)})
 	}
 	return writeTriggerRows(cmd.OutOrStdout(), rows)
 }

@@ -33,6 +33,7 @@
 package factory
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -80,8 +81,9 @@ import (
 // concurrent map read/write — a fatal, unrecoverable process abort.
 type ModuleFactory struct {
 	// mu guards all mutable factory state: instances, injectionStatus,
-	// stewardID, loggerProvider, secretStore and gate. registry and config are
-	// immutable after construction and may be read without holding mu.
+	// stewardID, loggerProvider, secretStore, gate and bundleHandles. registry,
+	// config, lifetime and endLifetime are immutable after construction and may
+	// be used without holding mu.
 	mu sync.RWMutex
 
 	// registry contains information about discovered modules
@@ -132,11 +134,22 @@ type ModuleFactory struct {
 	moduleTrustMode      config.ModuleTrustMode
 	additionalPublishers []string
 
-	// bundleHandles tracks every ModuleHandle this factory has started via
-	// moduleRuntime, keyed by module name, so UnloadModule/UnloadAllModules can
-	// stop the out-of-process module instead of merely forgetting about it.
-	// Guarded by mu.
-	bundleHandles map[string]*moduleruntime.ModuleHandle
+	// bundleHandles tracks every module process this factory runs, keyed by
+	// module name, so that UnloadModule, UnloadAllModules, ReplaceModule and
+	// Close can stop it. Guarded by mu.
+	bundleHandles map[string]*runningBundle
+
+	// usedBundles holds the names of the installed bundle modules a caller asked
+	// for, also when their process did not start. Guarded by mu.
+	usedBundles map[string]struct{}
+
+	// lifetime ends when Close is called: after that no module process starts.
+	lifetime    context.Context
+	endLifetime context.CancelFunc
+
+	// onBundleWait, when set, is called by each call that has to wait for f.mu
+	// to get its module process (test seam).
+	onBundleWait func()
 }
 
 // New creates a new ModuleFactory instance with the provided registry and error configuration.
@@ -147,6 +160,7 @@ func New(registry discovery.ModuleRegistry, errorConfig config.ErrorHandlingConf
 	if logger == nil {
 		logger = logging.NewNoopLogger()
 	}
+	lifetime, endLifetime := context.WithCancel(context.Background())
 	return &ModuleFactory{
 		registry:        registry,
 		instances:       make(map[string]modules.Module),
@@ -154,7 +168,10 @@ func New(registry discovery.ModuleRegistry, errorConfig config.ErrorHandlingConf
 		stewardID:       "unknown", // Will be set by steward during initialization
 		logger:          logger,
 		injectionStatus: make(map[string]modules.LoggerInjectionStatus),
-		bundleHandles:   make(map[string]*moduleruntime.ModuleHandle),
+		bundleHandles:   make(map[string]*runningBundle),
+		usedBundles:     make(map[string]struct{}),
+		lifetime:        lifetime,
+		endLifetime:     endLifetime,
 	}
 }
 
@@ -165,6 +182,7 @@ func NewWithStewardID(registry discovery.ModuleRegistry, errorConfig config.Erro
 	if logger == nil {
 		logger = logging.NewNoopLogger()
 	}
+	lifetime, endLifetime := context.WithCancel(context.Background())
 	factory := &ModuleFactory{
 		registry:        registry,
 		instances:       make(map[string]modules.Module),
@@ -172,7 +190,10 @@ func NewWithStewardID(registry discovery.ModuleRegistry, errorConfig config.Erro
 		stewardID:       stewardID,
 		logger:          logger,
 		injectionStatus: make(map[string]modules.LoggerInjectionStatus),
-		bundleHandles:   make(map[string]*moduleruntime.ModuleHandle),
+		bundleHandles:   make(map[string]*runningBundle),
+		usedBundles:     make(map[string]struct{}),
+		lifetime:        lifetime,
+		endLifetime:     endLifetime,
 	}
 
 	// Create a logger provider for this steward
@@ -201,8 +222,14 @@ func (f *ModuleFactory) LoadModule(moduleName string) (modules.Module, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	// Check if module is already loaded
+	// Check if module is already loaded. A bundle module without a process of
+	// the installed bundle is started here, so that a start failure is returned.
 	if instance, exists := f.instances[moduleName]; exists {
+		if bm, ok := instance.(*bundleModule); ok {
+			if _, err := f.runningBundleLocked(bm); err != nil {
+				return nil, err
+			}
+		}
 		return instance, nil
 	}
 
@@ -211,29 +238,20 @@ func (f *ModuleFactory) LoadModule(moduleName string) (modules.Module, error) {
 
 	// Built-in modules are tried first and win on a name collision with an
 	// installed bundle. When no built-in matches, LoadModule falls back to an
-	// installed out-of-process bundle module (Issue #4410): resolved via
-	// loadBundleModule, started through f.moduleRuntime (ModuleRuntime.Start
-	// fork/execs the module binary, enforces publisher trust, and completes the
-	// gRPC handshake), and wrapped in the adapter.Client so the convergence
-	// loop cannot tell it apart from a built-in. Bundle loading is a no-op
+	// installed out-of-process bundle module (Issue #4410): resolved and
+	// started by startBundleLocked (ModuleRuntime.Start fork/execs the module
+	// binary, enforces publisher trust, and completes the gRPC handshake), and
+	// returned as a bundleModule so the convergence loop cannot tell it apart
+	// from a built-in. Bundle loading is a no-op
 	// (always "not found") until SetModuleRuntime has been called and a
 	// matching installed bundle exists on disk.
 	instance, err = f.loadBuiltinModule(moduleName)
 	if err != nil {
-		bundleInstance, bundleErr := f.loadBundleModule(moduleName)
-		if bundleErr != nil {
-			// errBundleModuleNotAvailable covers every case where bundle loading
-			// couldn't even be attempted (no runtime, no bundle dir, no matching
-			// name) — fold those into today's unchanged not-found message. Any
-			// other error (trust rejection, fork/exec failure, handshake
-			// failure) is a real, specific failure and must not be hidden
-			// behind that generic wording.
-			if errors.Is(bundleErr, errBundleModuleNotAvailable) {
-				return nil, fmt.Errorf("module %s not found in registry and not a built-in module", moduleName)
-			}
+		bm := &bundleModule{factory: f, name: moduleName}
+		if _, bundleErr := f.runningBundleLocked(bm); bundleErr != nil {
 			return nil, bundleErr
 		}
-		instance = bundleInstance
+		instance = bm
 	}
 
 	// Validate the module implements the required interface
@@ -297,7 +315,7 @@ func (f *ModuleFactory) loadBuiltinModule(moduleName string) (modules.Module, er
 	return ctor(), nil
 }
 
-// errBundleModuleNotAvailable is returned by loadBundleModule whenever bundle
+// errBundleModuleNotAvailable is returned by startBundleLocked whenever bundle
 // loading cannot even be attempted — no runtime configured, no installed-
 // bundle directory, or no bundle matching the requested name while every
 // installed bundle was readable. LoadModule folds
@@ -367,9 +385,9 @@ func (f *ModuleFactory) SetModuleRuntime(rt *moduleruntime.ModuleRuntime, mode c
 	f.additionalPublishers = additionalPublishers
 }
 
-// loadBundleModule resolves moduleName to an installed bundle, starts it
+// startBundleLocked resolves moduleName to an installed bundle, starts it
 // through f.moduleRuntime, and wraps the returned handle's gRPC client in
-// adapter.Client so it satisfies modules.Module.
+// adapter.Client.
 //
 // Binary paths recorded in an installed bundle stay root-relative; the bundle
 // carries its InstallRoot (set by bundle.DiscoverInstalled) and
@@ -378,8 +396,8 @@ func (f *ModuleFactory) SetModuleRuntime(rt *moduleruntime.ModuleRuntime, mode c
 // pass install.CheckProtectedTree.
 //
 // Callers must hold f.mu (it reads f.moduleRuntime / f.moduleTrustMode /
-// f.additionalPublishers and writes f.bundleHandles).
-func (f *ModuleFactory) loadBundleModule(moduleName string) (modules.Module, error) {
+// f.additionalPublishers and writes f.usedBundles).
+func (f *ModuleFactory) startBundleLocked(moduleName string) (*runningBundle, error) {
 	if f.moduleRuntime == nil {
 		return nil, errBundleModuleNotAvailable
 	}
@@ -400,6 +418,7 @@ func (f *ModuleFactory) loadBundleModule(moduleName string) (modules.Module, err
 		}
 		return nil, errBundleModuleNotAvailable
 	}
+	f.usedBundles[moduleName] = struct{}{}
 
 	// The installed tree must be writable by administrators only, or a binary
 	// could be swapped between the pre-exec re-hash and exec. The module's own
@@ -427,14 +446,21 @@ func (f *ModuleFactory) loadBundleModule(moduleName string) (modules.Module, err
 			"module", moduleName, "mode", string(f.moduleTrustMode))
 	}
 
+	if f.lifetime.Err() != nil {
+		return nil, ErrFactoryClosed
+	}
+	// Read before the start: Start verifies the tree against ib.Bundle, so a
+	// process that starts belongs to this manifest.
+	manifest := readManifest(ib.Root)
 	handle, err := f.moduleRuntime.Start(ib.Bundle, f.moduleTrustMode, f.additionalPublishers)
 	if err != nil {
 		return nil, &loadReasonError{root: root, cause: fmt.Errorf("start bundle module %q: %w", moduleName, err)}
 	}
 
-	f.bundleHandles[moduleName] = handle
-
-	return adapter.NewClient(handle.Client, moduleName), nil
+	return &runningBundle{
+		handle: handle, client: adapter.NewClient(handle.Client, moduleName),
+		installRoot: ib.Root, manifest: manifest,
+	}, nil
 }
 
 // loadReasonError is a load error whose text names paths relative to the
@@ -687,7 +713,7 @@ func (f *ModuleFactory) CreateModuleInstance(moduleName string) (modules.Module,
 	}
 	switch f.config.ModuleLoadFailure {
 	case config.ActionContinue, config.ActionWarn:
-		f.logger.Warn("module could not be loaded; its resources are skipped",
+		f.logger.Warn("module could not be loaded; its resources are not applied",
 			"module", logging.SanitizeLogValue(moduleName),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, fmt.Errorf("%w: %w", ErrModuleLoadSkipped, err)
@@ -726,6 +752,7 @@ func (f *ModuleFactory) UnloadModule(moduleName string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.instances, moduleName)
+	delete(f.usedBundles, moduleName)
 	f.stopBundleHandleLocked(moduleName)
 }
 
@@ -737,25 +764,28 @@ func (f *ModuleFactory) UnloadAllModules() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.instances = make(map[string]modules.Module)
+	clear(f.usedBundles)
 	for name := range f.bundleHandles {
 		f.stopBundleHandleLocked(name)
 	}
 }
 
-// stopBundleHandleLocked stops and forgets the bundle handle for moduleName,
-// if one exists. No-op when moduleName was never loaded from a bundle, or
-// when no runtime is configured (handles cannot exist without one).
+// stopBundleHandleLocked stops and forgets the module process of moduleName,
+// if one runs. Calls that have not begun are refused from then on. No-op when
+// no process of moduleName runs.
 //
 // Callers must hold f.mu (reads/writes f.bundleHandles, reads f.moduleRuntime).
 func (f *ModuleFactory) stopBundleHandleLocked(moduleName string) {
-	handle, ok := f.bundleHandles[moduleName]
+	running, ok := f.bundleHandles[moduleName]
 	if !ok {
 		return
 	}
 	delete(f.bundleHandles, moduleName)
+	running.refuse()
 	if f.moduleRuntime != nil {
-		if err := f.moduleRuntime.Stop(handle); err != nil {
-			f.logger.Warn("failed to stop bundle module", "module", moduleName, "error", err)
+		if err := f.moduleRuntime.Stop(running.handle); err != nil {
+			f.logger.Warn("failed to stop bundle module", "module", logging.SanitizeLogValue(moduleName),
+				"error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
 }

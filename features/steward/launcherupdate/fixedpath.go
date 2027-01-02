@@ -105,15 +105,3 @@ func putAtFixedPath(p Paths, src, wantSHA256 string) error {
 	}
 	return nil
 }
-
-// requireRegularFile reports an error unless path is a regular file.
-func requireRegularFile(path string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("launcherupdate: %s: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("launcherupdate: %s is not a regular file", path)
-	}
-	return nil
-}

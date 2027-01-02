@@ -39,6 +39,7 @@ func attachMSPSender(t *testing.T, server *Server, mspID string, smtp *emailTest
 		require.NoError(t, err)
 		server.SetMSPEmailSenderStore(st)
 	}
+	requireSequential(t)
 	orig := mspEmailAllowedPorts
 	mspEmailAllowedPorts = []int{smtp.Port}
 	t.Cleanup(func() { mspEmailAllowedPorts = orig })
@@ -247,7 +248,7 @@ func TestTamperAlert_FailedMSPSendIsNotRetriedOnPlatform(t *testing.T) {
 			assert.Empty(t, f.platform.Messages(), "no retry on the platform sender")
 			assert.Empty(t, f.msp.Messages())
 			logged := f.logs.captured()
-			assert.Contains(t, logged, "ERROR Tamper notification email failed")
+			assert.Contains(t, logged, "ERROR Administrator notification email failed")
 			assert.Contains(t, logged, "msp_tenant_id msp-a")
 			assert.Contains(t, logged, "failure ")
 			assert.NotContains(t, logged, "error ", "the raw send error is not logged, only its kind")
@@ -279,10 +280,10 @@ func TestTamperAlert_FailedPlatformSendWarnsWithRedactedTenant(t *testing.T) {
 	assert.Equal(t, "platform", entry.Details["sender"])
 	assert.Equal(t, "client-1", entry.Details["tenant_id"], "the audit entry keeps the full tenant id")
 	logged := f.logs.captured()
-	assert.Contains(t, logged, "Tamper notification email failed sender platform")
+	assert.Contains(t, logged, "Administrator notification email failed sender platform")
 	assert.Contains(t, logged, "tenant_id "+logging.RedactedID("client-1"))
 	assert.Contains(t, logged, "failure ")
-	assert.NotContains(t, logged, "ERROR Tamper notification email failed")
+	assert.NotContains(t, logged, "ERROR Administrator notification email failed")
 	assert.NotContains(t, logged, wrongPassword)
 }
 

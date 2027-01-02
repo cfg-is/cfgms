@@ -76,7 +76,6 @@ func TestExecuteConfiguration_EmptyResources(t *testing.T) {
 	assert.Equal(t, 0, report.TotalResources)
 	assert.Equal(t, 0, report.SuccessfulCount)
 	assert.Equal(t, 0, report.FailedCount)
-	assert.Equal(t, 0, report.SkippedCount)
 	assert.Len(t, report.ResourceResults, 0)
 	assert.False(t, report.EndTime.Before(report.StartTime))
 }
@@ -103,14 +102,13 @@ func TestExecuteConfiguration_WithUnknownModule(t *testing.T) {
 
 	assert.Equal(t, 1, report.TotalResources)
 	assert.Equal(t, 0, report.SuccessfulCount)
-	assert.Equal(t, 0, report.FailedCount)
-	assert.Equal(t, 1, report.SkippedCount)
+	assert.Equal(t, 1, report.FailedCount)
 	assert.Len(t, report.ResourceResults, 1)
 
 	result := report.ResourceResults[0]
 	assert.Equal(t, "test-resource", result.ResourceName)
 	assert.Equal(t, "unknown-module", result.ModuleName)
-	assert.Equal(t, execution.StatusSkipped, result.Status)
+	assert.Equal(t, execution.StatusFailed, result.Status)
 	assert.GreaterOrEqual(t, result.ExecutionTime, time.Duration(0))
 }
 
@@ -135,6 +133,9 @@ func TestExecuteConfiguration_CanceledContext(t *testing.T) {
 
 	assert.Equal(t, 1, report.TotalResources)
 	assert.Contains(t, report.Errors, "execution cancelled: context canceled")
+	assert.Equal(t, 1, report.FailedCount)
+	require.Len(t, report.ResourceResults, 1)
+	assert.Equal(t, "test-resource", report.ResourceResults[0].ResourceName)
 }
 
 // TestHandleResourceError_ActionFail_NoPanic verifies that ActionFail returns an

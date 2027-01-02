@@ -85,7 +85,7 @@ type DatabaseRateCounterStore struct {
 	// costs nothing on the traffic that is nowhere near it.
 	capacityGuard atomic.Bool
 
-	// now is the clock Increment, IncrementWindow, Peek and the prune sweep read.
+	// now is the clock Increment, AddWindow, Peek and the prune sweep read.
 	// Always time.Now outside tests, which replace it to stand in for a node whose
 	// clock is skewed against the node that opened a window.
 	now func() time.Time
@@ -180,7 +180,13 @@ func clampRetryAfter(retryAfter, window time.Duration) time.Duration {
 	return retryAfter
 }
 
-// IncrementWindow implements business.RateCounterStore.IncrementWindow. The CASE
+// IncrementWindow implements business.RateCounterStore.IncrementWindow.
+func (s *DatabaseRateCounterStore) IncrementWindow(ctx context.Context, key string, window time.Duration) (int, time.Time, error) {
+	return s.AddWindow(ctx, key, window, 1)
+}
+
+// AddWindow implements business.RateCounterStore.AddWindow. The sum is made as
+// BIGINT and bounded before it is stored in the INTEGER column. The CASE
 // expressions inside the UPDATE reset count, window_start and expires_at
 // together exactly when the existing row's window has fully elapsed
 // (window_start at or before staleBefore, i.e. now-window_start >= window) —
@@ -207,10 +213,14 @@ func clampRetryAfter(retryAfter, window time.Duration) time.Duration {
 // The returned windowStart is the window_start column as stored (microsecond
 // precision), so every caller in one window reads the same value regardless of
 // its own clock.
-func (s *DatabaseRateCounterStore) IncrementWindow(ctx context.Context, key string, window time.Duration) (int, time.Time, error) {
+func (s *DatabaseRateCounterStore) AddWindow(ctx context.Context, key string, window time.Duration, amount int) (int, time.Time, error) {
 	if key == "" {
 		return 0, time.Time{}, fmt.Errorf("database: rate counter key cannot be empty")
 	}
+	if amount < 1 {
+		return 0, time.Time{}, fmt.Errorf("database: rate counter amount must be at least 1")
+	}
+	amount = min(amount, business.MaxRateCounterCount)
 	now := s.now().UTC()
 	staleBefore := now.Add(-window)
 	expiresAt := now.Add(window)
@@ -221,16 +231,17 @@ func (s *DatabaseRateCounterStore) IncrementWindow(ctx context.Context, key stri
 	var windowStart time.Time
 	err := s.db.QueryRowContext(ctx, `
 		INSERT INTO cfgms_rate_counters (key, window_start, expires_at, count)
-		SELECT $1::text, $2::timestamptz, $4::timestamptz, 1
+		SELECT $1::text, $2::timestamptz, $4::timestamptz, $7::int
 		WHERE $5::boolean
 			OR EXISTS (SELECT 1 FROM cfgms_rate_counters WHERE key = $1::text)
 			OR (SELECT count(*) FROM cfgms_rate_counters) < $6::int
 		ON CONFLICT (key) DO UPDATE SET
-			count = CASE WHEN cfgms_rate_counters.window_start <= $3 THEN 1 ELSE cfgms_rate_counters.count + 1 END,
+			count = CASE WHEN cfgms_rate_counters.window_start <= $3 THEN $7::int
+				ELSE LEAST(cfgms_rate_counters.count::bigint + $7::int, $8::bigint)::int END,
 			window_start = CASE WHEN cfgms_rate_counters.window_start <= $3 THEN $2 ELSE cfgms_rate_counters.window_start END,
 			expires_at = CASE WHEN cfgms_rate_counters.window_start <= $3 THEN $4 ELSE cfgms_rate_counters.expires_at END
 		RETURNING count, window_start`,
-		key, now, staleBefore, expiresAt, !s.capacityGuard.Load(), s.maxRows,
+		key, now, staleBefore, expiresAt, !s.capacityGuard.Load(), s.maxRows, amount, business.MaxRateCounterCount,
 	).Scan(&count, &windowStart)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

@@ -468,6 +468,49 @@ const (
 	ReasonCodeTamperSecurityProfile = "tamper.security_profile"
 )
 
+// Control connection reason component and code. The connection codes a steward
+// can report are in the block below.
+const (
+	// ComponentControlConnection is the reason component of the control connection.
+	ComponentControlConnection = "control_connection"
+	// ReasonCodeConnectionUnknown: no reason is known for the missing connection.
+	ReasonCodeConnectionUnknown = "connection.unknown"
+)
+
+// Control connection failure codes: why one attempt of a steward to open its
+// control connection failed. This is the single definition.
+const (
+	// ReasonCodeConnectionAddressUnusable: the address has no valid host and
+	// port, or its host is an unspecified IP.
+	ReasonCodeConnectionAddressUnusable = "connection.address_unusable"
+	// ReasonCodeConnectionNameLookupFailed: the host name did not resolve.
+	ReasonCodeConnectionNameLookupFailed = "connection.name_lookup_failed"
+	// ReasonCodeConnectionNoAnswer: the attempt timed out.
+	ReasonCodeConnectionNoAnswer = "connection.no_answer"
+	// ReasonCodeConnectionRefused: the operating system reported a refusal.
+	ReasonCodeConnectionRefused = "connection.refused"
+	// ReasonCodeConnectionNetworkUnreachable: the device has no route to the address.
+	ReasonCodeConnectionNetworkUnreachable = "connection.network_unreachable"
+	// ReasonCodeConnectionBlockedOnDevice: the device did not permit the send.
+	ReasonCodeConnectionBlockedOnDevice = "connection.blocked_on_device"
+	// ReasonCodeConnectionCertificateUntrusted: the server certificate is from
+	// an authority the steward does not trust.
+	ReasonCodeConnectionCertificateUntrusted = "connection.certificate_untrusted"
+	// ReasonCodeConnectionCertificateName: the server certificate is for another name.
+	ReasonCodeConnectionCertificateName = "connection.certificate_name"
+	// ReasonCodeConnectionCertificateExpired: the server certificate is outside
+	// its validity period.
+	ReasonCodeConnectionCertificateExpired = "connection.certificate_expired"
+	// ReasonCodeConnectionCertificateRefused: the controller refused the
+	// steward's certificate.
+	ReasonCodeConnectionCertificateRefused = "connection.certificate_refused"
+	// ReasonCodeConnectionIdentityRefused: the controller refused the steward's
+	// identity on the control stream.
+	ReasonCodeConnectionIdentityRefused = "connection.identity_refused"
+	// ReasonCodeConnectionFailed: any other failure.
+	ReasonCodeConnectionFailed = "connection.failed"
+)
+
 // Locked-tools reason codes. A locked steward still runs operator-signed actions
 // that verify against a root whose fingerprint is baked into the binary; these
 // codes say why it refused one. This is the single definition. None is a tamper
@@ -585,6 +628,10 @@ func RepairRotationProofDigest(stewardID, repairID string, newIdentityKeyPub []b
 	return h.Sum(nil)
 }
 
+// ReasonCodeTamperLocked reports that the controller told this host it is locked. It
+// is not a tamper code: it names no local fault, so it never locks a steward.
+const ReasonCodeTamperLocked = "tamper.locked"
+
 // IsTamperCode reports whether code is exactly one of the defined tamper codes.
 // It is an exact-set check: an unknown "tamper.*" code is not a tamper code.
 func IsTamperCode(code string) bool {
@@ -679,8 +726,8 @@ type ApplyOutcomeRecord struct {
 	Status string `json:"status"`
 
 	// Error contains the per-resource error detail when Status is "failed" or
-	// "retry_exhausted", and the module load reason of a resource that was skipped
-	// because its module did not load ("partial"). Empty on success.
+	// "retry_exhausted"; for a resource whose module did not load it is the load
+	// reason. Empty on success.
 	Error string `json:"error,omitempty"`
 
 	// Operation is the write operation the module reported for this record

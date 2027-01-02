@@ -97,7 +97,7 @@ func TestSchedule_TheClaimSurvivesWritesOfTheTrigger(t *testing.T) {
 	claimed, _, err := ma.ClaimDue(ctx, "n-1", due, due.Add(time.Second))
 	require.NoError(t, err)
 	require.True(t, claimed)
-	written, err := updater.UpdateTriggerState(ctx, "n-1", read.UpdatedAt, read.Status, read.ConfigPayload, time.Time{})
+	written, err := updater.UpdateTriggerState(ctx, "n-1", business.TriggerVersion{UpdatedAt: read.UpdatedAt}, read.Status, read.ConfigPayload, time.Time{})
 	require.NoError(t, err)
 	require.True(t, written)
 	require.NoError(t, mb.UpdateTrigger(ctx, scheduleTrigger("n-1")))
@@ -207,7 +207,7 @@ func TestSchedule_IsDueOnlyAtTimesItNames(t *testing.T) {
 
 	never := scheduleTrigger("never")
 	never.Schedule.CronExpression = "0 0 31 2 *"
-	require.ErrorContains(t, cs.ScheduleWorkflow(context.Background(), never), "never comes")
+	require.ErrorContains(t, cs.ScheduleWorkflow(context.Background(), never, time.Now()), "never comes")
 	assert.Empty(t, cs.GetScheduledTriggers())
 }
 

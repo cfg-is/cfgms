@@ -66,12 +66,14 @@ func newGrantFixture(t *testing.T) *grantFixture {
 // admitSentinel puts GET sentinelAllowedTemplate in the closed table for the test.
 func admitSentinel(t *testing.T) {
 	t.Helper()
+	requireSequential(t)
+	snapshot := automationRouteTable()
 	automationRoutesMu.Lock()
 	automationRoutes = append(automationRoutes, automationRoute{http.MethodGet, sentinelAllowedTemplate})
 	automationRoutesMu.Unlock()
 	t.Cleanup(func() {
 		automationRoutesMu.Lock()
-		automationRoutes = nil
+		automationRoutes = snapshot
 		automationRoutesMu.Unlock()
 	})
 }
@@ -181,6 +183,7 @@ var templateVar = regexp.MustCompile(`\{[^}]+\}`)
 // grant request to every method+template under /api/v1 (the authenticated surface),
 // including routes registered without requirePermission.
 func TestAutomationGrant_EmptyTableDeniesEveryRoute(t *testing.T) {
+	requireSequential(t)
 	f := newGrantFixture(t)
 	// The automation run routes register themselves into the table when a server is
 	// built; this test is about the guard's default deny, so it empties the table.

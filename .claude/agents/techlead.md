@@ -457,7 +457,12 @@ create a public issue from it.
 One case is not a REJECT: a NEW body (no `--item`) whose first line is
 exactly `<!-- private-security-draft -->`. Run checks 1 to 6 and 8 on it.
 Check 7 relaxes: the body may hold the detail, because it is filed as a
-private project draft, never as an issue (still no secrets). File it with
+private project draft, never as an issue (still no secrets). But the names in
+it become public with the code: every new file, folder, test, function and
+branch that the body names, and every doc, changelog or log text that it asks
+for. Each one says the component and its normal behaviour only, and tells
+nothing about the weakness. Change a name that tells it, for example to
+`<component>_lifecycle_test.go`. File it with
 `file-private-fix` (see "Private fix"). This is not the `--item` case below:
 an existing private item that is handed to you is held for the founder. You
 never pass `--defer`, and you never add `<!-- owner-flow -->` or
@@ -546,9 +551,10 @@ It takes one `--cap` for each tag. It makes a project draft and no issue,
 and prints `CREATED_DRAFT:<ITEM_ID>`. When it says `draft <ITEM_ID> exists
 without a status`, do not file again: run
 `./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Draft`.
-The item stays at `Draft`; never set it to `Ready`. A private fix is built and
-ships through a plain public PR, but the tooling cannot build a private item
-yet, so nobody starts it. End with `TECHLEAD_PASS:none:<ITEM_ID>:Draft` and
+The item stays at `Draft`; never set it to `Ready`. A private fix is built by
+an owner (`po-act.sh dispatch --private <ITEM_ID>`) and ships through plain
+public PRs. The audit and the close of a private draft are by hand in this
+version: orc does them. End with `TECHLEAD_PASS:none:<ITEM_ID>:Draft` and
 write the [record](#record) for that item.
 
 ### Feature (`cfgms`)

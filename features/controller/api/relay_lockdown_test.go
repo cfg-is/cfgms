@@ -34,7 +34,12 @@ type relayStewardState struct {
 // newRelayStewardState builds the steward store with an active steward for each of ids.
 func newRelayStewardState(t *testing.T, ids ...string) *relayStewardState {
 	t.Helper()
-	store := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	return newRelayStewardStateOn(t, pkgtesting.SetupTestStorage(t).GetStewardStore(), ids...)
+}
+
+// newRelayStewardStateOn is newRelayStewardState with the records in store.
+func newRelayStewardStateOn(t *testing.T, store business.StewardStore, ids ...string) *relayStewardState {
+	t.Helper()
 	require.NotNil(t, store)
 	s := &relayStewardState{store: store, lockdown: fleet.NewLockdown(store, logging.NewNoopLogger())}
 	for _, id := range ids {

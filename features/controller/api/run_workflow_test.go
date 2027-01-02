@@ -377,11 +377,10 @@ func (f *runWorkflowFixture) operatorSigner(t *testing.T, accountID string) *run
 		require.NoError(t, f.srv.persistAccount(ctx, acct, "test"))
 		f.srv.cacheAccount(acct)
 	}
-	issued, err := f.srv.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "run-operator", ValidityDays: 1, KeySize: 2048, ClientID: "run-operator",
+	issued := issueTestOperatorCert(t, f.srv.certManager, &cert.ClientCertConfig{
+		CommonName: "run-operator", ValidityDays: 1, ClientID: "run-operator",
 		TemplateModifier: boundSigningMarker(accountID),
 	})
-	require.NoError(t, err)
 	signer, err := configsignature.NewSigner(&configsignature.SignerConfig{
 		PrivateKeyPEM: issued.PrivateKeyPEM, CertificatePEM: issued.CertificatePEM,
 	})
@@ -483,7 +482,7 @@ func TestRunWorkflow_PublishedScriptRunsNowInOneRequest(t *testing.T) {
 
 	st := f.state(t, "1.0.0")
 	assert.Equal(t, ScriptRunWorkflowResponse{State: runWorkflowPublished, WorkflowID: f.name, WorkflowVersion: "1.0.0",
-		ContentHash: hash}, st)
+		ContentHash: hash, RunTenant: publishTenant}, st)
 
 	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("id:rw-dev-a,rw-dev-b")))
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
@@ -842,6 +841,15 @@ func TestRunWorkflow_StateNeedsOnlyTheExecutePermission(t *testing.T) {
 	assert.Equal(t, runWorkflowPublished, rwStateView(t, f.getState(t, f.tech, "1.0.0")).State)
 	assert.Equal(t, http.StatusNotFound, f.getState(t, f.person, "9.9.9").Code)
 	assert.Equal(t, http.StatusBadRequest, f.getState(t, f.person, "latest").Code)
+}
+
+// The state names the run tenant the same request runs in (Epic #6900): a
+// tenant-scoped caller's own tenant without ?tenant=, the named child with it.
+func TestRunWorkflow_StateNamesTheRunTenant(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	assert.Equal(t, publishTenant, rwStateView(t, f.getState(t, f.tech, "1.0.0")).RunTenant)
+	assert.Equal(t, rwChildTenant,
+		rwStateView(t, f.getStateQuery(t, f.tech, "1.0.0", "?tenant="+rwChildTenant)).RunTenant)
 }
 
 // run_id names the run a run step starts; a caller never supplies it.

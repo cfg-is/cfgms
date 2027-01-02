@@ -8,10 +8,14 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"github.com/cfgis/cfgms/pkg/atomicfile"
 )
 
 // parseSingleCACert accepts exactly one CERTIFICATE PEM block with no other
@@ -105,5 +109,57 @@ func writeCACert(caCertPEM, destPath string) error {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
 		return fmt.Errorf("failed to create CA cert directory: %w", err)
 	}
-	return os.WriteFile(destPath, cleanPEM, 0444) // #nosec G306 -- CA cert is public material; 0444 per ADR-013 §3
+	return ReplaceCACertFile(destPath, cleanPEM)
+}
+
+// ReplaceCACertFile puts certPEM at path with mode 0444. It writes a temporary file
+// in the same directory and renames it over path, so a write that fails leaves the
+// present file as it is.
+func ReplaceCACertFile(path string, certPEM []byte) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temporary CA cert file: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	_, writeErr := tmp.Write(certPEM)
+	if err := errors.Join(writeErr, tmp.Sync(), tmp.Close()); err != nil {
+		return fmt.Errorf("write temporary CA cert file: %w", err)
+	}
+	// #nosec G302 -- CA cert is public material; 0444 per ADR-013 §3
+	if err := os.Chmod(tmp.Name(), 0444); err != nil {
+		return fmt.Errorf("set CA cert file mode: %w", err)
+	}
+	if err := renameOverReadOnly(tmp.Name(), path); err != nil {
+		return fmt.Errorf("replace CA cert file: %w", err)
+	}
+	return nil
+}
+
+// renameOverReadOnly renames src over dst, which may be read-only, and leaves dst
+// read-only. Windows does not rename over a read-only file, so there the attribute
+// of dst is cleared for the rename; a rename that fails gives dst its mode back.
+func renameOverReadOnly(src, dst string) error {
+	replace := func() error { return atomicfile.AtomicReplace(src, dst) }
+	if runtime.GOOS != "windows" {
+		return replace()
+	}
+	present, err := os.Stat(dst)
+	if errors.Is(err, os.ErrNotExist) {
+		return atomicfile.RetryOnSharingViolation(replace)
+	}
+	if err != nil {
+		return err
+	}
+	// #nosec G302 -- on Windows this only clears the read-only attribute
+	if err := os.Chmod(dst, 0644); err != nil {
+		return err
+	}
+	if err := atomicfile.RetryOnSharingViolation(replace); err != nil {
+		return errors.Join(err, os.Chmod(dst, present.Mode().Perm()))
+	}
+	return os.Chmod(dst, 0444) // #nosec G302 -- CA cert is public material
 }

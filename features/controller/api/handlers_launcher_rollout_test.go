@@ -812,3 +812,42 @@ func TestLauncherRollout_RolloutCredentialGate(t *testing.T) {
 	rec = f.callWithKey(f.srv.router, http.MethodPost, lrPath, generic, body(gateTestVersion))
 	assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
+
+// A start, a halt and a rollback that name a steward answer 500 when the recorded tenant of
+// the steward cannot be read, on a node with an entry for the steward and on one without. The
+// stored declaration stays, and nothing is audited or recorded for delivery.
+func TestLauncherRollout_RecordedTenantOfTheStewardCannotBeRead(t *testing.T) {
+	const noEntry = "lr-steward-without-entry"
+	f := newLauncherRolloutFixture(t)
+	f.approveLauncherVersion(lrVersion)
+	f.approveLauncherVersion(lrOlderVersion)
+	records := newTestSQLiteStewardStore(t)
+	for _, id := range []string{lrSteward, noEntry} {
+		seedSteward(t, records, &business.StewardRecord{ID: id, TenantID: approveTestTenant, Status: business.StewardStatusActive})
+		cfg := &stewardtypes.StewardConfig{}
+		cfg.Steward.Upgrade.DesiredLauncherVersion = lrVersion
+		seedLevelConfig(t, f.srv, stewardLevelConfigKey(approveTestTenant, id), cfg)
+	}
+	f.srv.SetStewardStore(unreadableStewardStore{StewardStore: records})
+	f.srv.controllerService.SetStewardStore(unreadableStewardStore{StewardStore: records})
+
+	for _, id := range []string{lrSteward, noEntry} {
+		body := func(version string) string { return strings.ReplaceAll(stewardBody(version), lrSteward, id) }
+		for name, rec := range map[string]*httptest.ResponseRecorder{
+			"start":    f.start(body(lrOlderVersion)),
+			"rollback": f.rollback(body(lrOlderVersion)),
+			"halt":     f.halt(body("")),
+		} {
+			t.Run(name+" "+id, func(t *testing.T) {
+				requireErrorCode(t, rec, http.StatusInternalServerError, "INTERNAL_ERROR")
+			})
+		}
+		doc := storedLevelConfig(t, f.srv, stewardLevelConfigKey(approveTestTenant, id))
+		require.NotNil(t, doc)
+		assert.Equal(t, lrVersion, doc.Steward.Upgrade.DesiredLauncherVersion)
+		assert.False(t, doc.Steward.Upgrade.AllowLauncherDowngrade)
+		deliveries, err := f.commands.ListCommandsByDevice(context.Background(), id)
+		require.NoError(t, err)
+		assert.Empty(t, deliveries)
+	}
+}

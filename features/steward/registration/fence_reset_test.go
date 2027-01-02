@@ -4,9 +4,12 @@ package registration
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -475,4 +478,175 @@ func TestRegistration_FenceRatchet_VerificationRejectsUnverifiedMaterial(t *test
 	require.NoError(t, loadErr)
 	assert.True(t, ratchetSet)
 	assert.Equal(t, uint64(4), highest)
+}
+
+// enrollThrough drives one enrollment of a steward pinned to pinnedCA against a
+// controller that names namedCA and issues the client certificate with issuer. The
+// controller answers at once, or queues and then answers the status poll.
+func enrollThrough(t *testing.T, dir string, queued bool, issuer issuingCA, namedCA, pinnedCA string) error {
+	t.Helper()
+	var csrPEM string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == http.MethodPost {
+			var regReq RegistrationRequest
+			require.NoError(t, json.NewDecoder(req.Body).Decode(&regReq))
+			csrPEM = regReq.CSRPEM
+			if queued {
+				w.WriteHeader(http.StatusAccepted)
+				require.NoError(t, json.NewEncoder(w).Encode(RegistrationPendingResponse{PendingID: "pending-1", Status: "pending"}))
+				return
+			}
+		}
+		cert := issuer.signCSR(t, csrPEM, "steward-abc")
+		var body any = RegistrationResponse{Success: true, StewardID: "steward-abc", ClientCert: cert, CACert: namedCA}
+		if queued {
+			body = RegistrationStatusResponse{Status: enrollmentStatusClaimed, StewardID: "steward-abc", ClientCert: cert, CACert: namedCA}
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(body))
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := NewHTTPClient(&HTTPConfig{
+		ControllerURL: srv.URL,
+		CertStoreDir:  dir,
+		Logger:        logging.NewLogger("error"),
+		CheckRoot: func(caPEM string) error {
+			if caPEM != pinnedCA {
+				return errors.New("not the pinned root")
+			}
+			return nil
+		},
+	})
+	require.NoError(t, err)
+
+	_, _, err = client.Register(context.Background(), RegistrationRequest{Token: "test-token"})
+	if err != nil || !queued {
+		return err
+	}
+	_, err = client.PollStatus(context.Background(), "pending-1", "test-token", 0, 0)
+	return err
+}
+
+// TestRegistration_PinnedRoot_DecidesTheFenceReset: for a pinned steward the term
+// fence is cleared only by an enrollment that names the pinned root and issues
+// under it.
+func TestRegistration_PinnedRoot_DecidesTheFenceReset(t *testing.T) {
+	pinned, other := newIssuingCA(t), newIssuingCA(t)
+	cases := []struct {
+		name     string
+		issuer   issuingCA
+		namedCA  string
+		accepted bool
+	}{
+		{name: "another root", issuer: other, namedCA: other.caPEM},
+		{name: "certificate issued under another root than named", issuer: other, namedCA: pinned.caPEM},
+		{name: "the pinned root", issuer: pinned, namedCA: pinned.caPEM, accepted: true},
+	}
+	for _, tc := range cases {
+		for name, queued := range map[string]bool{"immediate": false, "claimed poll": true} {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				dir := t.TempDir()
+				r := stewardconfig.NewFenceRatchet(dir)
+				require.NoError(t, r.Save(true, 10))
+
+				err := enrollThrough(t, dir, queued, tc.issuer, tc.namedCA, pinned.caPEM)
+
+				set, highest, loadErr := r.Load()
+				require.NoError(t, loadErr)
+				if tc.accepted {
+					require.NoError(t, err)
+					assert.False(t, set)
+					assert.Zero(t, highest)
+					return
+				}
+				require.ErrorIs(t, err, ErrControllerRootRefused)
+				assert.True(t, set)
+				assert.Equal(t, uint64(10), highest)
+			})
+		}
+	}
+}
+
+// issueFor issues a client certificate of mgr for a new steward key, changed by
+// modify, and returns it with its issuer chain and the key.
+func issueFor(t *testing.T, mgr *cfgcert.Manager, modify func(*x509.Certificate)) (clientCert, issuerChain, clientKey string) {
+	t.Helper()
+	key, err := GenerateStewardKeypair()
+	require.NoError(t, err)
+	issued, err := mgr.SignClientCertificateRequest(&key.PublicKey, &cfgcert.ClientCertConfig{
+		CommonName: "steward-abc", ClientID: "steward-abc", ValidityDays: 1, TemplateModifier: modify,
+	})
+	require.NoError(t, err)
+	clientKey, err = EncodeECDSAPrivateKeyPEM(key)
+	require.NoError(t, err)
+	return string(issued.CertificatePEM), string(issued.IssuerChainPEM), clientKey
+}
+
+// newRootAndIntermediate returns a root CA and an intermediate CA that it signs.
+func newRootAndIntermediate(t *testing.T) (root, intermediate *cfgcert.Manager, rootPEM string) {
+	t.Helper()
+	root, err := cfgcert.NewManager(&cfgcert.ManagerConfig{
+		StoragePath: t.TempDir(),
+		CAConfig:    &cfgcert.CAConfig{Organization: "CFGMS Test Root", Country: "US", ValidityDays: 30, PathLength: 1, PathLengthSet: true},
+	})
+	require.NoError(t, err)
+	caPEM, err := root.GetCACertificate()
+	require.NoError(t, err)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	issued, err := root.SignSubordinateCA(&key.PublicKey, &cfgcert.SubordinateCAConfig{CommonName: "intermediate", Organization: "CFGMS Test", ValidityDays: 30})
+	require.NoError(t, err)
+	intermediate, err = cfgcert.NewManagerFromCAMaterial(&cfgcert.ManagerConfig{StoragePath: t.TempDir()}, issued.CertificatePEM,
+		pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), caPEM)
+	require.NoError(t, err)
+	return root, intermediate, string(caPEM)
+}
+
+func TestVerifyClientCertRoot(t *testing.T) {
+	root, intermediate, rootPEM := newRootAndIntermediate(t)
+	otherPEM := newIssuingCA(t).caPEM
+	future := func(tpl *x509.Certificate) {
+		tpl.NotBefore = time.Now().Add(48 * time.Hour)
+		tpl.NotAfter = time.Now().Add(72 * time.Hour)
+	}
+	expired := func(tpl *x509.Certificate) {
+		tpl.NotBefore = time.Now().Add(-72 * time.Hour)
+		tpl.NotAfter = time.Now().Add(-48 * time.Hour)
+	}
+	// Issued ahead of the device clock and valid for longer than its intermediate.
+	outlives := func(tpl *x509.Certificate) {
+		tpl.NotBefore = time.Now().Add(10 * time.Minute)
+		tpl.NotAfter = time.Now().Add(365 * 24 * time.Hour)
+	}
+	expiredCert, _, expiredKey := issueFor(t, root, expired)
+	longCert, longChain, longKey := issueFor(t, intermediate, outlives)
+	directCert, _, directKey := issueFor(t, root, nil)
+	chainCert, chain, chainKey := issueFor(t, intermediate, nil)
+	futureCert, _, futureKey := issueFor(t, root, future)
+	require.NotEmpty(t, chain)
+
+	for name, tc := range map[string]struct {
+		cert, key, chain, ca string
+		accepted             bool
+	}{
+		"direct chain":                         {cert: directCert, key: directKey, ca: rootPEM, accepted: true},
+		"chain through the issuer chain":       {cert: chainCert, key: chainKey, chain: chain, ca: rootPEM, accepted: true},
+		"another CA":                           {cert: directCert, key: directKey, ca: otherPEM},
+		"another CA with an issuer chain":      {cert: chainCert, key: chainKey, chain: chain, ca: otherPEM},
+		"a key of another certificate":         {cert: directCert, key: chainKey, ca: rootPEM},
+		"validity ended":                       {cert: expiredCert, key: expiredKey, ca: rootPEM},
+		"valid for longer than the issuer":     {cert: longCert, key: longKey, chain: longChain, ca: rootPEM, accepted: true},
+		"validity starts later":                {cert: futureCert, key: futureKey, ca: rootPEM, accepted: true},
+		"validity starts later, under another": {cert: futureCert, key: futureKey, ca: otherPEM},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := VerifyClientCertRoot(tc.cert, tc.key, tc.chain, tc.ca)
+			if tc.accepted {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrControllerRootRefused)
+		})
+	}
 }

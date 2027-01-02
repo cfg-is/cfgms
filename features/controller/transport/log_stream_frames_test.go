@@ -152,6 +152,11 @@ func TestLogStreamHandler_UnreadableFramesAreGaps(t *testing.T) {
 		"empty kind": {[]string{logging.StewardLogFieldKind, ""}, []timeseries.LogSource{"steward"}},
 		"source":     {[]string{logging.StewardLogFieldSource, "other"}, []timeseries.LogSource{"steward", "launcher"}},
 		"sequence":   {[]string{logging.StewardLogFieldSeq, "18446744073709551616"}, []timeseries.LogSource{"steward"}},
+		"no epoch":   {[]string{logging.StewardLogFieldEpoch, ""}, []timeseries.LogSource{"steward"}},
+		"gap count": {[]string{logging.StewardLogFieldKind, logging.StewardLogKindGap,
+			logging.StewardLogFieldGapFrom, time.Now().Format(time.RFC3339),
+			logging.StewardLogFieldGapTo, time.Now().Format(time.RFC3339),
+			logging.StewardLogFieldGapCount, "many"}, []timeseries.LogSource{"steward"}},
 		"through": {[]string{logging.StewardLogFieldKind, logging.StewardLogKindWatermark,
 			logging.StewardLogFieldThrough, "yesterday"}, []timeseries.LogSource{"steward"}},
 		"gap time": {[]string{logging.StewardLogFieldKind, logging.StewardLogKindGap,
@@ -258,7 +263,7 @@ func TestLogStreamHandler_ForgedFieldNamesAreDropped(t *testing.T) {
 
 	entries := heldEntries(t, store, "s1")
 	require.Len(t, entries, 1)
-	assert.Equal(t, map[string]string{"note": "kept"}, entries[0].Fields)
+	assert.Equal(t, map[string]string{"note": "kept", fieldsTruncatedField: "true"}, entries[0].Fields)
 }
 
 func TestLogStreamHandler_RedactsAndSanitizesEveryStoredFrame(t *testing.T) {
@@ -301,7 +306,7 @@ func TestLogStreamHandler_FrameSizeIsBounded(t *testing.T) {
 	store := newTestLogStore(t)
 	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
 	fields := map[string]string{}
-	for i := 0; i < 2000; i++ {
+	for i := 0; i < maxFrameFields; i++ {
 		fields[fmt.Sprintf("f%04d", i)] = strings.Repeat("<", 1024)
 	}
 	event := testFrame(strings.Repeat("é", 100*1024), fields)
@@ -314,6 +319,50 @@ func TestLogStreamHandler_FrameSizeIsBounded(t *testing.T) {
 	assert.LessOrEqual(t, len(entries[0].Message), maxEventMessageBytes)
 	assert.True(t, strings.HasSuffix(entries[0].Message, "[truncated]"))
 	assert.Less(t, timeseries.LogEntrySize(entries[0]), int64(maxEventMessageBytes+maxFrameFieldBytes+4096))
+}
+
+// What a steward can make the controller do for one frame does not grow with it.
+func TestLogStreamHandler_OfAFrameWithVeryManyFieldsOnlyTheProtocolIsKept(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+	fields := entryFields(1, logging.StewardLogFieldComponent, "file")
+	for i := range maxFrameFields {
+		fields[fmt.Sprint(i)] = ""
+	}
+	assert.Equal(t, int64(1), streamFrames(t, h, testFrame("line", fields)))
+	entries := heldEntries(t, store, "s1")
+	require.Len(t, entries, 1)
+	assert.Equal(t, "line", entries[0].Message)
+	assert.Equal(t, "file", entries[0].Component)
+	assert.Equal(t, map[string]string{fieldsTruncatedField: "true"}, entries[0].Fields)
+}
+
+func TestBoundedText(t *testing.T) {
+	for name, tc := range map[string]struct{ in, want string }{
+		"line ends of Windows": {"a\r\nb\r\n", "a\nb\n"},
+		"control characters":   {"a\rb\x1b[2J\tc", "a_b_[2J\tc"},
+		"fits":                 {strings.Repeat("x", 20), strings.Repeat("x", 20)},
+		"too long":             {strings.Repeat("x", 21), strings.Repeat("x", 9) + "[truncated]"},
+		"cut before cleaning":  {strings.Repeat("\xff", 50), "?[truncated]"},
+	} {
+		t.Run(name, func(t *testing.T) { assert.Equal(t, tc.want, boundedText(tc.in, 20)) })
+	}
+}
+
+func TestLogStreamHandler_EmptyTimestampIsNow(t *testing.T) {
+	store := newTestLogStore(t)
+	h := newTestLogStreamHandler(t, store, DefaultLogStreamConfig(), "s1")
+	before := time.Now()
+	for i, ts := range []*timestamppb.Timestamp{nil, {}} {
+		frame := testFrame("line", entryFields(i))
+		frame.Timestamp = ts
+		streamFrames(t, h, frame)
+	}
+	entries := heldEntries(t, store, "s1")
+	require.Len(t, entries, 2)
+	for _, e := range entries {
+		assert.WithinRange(t, e.Time, before.Add(-time.Second), time.Now().Add(time.Second))
+	}
 }
 
 func TestLogStreamHandler_MoreFramesThanOneBatch(t *testing.T) {

@@ -87,10 +87,11 @@ const conversionPageSize = 100
 // convertPages calls convert for every item that list returns, page by page. An item
 // that cannot be converted now does not hold back the ones behind it: failure is the
 // first such error. err is that of a page that could not be listed, which ends the pass.
-func convertPages[T any](
-	list func(after string, limit int) ([]T, error), id func(T) string, convert func(T) error,
+func convertPages[T, K any](
+	list func(after K, limit int) ([]T, error), id func(T) K, convert func(T) error,
 ) (failure, err error) {
-	for after, more := "", true; more; {
+	var after K // the zero key is before every item
+	for more := true; more; {
 		page, err := list(after, conversionPageSize)
 		if err != nil {
 			return failure, err

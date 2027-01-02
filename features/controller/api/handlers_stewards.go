@@ -26,6 +26,7 @@ import (
 	common "github.com/cfgis/cfgms/api/proto/common"
 	controller "github.com/cfgis/cfgms/api/proto/controller"
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
+	"github.com/cfgis/cfgms/features/controller/agentremoval"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	"github.com/cfgis/cfgms/features/controller/modules/resolution"
@@ -159,7 +160,7 @@ func (s *Server) handleListStewards(w http.ResponseWriter, r *http.Request) {
 	// A filtered list returns every status and ignores the include_* params.
 	if !isEmptyFilter(filter) {
 		s.scopeFilterToTenantSubtree(r.Context(), &filter, tenantID)
-		results, err := s.fleetQuery.Search(r.Context(), filter)
+		results, err := s.searchFleet(w, r, filter, "GET /api/v1/stewards")
 		if err != nil {
 			s.logger.Error("Fleet query failed", "error", logging.SanitizeLogValue(err.Error()))
 			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")
@@ -190,9 +191,9 @@ func (s *Server) listStewardsBySelector(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	results, searchErr := s.fleetQuery.Search(r.Context(), selectorFilter)
+	results, searchErr := s.searchFleet(w, r, selectorFilter, "GET /api/v1/stewards")
 	if searchErr != nil {
-		s.logger.Error("Fleet query failed", "error", searchErr)
+		s.logger.Error("Fleet query failed", "error", logging.SanitizeLogValue(searchErr.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")
 		return
 	}
@@ -265,6 +266,8 @@ func fleetResultInfo(res fleet.StewardResult) StewardInfo {
 		Status:   res.Status,
 		LastSeen: res.LastHeartbeat,
 		Version:  res.DNAAttributes["steward.version"],
+
+		DNAUnreadable: res.DNAUnread,
 	}
 	applyLauncherIdentity(&info, res.DNAAttributes)
 	if len(res.DNAAttributes) > 0 {
@@ -366,6 +369,7 @@ func appendPeerStewards(stewardList []StewardInfo, durable map[string]*business.
 // stewardListVisibility holds the include_* query flags of the unfiltered
 // steward list. Deregistered, hidden and quarantined stewards are excluded by
 // default (Issue #2918).
+// complianceFleet uses it too, with quarantined and hidden included.
 type stewardListVisibility struct {
 	includeDeregistered bool
 	includeQuarantined  bool
@@ -402,6 +406,7 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 		ConnectedAt:     steward.LastHeartbeat,
 		Metrics:         steward.Metrics,
 		Hidden:          steward.Hidden,
+		DNAUnreadable:   steward.DNAUnread(),
 		LauncherVersion: steward.LauncherVersion,
 		LauncherSHA256:  steward.LauncherSHA256,
 
@@ -513,6 +518,7 @@ func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 	info.KeyProtectionLevel = rec.KeyProtectionLevel
 	info.KeyAlgorithm = effectiveKeyAlgorithm(rec.KeyAlgorithm)
 	info.HealthReasons = healthReasonsFromRecord(rec)
+	info.Removal = agentRemovalViewOf(rec)
 	if info.LauncherVersion == "" && info.LauncherSHA256 == "" {
 		info.LauncherVersion, info.LauncherSHA256 = rec.LauncherVersion, rec.LauncherSHA256
 	}
@@ -533,13 +539,13 @@ func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 }
 
 // attachStewardTags populates Tags (and, from the durable store, health
-// reasons) on each already-tenant-scoped list row with a
+// reasons and a requested removal) on each already-tenant-scoped list row with a
 // single batch read of the tag store, avoiding one request per row (Issue #4595).
 // Tags are looked up only for rows in the list, so a scoped caller never sees tags
 // for stewards outside its visible set. A missing or failing store leaves Tags
 // empty rather than failing the list.
 func (s *Server) attachStewardTags(ctx context.Context, list []StewardInfo) {
-	s.attachHealthReasons(ctx, list)
+	s.attachRecordFacts(ctx, list)
 	s.attachTamperCodes(ctx, list)
 	s.mu.RLock()
 	ts := s.tagStore
@@ -547,14 +553,18 @@ func (s *Server) attachStewardTags(ctx context.Context, list []StewardInfo) {
 	if ts == nil || len(list) == 0 {
 		return
 	}
-	all, err := ts.GetAll(ctx)
+	ids := make([]string, len(list))
+	for i := range list {
+		ids[i] = list[i].ID
+	}
+	tagged, err := ts.TaggedFor(ctx, ids)
 	if err != nil {
 		s.logger.Warn("Failed to read steward tags for list",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
 	for i := range list {
-		if tags := all[list[i].ID]; len(tags) > 0 {
+		if tags := tagged[list[i].ID].Tags; len(tags) > 0 {
 			list[i].Tags = tags
 		}
 	}
@@ -712,7 +722,9 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 	apiStewardInfo.Status = service.FleetStatus(apiStewardInfo.Status, stewardInfo.LastContact, durableRec)
 	stewardInfo.UseRecordedHeartbeat(durableRec)
 	apiStewardInfo.LastSeen = stewardInfo.LastHeartbeat
+	setNeverConnected(&apiStewardInfo, durableRec)
 	s.attachTamperCodesTo(r.Context(), &apiStewardInfo)
+	apiStewardInfo.Compliance = s.stewardDetailCompliance(r, stewardInfo)
 
 	// Include DNA information if available
 	if stewardInfo.DNA != nil {
@@ -882,14 +894,46 @@ func (s *Server) authorizeStewardScopeTenant(w http.ResponseWriter, r *http.Requ
 		return "", false
 	}
 
+	return s.authorizeStewardOfTenant(w, r, stewardID, stewardTenant, route)
+}
+
+// authorizeStewardOfTenant decides the access of the caller to stewardID, a steward of
+// stewardTenant, and returns that tenant. On a refusal it writes the crossing challenge or 404
+// STEWARD_NOT_FOUND and returns false.
+func (s *Server) authorizeStewardOfTenant(w http.ResponseWriter, r *http.Request, stewardID, stewardTenant, route string) (string, bool) {
 	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if access := s.tenantAccessForScope(r.Context(), scope, stewardTenant, route); access != tenantAuthAllowed {
-		if !s.writeTenantCrossingIfNeeded(w, access, stewardTenant) {
-			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-		}
+	access := s.tenantAccessForScope(r.Context(), scope, stewardTenant, route)
+	if access == tenantAuthAllowed {
+		return stewardTenant, true
+	}
+	if !s.writeTenantCrossingIfNeeded(w, access, stewardTenant) {
+		s.logger.Info("Cross-tenant steward access refused",
+			"route", route,
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"steward_tenant", logging.SanitizeLogValue(stewardTenant))
+		s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
+	}
+	return "", false
+}
+
+// authorizeStewardOfRecordedTenant is authorizeStewardScopeTenant for a handler that reads or
+// writes configuration stored under the tenant it returns: when the recorded tenant of the
+// steward cannot be read (stewardOwnerTenant) it writes 500 INTERNAL_ERROR, whoever asks.
+func (s *Server) authorizeStewardOfRecordedTenant(w http.ResponseWriter, r *http.Request, stewardID, route string) (string, bool) {
+	stewardTenant, known, err := s.stewardOwnerTenant(r.Context(), stewardID)
+	if err != nil {
+		s.writeStewardLookupError(w)
 		return "", false
 	}
-	return stewardTenant, true
+	if !known {
+		s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
+		return "", false
+	}
+	return s.authorizeStewardOfTenant(w, r, stewardID, stewardTenant, route)
+}
+
+func (s *Server) writeStewardLookupError(w http.ResponseWriter) {
+	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up steward", "INTERNAL_ERROR")
 }
 
 // authorizeStewardRead decides a by-ID read of a steward-keyed resource. It
@@ -923,7 +967,7 @@ func (s *Server) authorizeStewardReadTenant(w http.ResponseWriter, r *http.Reque
 	return stewardTenant, true
 }
 
-// authorizeStewardScopeLenient resolves stewardID's owning tenant the same way
+// authorizeStewardTenantLenient resolves stewardID's owning tenant the same way
 // handleUpdateStewardConfig does — falling back to the caller's own tenant (never
 // denying outright) when the steward is not known anywhere, since config endpoints
 // keyed by steward ID can legitimately be queried before a steward first
@@ -940,18 +984,20 @@ func (s *Server) authorizeStewardReadTenant(w http.ResponseWriter, r *http.Reque
 // absent from GetStewardInfo, and without the fallback it would resolve to the
 // caller's own tenant and self-authorize. The durable store answers nothing for a
 // genuinely unregistered steward, so the intended leniency is preserved.
-func (s *Server) authorizeStewardScopeLenient(w http.ResponseWriter, r *http.Request, stewardID, route string) bool {
-	_, ok := s.authorizeStewardTenantLenient(w, r, stewardID, route)
-	return ok
-}
-
-// authorizeStewardTenantLenient is authorizeStewardScopeLenient returning the
-// tenant it authorized — the tenant the steward's config is stored under. A
-// steward known nowhere resolves to the caller's own tenant (the root tenant for a
+//
+// When the recorded tenant of the steward cannot be read, the answer is 500 INTERNAL_ERROR,
+// whoever asks, also when this node has an entry for the steward.
+//
+// It returns the tenant it authorized — the tenant the steward's config is stored under.
+// A steward known nowhere resolves to the caller's own tenant (the root tenant for a
 // root caller, Issue #4665); a caller with no tenant at all is refused rather than
 // given a substitute tenant (Issue #4543).
 func (s *Server) authorizeStewardTenantLenient(w http.ResponseWriter, r *http.Request, stewardID, route string) (string, bool) {
-	tenantID, known := s.stewardOwnerTenant(r.Context(), stewardID)
+	tenantID, known, err := s.stewardOwnerTenant(r.Context(), stewardID)
+	if err != nil {
+		s.writeStewardLookupError(w)
+		return "", false
+	}
 	if !known {
 		own, ok := callerOwnTenant(r.Context())
 		if !ok {
@@ -960,28 +1006,43 @@ func (s *Server) authorizeStewardTenantLenient(w http.ResponseWriter, r *http.Re
 		}
 		tenantID = own
 	}
-
-	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if access := s.tenantAccessForScope(r.Context(), scope, tenantID, route); access != tenantAuthAllowed {
-		if !s.writeTenantCrossingIfNeeded(w, access, tenantID) {
-			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-		}
-		return "", false
-	}
-	return tenantID, true
+	return s.authorizeStewardOfTenant(w, r, stewardID, tenantID, route)
 }
 
 // stewardOwnerTenant is the tenant that owns stewardID, from the live registry
-// first and the durable store second (see authorizeStewardScopeLenient for why
-// both). ok is false for a steward known to neither.
-func (s *Server) stewardOwnerTenant(ctx context.Context, stewardID string) (string, bool) {
-	if info, ok := s.controllerService.GetStewardInfo(stewardID); ok && info.TenantID != "" {
-		return info.TenantID, true
+// first and the durable store second (see authorizeStewardTenantLenient for why
+// both). known is false for a steward known to neither. When the recorded tenant cannot be
+// read it returns an error, which was logged where it was read, and no tenant: the entry of
+// this node can name a tenant that the steward has left through another node.
+func (s *Server) stewardOwnerTenant(ctx context.Context, stewardID string) (tenantID string, known bool, err error) {
+	tenantID, known, err = s.controllerService.TenantForDeviceChecked(ctx, stewardID)
+	if err != nil {
+		return "", false, err
 	}
-	if rec := s.durableStewardRecord(ctx, stewardID); rec != nil && rec.TenantID != "" {
-		return rec.TenantID, true
+	if known && tenantID != "" {
+		return tenantID, true, nil
 	}
-	return "", false
+	rec, err := s.readStewardRecord(ctx, stewardID)
+	if err != nil || rec == nil || rec.TenantID == "" {
+		return "", false, err
+	}
+	return rec.TenantID, true, nil
+}
+
+// requireConfigOfTenant writes an error and returns false when a configuration was resolved
+// for another tenant than authorized, the one the caller's access was decided for. The
+// tenant is read twice, first by the access check and then by the configuration service.
+// The two differ when the steward was moved or registered in between.
+func (s *Server) requireConfigOfTenant(w http.ResponseWriter, stewardID, authorized, resolved string) bool {
+	if resolved == authorized {
+		return true
+	}
+	s.logger.Warn("Configuration withheld: it was resolved for another tenant than the access check",
+		"steward_id", logging.SanitizeLogValue(stewardID),
+		"authorized_tenant", logging.SanitizeLogValue(authorized),
+		"resolved_tenant", logging.SanitizeLogValue(resolved))
+	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve configuration", "INTERNAL_ERROR")
+	return false
 }
 
 // handleGetStewardConfig handles GET /api/v1/stewards/{id}/config
@@ -996,7 +1057,8 @@ func (s *Server) handleGetStewardConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if !s.authorizeStewardScopeLenient(w, r, stewardID, "GET /api/v1/stewards/{id}/config") {
+	tenantID, ok := s.authorizeStewardTenantLenient(w, r, stewardID, "GET /api/v1/stewards/{id}/config")
+	if !ok {
 		return
 	}
 
@@ -1011,12 +1073,12 @@ func (s *Server) handleGetStewardConfig(w http.ResponseWriter, r *http.Request) 
 
 	// Call gRPC service. Threading r.Context() (not context.Background()) lets
 	// GetConfiguration's own cross-tenant guard (Issue #1572) see the caller's
-	// tenant — defense-in-depth alongside authorizeStewardScopeLenient above,
+	// tenant — defense-in-depth alongside authorizeStewardTenantLenient above,
 	// and load-bearing for any future caller of this service method that does
 	// not go through that handler-level check (Issue #4346).
-	configResp, err := s.configService.GetConfiguration(r.Context(), req)
+	configResp, resolvedTenant, err := s.configService.GetConfigurationWithTenant(r.Context(), req)
 	if err != nil {
-		s.logger.Error("Failed to get steward configuration", "steward_id", stewardIDForLog, "error", err)
+		s.logger.Error("Failed to get steward configuration", "steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to get configuration", "INTERNAL_ERROR")
 		return
 	}
@@ -1024,6 +1086,9 @@ func (s *Server) handleGetStewardConfig(w http.ResponseWriter, r *http.Request) 
 	// Check response status
 	if configResp.Status.Code != 0 {
 		s.writeErrorResponse(w, http.StatusBadRequest, configResp.Status.Message, "CONFIG_ERROR")
+		return
+	}
+	if !s.requireConfigOfTenant(w, stewardID, tenantID, resolvedTenant) {
 		return
 	}
 
@@ -1183,6 +1248,7 @@ func (s *Server) decodeStewardConfigBody(w http.ResponseWriter, r *http.Request,
 			s.writeErrorResponse(w, http.StatusBadRequest, "Invalid YAML body", "INVALID_YAML")
 			return config, false
 		}
+		s.noteRetiredKeys(bodyBytes, yaml.Unmarshal, stewardIDForLog)
 		s.logger.Info("Received configuration in YAML format", "steward_id", stewardIDForLog, "resources", len(config.Resources))
 		return config, true
 	}
@@ -1192,8 +1258,37 @@ func (s *Server) decodeStewardConfigBody(w http.ResponseWriter, r *http.Request,
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_YAML")
 		return config, false
 	}
+	s.noteRetiredKeys(bodyBytes, json.Unmarshal, stewardIDForLog)
 	s.logger.Info("Received configuration in JSON format", "steward_id", stewardIDForLog, "resources", len(config.Resources))
 	return config, true
+}
+
+// uploadedSettings is the part of an uploaded configuration that can hold a
+// retired key.
+type uploadedSettings struct {
+	Steward map[string]any `yaml:"steward" json:"steward"`
+}
+
+// noteRetiredKeys logs the retired keys of an uploaded configuration document.
+// The typed decode has already left them out of what is stored. The document
+// has been decoded once, so a failure here only means there is nothing to note.
+func (s *Server) noteRetiredKeys(doc []byte, unmarshal func([]byte, any) error, stewardIDForLog string) {
+	var uploaded uploadedSettings
+	if unmarshal(doc, &uploaded) == nil {
+		s.logRetiredKeys(uploaded, stewardIDForLog)
+	}
+}
+
+// logRetiredKeys writes one line for each retired key of uploaded, without its
+// value.
+func (s *Server) logRetiredKeys(uploaded uploadedSettings, targetForLog string) {
+	for _, key := range stewardtypes.RetiredKeys() {
+		if _, ok := uploaded.Steward[key.Name]; ok {
+			s.logger.Info("Uploaded configuration has a retired setting; it is not stored",
+				"key", key.String(),
+				"target", targetForLog)
+		}
+	}
 }
 
 // validateConfigResourceNames validates resource names at the handler boundary
@@ -1529,9 +1624,38 @@ func (s *Server) backfillForDecommission(w http.ResponseWriter, r *http.Request,
 	return true
 }
 
+// loadStewardForDecommission loads the durable record of the steward to decommission
+// and checks that the caller may act on its tenant. For a steward that has only a
+// registry entry on this node it writes the record and returns a nil one. On false the
+// response has been written.
+func (s *Server) loadStewardForDecommission(w http.ResponseWriter, r *http.Request, stewardID string) (*business.StewardRecord, bool) {
+	record, err := s.stewardStore.GetSteward(r.Context(), stewardID)
+	if err != nil {
+		if !errors.Is(err, business.ErrStewardNotFound) {
+			s.logger.Error("decommission failed: store lookup error",
+				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
+			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up steward", "INTERNAL_ERROR")
+			return nil, false
+		}
+		return nil, s.backfillForDecommission(w, r, stewardID)
+	}
+	// Cross-tenant scope check using the durable record's TenantID as the authoritative
+	// source; a root caller subject to the ADR-025 boundary needs a crossing for a
+	// steward in a tenant below root (Issue #4665).
+	if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), record.TenantID, "DELETE /api/v1/stewards/{id}"); access != tenantAuthAllowed {
+		if !s.writeTenantCrossingIfNeeded(w, access, record.TenantID) {
+			// 404 instead of 403 to avoid existence disclosure across tenant boundaries.
+			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
+		}
+		return nil, false
+	}
+	return record, true
+}
+
 // handleDecommissionSteward handles DELETE /api/v1/stewards/{id}.
-// Tombstones the steward's durable record (status: deregistered), updates the in-memory
-// registry, and drops any active QUIC/gRPC session. The record is retained for audit.
+// Tombstones the steward's durable record (status: deregistered), ends its refresh
+// requests, updates the in-memory registry, and drops any active QUIC/gRPC session. The
+// record is retained for audit.
 // Requires an admin mTLS certificate (TierMTLSOnly gate). Issue #2408.
 func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
@@ -1558,56 +1682,23 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 
 	callerTenant := callerTenantFilter(r.Context())
 
-	record, err := s.stewardStore.GetSteward(r.Context(), stewardID)
-	if err != nil {
-		if !errors.Is(err, business.ErrStewardNotFound) {
-			s.logger.Error("decommission failed: store lookup error",
-				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up steward", "INTERNAL_ERROR")
-			return
-		}
-		if !s.backfillForDecommission(w, r, stewardID) {
-			return
-		}
-	} else {
-		// Cross-tenant scope check using the durable record's TenantID as the authoritative
-		// source; a root caller subject to the ADR-025 boundary needs a crossing for a
-		// steward in a tenant below root (Issue #4665).
-		if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), record.TenantID, "DELETE /api/v1/stewards/{id}"); access != tenantAuthAllowed {
-			if !s.writeTenantCrossingIfNeeded(w, access, record.TenantID) {
-				// 404 instead of 403 to avoid existence disclosure across tenant boundaries.
-				s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-			}
-			return
-		}
+	record, ok := s.loadStewardForDecommission(w, r, stewardID)
+	if !ok {
+		return
 	}
 
-	// Tombstone in durable storage — authoritative; must succeed before in-memory updates.
-	if err := s.stewardStore.DeregisterSteward(r.Context(), stewardID); err != nil {
+	if err := s.retireSteward(r.Context(), stewardID, record); err != nil {
 		s.logger.Error("decommission failed: store write error",
 			"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to decommission steward", "INTERNAL_ERROR")
 		return
 	}
-
-	// Update in-memory status — best-effort; durable storage already succeeded.
-	if err := s.controllerService.UpdateStewardStatus(stewardID, string(business.StewardStatusDeregistered)); err != nil {
-		s.logger.Warn("decommission: in-memory status update failed (non-fatal)",
-			"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
-	}
-
-	// Drop any active QUIC/gRPC connection.
-	s.mu.RLock()
-	reg := s.registry
-	s.mu.RUnlock()
-	if reg != nil {
-		reg.Unregister(stewardID)
-	}
+	s.endAgentRemoval(r.Context(), stewardID, removalEndedDecommission, principal.ID)
 
 	// Emit audit event.
 	auditTenantID := auditTenantOrSystem(callerTenant)
 	principalID := principal.ID
-	s.emitDecommissionAudit(r.Context(), auditTenantID, principalID, stewardID)
+	s.emitDecommissionAudit(r.Context(), auditTenantID, principalID, business.AuditUserTypeHuman, stewardID)
 
 	s.logger.Info("Steward decommissioned",
 		"steward_id", logging.SanitizeLogValue(stewardID),
@@ -1619,8 +1710,41 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+// retireSteward ends a steward's identity: it tombstones the durable record, ends the
+// device's refresh requests, updates the in-memory registry and drops the session this
+// node holds. Only the tombstone can fail; it is written first, so a retry is safe.
+// record is nil for a steward whose record was written just now.
+func (s *Server) retireSteward(ctx context.Context, stewardID string, record *business.StewardRecord) error {
+	// Tombstone in durable storage — authoritative; must succeed before in-memory updates.
+	if err := s.stewardStore.DeregisterSteward(ctx, stewardID); err != nil {
+		return err
+	}
+	s.releaseRetiredSteward(ctx, stewardID, record)
+	return nil
+}
+
+// releaseRetiredSteward is what follows the tombstone of retireSteward.
+func (s *Server) releaseRetiredSteward(ctx context.Context, stewardID string, record *business.StewardRecord) {
+	s.expireDeviceRefreshes(ctx, record)
+
+	// Update in-memory status — best-effort; durable storage already succeeded.
+	if err := s.controllerService.UpdateStewardStatus(stewardID, string(business.StewardStatusDeregistered)); err != nil {
+		s.logger.Warn("decommission: in-memory status update failed (non-fatal)",
+			"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
+	}
+
+	// Close the control channel this node holds, then drop its registry entry.
+	s.evictStewardStream(stewardID, "steward deregistered")
+	s.mu.RLock()
+	reg := s.registry
+	s.mu.RUnlock()
+	if reg != nil {
+		reg.Unregister(stewardID)
+	}
+}
+
 // emitDecommissionAudit records a steward-decommission audit event. No-op when auditManager is nil.
-func (s *Server) emitDecommissionAudit(ctx context.Context, tenantID, principalID, stewardID string) {
+func (s *Server) emitDecommissionAudit(ctx context.Context, tenantID, actorID string, actorType business.AuditUserType, stewardID string) {
 	if s.auditManager == nil {
 		return
 	}
@@ -1628,13 +1752,13 @@ func (s *Server) emitDecommissionAudit(ctx context.Context, tenantID, principalI
 		Tenant(tenantID).
 		Type(business.AuditEventSystemAccess).
 		Action("steward.decommissioned").
-		User(principalID, business.AuditUserTypeHuman).
+		User(actorID, actorType).
 		Resource("steward", stewardID, "").
 		Result(business.AuditResultSuccess).
 		Severity(business.AuditSeverityHigh)
 	if err := s.auditManager.RecordEvent(ctx, b); err != nil {
 		s.logger.Warn("Failed to emit decommission audit event",
-			"error", err, "steward_id", logging.SanitizeLogValue(stewardID))
+			"error", logging.SanitizeLogValue(err.Error()), "steward_id", logging.SanitizeLogValue(stewardID))
 	}
 }
 
@@ -2140,6 +2264,13 @@ func (s *Server) applyStewardMove(w http.ResponseWriter, r *http.Request, mv ste
 	// the tenant column. GetSteward above already confirmed the steward exists,
 	// so a guard-loss error here means a concurrent move already changed its
 	// tenant — a conflict, not a fresh not-found.
+	// The move ends an open agent removal; its audit event needs what it was.
+	before, readErr := s.stewardStore.GetSteward(r.Context(), mv.stewardID)
+	if readErr != nil {
+		s.logger.Warn("steward move: record not read before the move",
+			"steward_id", logging.SanitizeLogValue(mv.stewardID),
+			"error", logging.SanitizeLogValue(readErr.Error()))
+	}
 	if err := s.stewardStore.UpdateStewardTenant(r.Context(), mv.stewardID, mv.oldTenantID, mv.newTenantID); err != nil {
 		if err == business.ErrStewardNotFound {
 			s.logger.Info("steward move lost the compare-and-swap: tenant changed concurrently",
@@ -2158,6 +2289,10 @@ func (s *Server) applyStewardMove(w http.ResponseWriter, r *http.Request, mv ste
 		)
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to update steward tenant", "INTERNAL_ERROR")
 		return false
+	}
+
+	if before != nil && before.TenantID == mv.oldTenantID {
+		s.auditRemovalEndedByStore(r.Context(), before, agentremoval.Person(mv.principal.ID))
 	}
 
 	// Update the live in-memory registry and the durable device_tenant mapping that
@@ -2274,6 +2409,10 @@ func (s *Server) handleGetEffectiveConfig(w http.ResponseWriter, r *http.Request
 			s.logger.Error("Failed to get effective configuration", "steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
 			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to retrieve effective configuration", "INTERNAL_ERROR")
 		}
+		return
+	}
+
+	if !s.requireConfigOfTenant(w, stewardID, tenantID, effectiveConfig.TenantID) {
 		return
 	}
 

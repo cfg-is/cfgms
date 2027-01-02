@@ -28,7 +28,9 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
+	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
 
 // newTestFleetStorage creates a real SQLite storage manager for controller service tests.
@@ -2332,9 +2334,9 @@ func TestListFleetStewards_CrossInstance(t *testing.T) {
 		"steward from peer node must be visible via ListFleetStewards without a restart")
 }
 
-// TestListFleetStewards_LiveStewardTakesPrecedence verifies that a steward
-// actively connected to this node is never overwritten by a possibly stale durable
-// read for the same ID. The live entry (in-memory registry) wins.
+// TestListFleetStewards_LiveStewardTakesPrecedence verifies that the entry of a
+// steward with a control connection to this node is not overwritten by a possibly
+// stale durable read for the same ID.
 func TestListFleetStewards_LiveStewardTakesPrecedence(t *testing.T) {
 	storage := newTestFleetStorage(t)
 	ctx := context.Background()
@@ -2357,6 +2359,7 @@ func TestListFleetStewards_LiveStewardTakesPrecedence(t *testing.T) {
 		Metrics:  make(map[string]string),
 	}
 	svc.mu.Unlock()
+	require.NoError(t, svc.ResetCapabilities(ctx, &registry.StewardConnection{StewardID: "dev-live", ConnectionID: "c1"}))
 
 	cluster := svc.ListFleetStewards(ctxkeys.WithSystem(ctx))
 	require.Len(t, cluster, 1)
@@ -2430,6 +2433,41 @@ func TestListFleetStewards_IncludesTags(t *testing.T) {
 	require.Len(t, cluster, 1)
 	assert.Equal(t, []string{"prod", "eu-west"}, cluster[0].Tags,
 		"controller-assigned tags must appear in the fleet-wide result")
+}
+
+// A tag entry that cannot be read leaves its own steward without tags; the other stewards
+// keep theirs, and the list is not faulted.
+func TestListFleetStewards_UnreadableTagEntryAffectsOnlyItsSteward(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestFleetStorage(t)
+	for _, id := range []string{"dev-ok", "dev-broken"} {
+		require.NoError(t, storage.Store(ctx, id, makeTestDNA(id, map[string]string{"os": "linux"}),
+			&fleetStorage.StoreOptions{TenantID: "tenant-a", Status: "active"}))
+		require.NoError(t, storage.SetDeviceTenant(ctx, id, "tenant-a"))
+	}
+	svc := NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+
+	path := filepath.Join(t.TempDir(), "tags.db")
+	tags, err := tagstore.NewFromDSN(path, logging.NewNoopLogger())
+	require.NoError(t, err)
+	require.NoError(t, tags.Initialize(ctx))
+	t.Cleanup(func() { _ = tags.Close() })
+	require.NoError(t, tags.Set(ctx, "dev-ok", []string{"prod"}))
+	require.NoError(t, tags.Set(ctx, "dev-broken", []string{"prod"}))
+	db, err := sqlitefile.Open(path)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `UPDATE steward_tags SET tags = '{' WHERE steward_id = 'dev-broken'`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	svc.SetTagStore(tags)
+
+	got := map[string][]string{}
+	for _, steward := range svc.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
+		got[steward.ID] = steward.Tags
+	}
+	require.Len(t, got, 2)
+	assert.Equal(t, []string{"prod"}, got["dev-ok"])
+	assert.Empty(t, got["dev-broken"])
 }
 
 // TestListFleetStewards_EmptyWhenNoStorageOrLiveStewards verifies that
@@ -2944,6 +2982,46 @@ func TestEnsureSteward_TamperedRecordKeepsStatus(t *testing.T) {
 		assert.Equal(t, "tampered", info.Status)
 		assert.Equal(t, business.StewardStatusTampered, durable())
 	})
+}
+
+// The first connect of a tampered steward is recorded, on a node that has its entry and on
+// one that has not. A later one is not: the restore check reads the last heartbeat.
+func TestEnsureSteward_TamperedFirstConnectIsRecorded(t *testing.T) {
+	ctx := context.Background()
+	for name, known := range map[string]bool{"absent entry": false, "existing entry": true} {
+		t.Run(name, func(t *testing.T) {
+			st := pkgtesting.SetupTestStorage(t).GetStewardStore()
+			require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+				ID: "dev-first", TenantID: "tenant-a", Status: business.StewardStatusTampered,
+			}))
+			newSvc := func() *ControllerService {
+				storage := newTestFleetStorage(t)
+				require.NoError(t, storage.SetDeviceTenant(ctx, "dev-first", "tenant-a"))
+				svc := NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+				svc.SetStewardStore(st)
+				return svc
+			}
+			record := func() *business.StewardRecord {
+				rec, err := st.GetSteward(ctx, "dev-first")
+				require.NoError(t, err)
+				return rec
+			}
+
+			svc := newSvc()
+			if known {
+				require.NoError(t, svc.RegisterSteward("dev-first", "tenant-a", "addr", "active"))
+			}
+			require.True(t, record().LastHeartbeatAt.IsZero())
+			svc.EnsureSteward("dev-first", "", "active")
+			first := record()
+			assert.False(t, first.LastHeartbeatAt.IsZero())
+			assert.Equal(t, business.StewardStatusTampered, first.Status)
+
+			// Another node, whose write limit does not hold the write back.
+			newSvc().EnsureSteward("dev-first", "", "active")
+			assert.Equal(t, first.LastHeartbeatAt, record().LastHeartbeatAt)
+		})
+	}
 }
 
 // TestListFleetStewards_NotLiveStewardCarriesDurableVersion proves the version

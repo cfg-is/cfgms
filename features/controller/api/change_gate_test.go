@@ -5,7 +5,6 @@ package api
 
 import (
 	"bufio"
-	"context"
 	"io"
 	"net"
 	"net/http"
@@ -17,6 +16,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/features/controller/changegate"
 )
 
 // gateAnswer is the answer to a request that was sent to a real HTTP server.
@@ -157,7 +158,14 @@ func TestPauseChanges_DoesNotWaitForTheBodyOfAStranger(t *testing.T) {
 		slowRequest(t, server, contentType)
 		<-arrived
 	}
-	require.Never(t, func() bool { return !srv.changes.drained() }, 500*time.Millisecond, 5*time.Millisecond)
+	require.Never(t, func() bool {
+		resume, err := srv.changes.Pause(t.Context(), 0)
+		if err != nil {
+			return true
+		}
+		resume()
+		return false
+	}, 500*time.Millisecond, 5*time.Millisecond, "neither request counts as a change in progress")
 	resume, err := srv.PauseChanges(t.Context())
 	require.NoError(t, err)
 	resume()
@@ -188,71 +196,6 @@ func TestPauseChanges_RefusalAfterALateBodyArrives(t *testing.T) {
 	assert.Contains(t, string(body), "CHANGES_PAUSED")
 }
 
-// The pause begins once the changes in progress have been answered. When one takes longer,
-// there is no pause.
-func TestChangeGate_WaitsForChangesInProgress(t *testing.T) {
-	var gate changeGate
-	leave, _ := gate.enter()
-	require.NotNil(t, leave)
-
-	resume, err := gate.pause(t.Context(), 50*time.Millisecond)
-	require.ErrorIs(t, err, ErrChangesInProgress)
-	require.Nil(t, resume)
-	other, _ := gate.enter()
-	require.NotNil(t, other, "the gate is open again")
-	other()
-
-	time.AfterFunc(100*time.Millisecond, leave)
-	start := time.Now()
-	resume, err = gate.pause(t.Context(), time.Minute)
-	require.NoError(t, err)
-	assert.GreaterOrEqual(t, time.Since(start), 90*time.Millisecond)
-	refused, reopened := gate.enter()
-	require.Nil(t, refused)
-	resume()
-	resume() // may be called again
-	<-reopened
-	leave, _ = gate.enter()
-	require.NotNil(t, leave)
-	leave()
-}
-
-// A change that has been in progress for long, as the start of a fan-out can be, does not
-// close the gate for the other requests at all.
-func TestChangeGate_LongChangePutsThePauseOff(t *testing.T) {
-	var gate changeGate
-	leave, _ := gate.enter()
-	require.NotNil(t, leave)
-	for since := range gate.running {
-		*since = since.Add(-changeInProgressLimit)
-	}
-	start := time.Now()
-	_, err := gate.pause(t.Context(), time.Minute)
-	require.ErrorIs(t, err, ErrChangesInProgress)
-	assert.Less(t, time.Since(start), 10*time.Second, "at once")
-	leave()
-	leave() // may be called again
-	resume, err := gate.pause(t.Context(), time.Second)
-	require.NoError(t, err)
-	resume()
-}
-
-func TestChangeGate_EndedContextPausesNothing(t *testing.T) {
-	var gate changeGate
-	leave, _ := gate.enter()
-	ctx, cancel := context.WithCancel(t.Context())
-	time.AfterFunc(50*time.Millisecond, cancel)
-	_, err := gate.pause(ctx, time.Minute)
-	require.ErrorIs(t, err, context.Canceled)
-	leave()
-
-	resume, err := gate.pause(t.Context(), time.Second)
-	require.NoError(t, err)
-	_, err = gate.pause(ctx, time.Second) // while another pause holds
-	require.ErrorIs(t, err, context.Canceled)
-	resume()
-}
-
 // A read in a session writes only while the session is checked, so one that goes on for
 // long, a download or a websocket, does not keep a pause from beginning.
 func TestPauseChanges_DoesNotWaitForALongReadInASession(t *testing.T) {
@@ -274,7 +217,7 @@ func TestPauseChanges_DoesNotWaitForALongReadInASession(t *testing.T) {
 	start := time.Now()
 	resume, err := srv.PauseChanges(t.Context())
 	require.NoError(t, err)
-	assert.Less(t, time.Since(start), changeInProgressLimit)
+	assert.Less(t, time.Since(start), changegate.InProgressLimit)
 	resume()
 	close(done)
 	<-ended

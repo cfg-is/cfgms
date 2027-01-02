@@ -64,6 +64,7 @@ var (
 	_ interfaces.RoutingStoreCreator         = (*DatabaseProvider)(nil)
 	_ interfaces.ScriptRunStoreCreator       = (*DatabaseProvider)(nil)
 	_ interfaces.RolloutStoreCreator         = (*DatabaseProvider)(nil)
+	_ interfaces.StewardTagStoreCreator      = (*DatabaseProvider)(nil)
 	_ interfaces.UpgradeStoreCreator         = (*DatabaseProvider)(nil)
 	_ interfaces.BatchJobStoreCreator        = (*DatabaseProvider)(nil)
 	_ interfaces.LogStoreCreator             = (*DatabaseProvider)(nil)
@@ -403,6 +404,22 @@ func (p *DatabaseProvider) CreateScriptRunStore(config map[string]interface{}) (
 	store, err := NewDatabaseScriptRunStore(db, config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create database script run store: %w", err)
+	}
+	return store, nil
+}
+
+// CreateStewardTagStore creates the PostgreSQL-backed StewardTagStore shared by every
+// controller node (Issue #7477). Implements interfaces.StewardTagStoreCreator.
+//
+//duplication:justified pkg/storage/providers/database/plugin.go -- same sharedPool-then-construct shape as CreateScriptRunStore and the other Create*Store methods; each returns a different store type
+func (p *DatabaseProvider) CreateStewardTagStore(config map[string]interface{}) (business.StewardTagStore, error) {
+	db, err := p.sharedPool(config)
+	if err != nil {
+		return nil, fmt.Errorf("invalid database configuration: %w", err)
+	}
+	store, err := NewDatabaseStewardTagStore(db, config)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create database steward tag store: %w", err)
 	}
 	return store, nil
 }

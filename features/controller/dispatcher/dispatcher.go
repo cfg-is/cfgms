@@ -1912,10 +1912,13 @@ func (d *Dispatcher) sendIfHeld(ctx context.Context, signed *controlplaneTypes.S
 	return nil
 }
 
-// sendStamp identifies what one send attempt recorded on its run job. It is zero
-// when the attempt recorded nothing. at is set when the attempt set the send
-// stamp; withheldCommand when it recorded its command as one sent without the
-// script's declared cfg API access.
+// sendStamp identifies the run job of one send attempt and what the attempt
+// recorded on it. runID and jobID name that job when the dispatcher has a run
+// sink and the execution's metadata carries workflow_run_id and job_id, whether
+// or not the attempt recorded anything; otherwise they are empty. at is set
+// when the attempt set the send stamp; withheldCommand when it recorded its
+// command as one sent without the script's declared cfg API access. The attempt
+// recorded nothing when both are empty.
 type sendStamp struct {
 	runID, jobID    string
 	at              time.Time
@@ -2158,7 +2161,7 @@ func (d *Dispatcher) handleCompletionEvent(ctx context.Context, event *controlpl
 	commandFailed := event.Type == controlplaneTypes.EventCommandFailed
 
 	deviceID, executionID, ok := d.completionIdentity(event)
-	if !ok {
+	if !ok || d.answersUnqueuedRemoval(event, deviceID, executionID) {
 		return nil
 	}
 
@@ -2343,6 +2346,16 @@ func (d *Dispatcher) completionIdentity(event *controlplaneTypes.Event) (deviceI
 		return "", "", false
 	}
 	return deviceID, executionID, true
+}
+
+// answersUnqueuedRemoval reports whether event names steward.remove as the command it
+// answers and no active queue entry is for that command, as when it never went through the queue: the removal service sends it and records it.
+func (d *Dispatcher) answersUnqueuedRemoval(event *controlplaneTypes.Event, deviceID, executionID string) bool {
+	if verb, _ := event.Details["verb"].(string); verb != "steward.remove" {
+		return false
+	}
+	active, err := d.queue.ActiveEntryState(deviceID, executionID)
+	return err == nil && active == ""
 }
 
 // completionState decides the completion state. A command_failed event is always

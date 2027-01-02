@@ -51,9 +51,7 @@ func (s *stewardEventTestStream) RecvMsg(interface{}) error                     
 
 func stewardEventPeerContext(t *testing.T, cn string) context.Context {
 	t.Helper()
-	ca, err := cfgcert.NewCA(&cfgcert.CAConfig{Organization: "CFGMS Steward Event Test", Country: "US", ValidityDays: 1, KeySize: 2048})
-	require.NoError(t, err)
-	require.NoError(t, ca.Initialize(nil))
+	ca := newWiringTestCA(t)
 	cert, err := ca.GenerateClientCertificate(&cfgcert.ClientCertConfig{CommonName: cn, ValidityDays: 1, KeySize: 2048})
 	require.NoError(t, err)
 	block, _ := pem.Decode(cert.CertificatePEM)
@@ -84,8 +82,8 @@ func stewardEventTestConfig(dir string) *config.Config {
 // store of the storage provider, and that an entry survives a restart.
 func TestNew_WiresOneLogStore(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	srv, err := New(stewardEventTestConfig(dir), logging.NewNoopLogger())
+	cfg := stewardEventTestConfig(t.TempDir())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 
 	store := srv.GetAPIServer().GetStewardLogStore()
@@ -105,7 +103,7 @@ func TestNew_WiresOneLogStore(t *testing.T) {
 	}))
 	require.NoError(t, srv.Stop())
 
-	srv, err = New(stewardEventTestConfig(dir), logging.NewNoopLogger())
+	srv, err = New(cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Stop() })
 	entries, err := srv.GetAPIServer().GetStewardLogStore().Query(t.Context(), timeseries.LogQuery{StewardID: stewardID, Limit: 10})

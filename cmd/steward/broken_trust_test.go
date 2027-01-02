@@ -689,3 +689,26 @@ func TestBrokenTrust_NotReachableFromControllerMessages(t *testing.T) {
 		}))
 	}
 }
+
+// The registration token is dropped only when a latch holds the host: after a
+// lifted refusal of a pull nothing was tampered with, as after a process start.
+func TestAfterConnected_TokenIsDroppedOnlyWithALatch(t *testing.T) {
+	for name, tc := range map[string]struct {
+		relatch, rekey, latched bool
+		err                     error
+		again                   bool
+		next                    string
+	}{
+		"shutdown":          {},
+		"error":             {relatch: true, err: errors.New("failed")},
+		"locked":            {relatch: true, latched: true, again: true},
+		"refusal lifted":    {relatch: true, again: true, next: "token"},
+		"device key broken": {rekey: true, again: true, next: "token"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			again, next := afterConnected(tc.relatch, tc.rekey, tc.latched, tc.err, "token")
+			assert.Equal(t, tc.again, again)
+			assert.Equal(t, tc.next, next)
+		})
+	}
+}

@@ -74,11 +74,10 @@ func newRunSigFixture(t *testing.T) *runSigFixture {
 	require.NoError(t, srv.persistAccount(context.Background(), acct, "test"))
 	srv.cacheAccount(acct)
 
-	operator, err := srv.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "run-sig-operator", ValidityDays: 1, KeySize: 2048, ClientID: "run-sig-operator",
+	operator := issueTestOperatorCert(t, srv.certManager, &cert.ClientCertConfig{
+		CommonName: "run-sig-operator", ValidityDays: 1, ClientID: "run-sig-operator",
 		TemplateModifier: boundSigningMarker(f.tech.ID),
 	})
-	require.NoError(t, err)
 	signer, err := configsignature.NewSigner(&configsignature.SignerConfig{
 		PrivateKeyPEM: operator.PrivateKeyPEM, CertificatePEM: operator.CertificatePEM,
 	})
@@ -359,6 +358,7 @@ func TestSignedRunExemptForRequest(t *testing.T) {
 // Every signed-run route names a registered route once the workflow routes exist,
 // and a stale one is reported.
 func TestValidateSignedRunRoutes(t *testing.T) {
+	requireSequential(t)
 	srv := setupTestServer(t)
 	assert.Error(t, srv.validateSignedRunRoutes(), "the workflow routes are not registered yet")
 	srv.SetWorkflowHandler(NewWorkflowHandler(nil, nil, nil, logging.NewNoopLogger()))
@@ -380,10 +380,9 @@ func TestRunSignature_Refused(t *testing.T) {
 		code   string
 	}{
 		"another person's certificate": {func(t *testing.T, f *runSigFixture) (*Principal, string, *RunSignatureRequest) {
-			other, err := f.srv.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-				CommonName: "other", ValidityDays: 1, KeySize: 2048, ClientID: "other", TemplateModifier: boundSigningMarker("someone-else"),
+			other := issueTestOperatorCert(t, f.srv.certManager, &cert.ClientCertConfig{
+				CommonName: "other", ValidityDays: 1, ClientID: "other", TemplateModifier: boundSigningMarker("someone-else"),
 			})
-			require.NoError(t, err)
 			signer, err := configsignature.NewSigner(&configsignature.SignerConfig{PrivateKeyPEM: other.PrivateKeyPEM, CertificatePEM: other.CertificatePEM})
 			require.NoError(t, err)
 			env := f.envelope(f.signedContent(t, "1.0.0", "eu"))
@@ -682,6 +681,10 @@ func TestRunSignature_SignedTargetsHeldToTheTenantBound(t *testing.T) {
 			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 			assert.Equal(t, errCodeBlastRadiusExceeded, rwCode(t, rec))
 			f.assertNothingStarted(t)
+			entries := auditEntriesByAction(t, f.srv, "operator_payload.dispatch")
+			require.Len(t, entries, 1)
+			requireKeyedPayloadDigest(t, f.srv, entries[0], f.signedContent(t, "1.0.0", "eu"))
+			assert.NotContains(t, entries[0].Details, "payload_bytes", "left out for a library run")
 			_, err := f.cs.GetConfig(context.Background(), runSignatureNonceKey(req.Nonce))
 			assert.ErrorIs(t, err, cfgconfig.ErrConfigNotFound, "the refused signature's nonce is not claimed")
 
@@ -1036,6 +1039,10 @@ func TestRunSignature_EnvelopeRefusalsMore(t *testing.T) {
 		rec := f.envelopeAs(t, f.signerPrincipal(), OperatorPayloadSignBeginRequest{Selector: "all", LibraryRun: lr})
 		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 		assert.Equal(t, "BLAST_RADIUS_EXCEEDED", errCode(t, rec.Body.Bytes()))
+		entries := auditEntriesByAction(t, f.srv, "operator_payload.dispatch")
+		require.Len(t, entries, 1)
+		requireKeyedPayloadDigest(t, f.srv, entries[0], f.signedContent(t, "1.0.0", "eu"))
+		assert.NotContains(t, entries[0].Details, "payload_bytes", "left out for a library run")
 	})
 	for name, tc := range map[string]struct{ selector, code string }{
 		"a device of another tenant": {"id:" + rwOtherDev, "NO_TARGETS_MATCHED"},
@@ -1114,6 +1121,23 @@ func TestRunSignature_LibraryRunNeedsTheExecuteAssurance(t *testing.T) {
 	rec := doSignBegin(t, f.srv, &weak, "sess-run-sig-weak", bytes.NewReader(b))
 	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
 	assert.Contains(t, rec.Body.String(), "step_up_required")
+}
+
+// A library-run envelope for a selector on DNA leaves out a steward whose stored DNA cannot
+// be read, and the response reports it: the person signs for the named targets only.
+func TestRunSignature_EnvelopeReportsStewardWithUnreadDNA(t *testing.T) {
+	const unread = "rw-dev-child-unread"
+	f := newRunSigFixture(t)
+	f.srv.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: []fleet.StewardData{
+		{ID: rwChildDev, TenantID: rwChildTenant, Status: "online", LastHeartbeat: time.Now(),
+			DNAAttributes: map[string]string{"os": "linux"}},
+		{ID: unread, TenantID: rwChildTenant, Status: "online", LastHeartbeat: time.Now(), DNAUnread: true},
+	}})
+	rec := f.envelopeAsIn(t, f.signerPrincipal(), "?tenant="+rwChildTenant, OperatorPayloadSignBeginRequest{Selector: "os:linux",
+		LibraryRun: &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}})
+	assert.Equal(t, []string{rwChildDev}, envelopeOf(t, rec).Targets)
+	assert.JSONEq(t, `{"count":1,"reason":"dna_unreadable","steward_ids":["`+unread+`"]}`,
+		rec.Header().Get(stewardsUndecidedHeader))
 }
 
 // A library-run envelope never names a deregistered or revoked steward of the run

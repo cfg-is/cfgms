@@ -41,17 +41,17 @@ import (
 // supplies one) and is required by the list endpoint for any tenant-scoped caller.
 func setupCertTestServer(t *testing.T) (*Server, *cert.Manager) {
 	t.Helper()
-	setTestSecretsEnv(t)
 	certMgr := newTestCertManager(t)
-	return newCertTestServer(t, pkgtesting.SetupTestStorage(t), certMgr), certMgr
+	return newCertTestServer(t, pkgtesting.SetupTestStorage(t), certMgr, t.TempDir()), certMgr
 }
 
 // newCertTestServer builds the server of setupCertTestServer on the given storage and
-// certificate manager. Servers built in one test share the secret store setTestSecretsEnv
-// names, as the nodes of a cluster do.
-func newCertTestServer(t *testing.T, storageManager *storageinterfaces.StorageManager, certMgr *cert.Manager) *Server {
+// certificate manager. Servers given the same dataDir share one secret store, as the
+// nodes of a cluster do.
+func newCertTestServer(t *testing.T, storageManager *storageinterfaces.StorageManager, certMgr *cert.Manager, dataDir string) *Server {
 	t.Helper()
 	cfg := config.DefaultConfig()
+	cfg.DataDir = dataDir
 	cfg.Certificate.EnableCertManagement = false
 
 	logger := logging.NewNoopLogger()
@@ -107,13 +107,12 @@ func TestHandleListCertificates_ReturnsRealData(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"certificate:list"})
 
-	_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-test-01",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-test-01",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	req := httptest.NewRequest("GET", "/api/v1/certificates", nil)
 	req.Header.Set("X-API-Key", apiKey)
@@ -185,21 +184,19 @@ func TestHandleListCertificates_WithStewardFilter_ReturnsStewardCert(t *testing.
 	server, certMgr := setupCertTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"certificate:list"})
 
-	_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-alpha",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-alpha",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
-	_, err = certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-beta",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-beta",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	req := httptest.NewRequest("GET", "/api/v1/certificates?steward_id=steward-alpha", nil)
 	req.Header.Set("X-API-Key", apiKey)
@@ -246,13 +243,12 @@ func TestHandleListCertificates_MultipleCerts_AllReturned(t *testing.T) {
 
 	stewards := []string{"steward-one", "steward-two", "steward-three"}
 	for _, id := range stewards {
-		_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+		issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 			CommonName:   id,
 			Organization: "Test CFGMS",
 			ClientID:     id,
 			ValidityDays: 365,
 		})
-		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest("GET", "/api/v1/certificates", nil)
@@ -307,9 +303,7 @@ func setupCertTestServerWithStewardStore(t *testing.T) (*Server, *cert.Manager, 
 // fault by corrupting an on-disk steward record instead of substituting a fake store.
 func setupCertTestServerWithStewardStoreRoot(t *testing.T) (*Server, *cert.Manager, business.StewardStore, string) {
 	t.Helper()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 
 	logger := logging.NewNoopLogger()
@@ -402,21 +396,19 @@ func TestHandleListCertificates_TenantScope_ExcludesSiblingTenant(t *testing.T) 
 	}))
 
 	// Issue mTLS client certs for both stewards.
-	_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client1",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client1",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
-	_, err = certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client2",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client2",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	// Caller scoped to client-1.
 	apiKey := NewEphemeralTestKey(t, server, []string{"certificate:list"}, "client-1", 5*time.Minute)
@@ -465,13 +457,12 @@ func TestHandleListCertificates_StewardFilter_TenantScope_ExcludesSiblingTenantB
 
 	// Issued the way the provisioning service does it: common name diverges from
 	// the steward ID recorded as ClientID.
-	_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client2.example.com",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client2",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	apiKey := NewEphemeralTestKey(t, server, []string{"certificate:list"}, "client-1", 5*time.Minute)
 	req := httptest.NewRequest("GET", "/api/v1/certificates?steward_id=steward-client2.example.com", nil)
@@ -508,13 +499,12 @@ func TestHandleListCertificates_StewardFilter_TenantScope_IncludesOwnTenantByCom
 		Arch:     "amd64",
 	}))
 
-	_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client1.example.com",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client1",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	apiKey := NewEphemeralTestKey(t, server, []string{"certificate:list"}, "client-1", 5*time.Minute)
 	req := httptest.NewRequest("GET", "/api/v1/certificates?steward_id=steward-client1.example.com", nil)
@@ -543,13 +533,12 @@ func TestHandleListCertificates_StewardFilter_TenantScope_DivergentCNNotOwnerLab
 	server, certMgr := setupCertTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"certificate:list"})
 
-	_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-gamma.example.com",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-gamma",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	req := httptest.NewRequest("GET", "/api/v1/certificates?steward_id=steward-gamma.example.com", nil)
 	req.Header.Set("X-API-Key", apiKey)
@@ -583,13 +572,12 @@ func TestHandleListCertificates_TenantScope_InternalCertVisibleToAll(t *testing.
 		Platform: "linux",
 		Arch:     "amd64",
 	}))
-	_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-other",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-other",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	// Caller scoped to client-1 (different from other-tenant).
 	apiKey := NewEphemeralTestKey(t, server, []string{"certificate:list"}, "client-1", 5*time.Minute)
@@ -627,13 +615,12 @@ func TestHandleListCertificates_TenantScope_StewardNotInStore_CertKept(t *testin
 	server, certMgr, _ := setupCertTestServerWithStewardStore(t)
 
 	// Issue a cert for a steward that is NOT registered in the stewardStore.
-	_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "unregistered-steward",
 		Organization: "Test CFGMS",
 		ClientID:     "unregistered-steward",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	apiKey := NewEphemeralTestKey(t, server, []string{"certificate:list"}, "client-1", 5*time.Minute)
 	req := httptest.NewRequest("GET", "/api/v1/certificates", nil)
@@ -663,24 +650,22 @@ func TestHandleListCertificates_TenantScope_StewardNotInStore_CertKept(t *testin
 func TestHandleListCertificates_TenantScope_StewardNotInStore_VisibleToUnscopedAdmin(t *testing.T) {
 	server, certMgr, _ := setupCertTestServerWithStewardStore(t)
 
-	_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "unregistered-steward",
 		Organization: "Test CFGMS",
 		ClientID:     "unregistered-steward",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
-	adminCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	adminCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       "operator-admin",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(adminCert.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 
 	req := httptest.NewRequest("GET", "/api/v1/certificates", nil)
 	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{x509Cert}}
@@ -727,13 +712,12 @@ func TestHandleListCertificates_TenantScope_StoreFault_Returns500(t *testing.T) 
 	}))
 
 	for _, id := range []string{"steward-client1", "steward-client2"} {
-		_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+		issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 			CommonName:   id,
 			Organization: "Test CFGMS",
 			ClientID:     id,
 			ValidityDays: 365,
 		})
-		require.NoError(t, err)
 	}
 
 	// Corrupt the durable record for steward-client2 so GetSteward returns an
@@ -791,13 +775,12 @@ func TestHandleListCertificates_TenantScope_NilStewardStore_Returns503(t *testin
 		Arch:     "amd64",
 	}))
 	for _, id := range []string{"steward-client1", "steward-client2"} {
-		_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+		issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 			CommonName:   id,
 			Organization: "Test CFGMS",
 			ClientID:     id,
 			ValidityDays: 365,
 		})
-		require.NoError(t, err)
 	}
 
 	// Reproduce the unwired composition: no steward store on the server.
@@ -830,13 +813,12 @@ func TestHandleListCertificates_TenantScope_NilStewardStore_Returns503(t *testin
 func TestHandleListCertificates_TenantScope_NilStewardStore_UnscopedAdminStillListed(t *testing.T) {
 	server, certMgr, _ := setupCertTestServerWithStewardStore(t)
 
-	_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client1",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client1",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	server.SetStewardStore(nil)
 
@@ -868,7 +850,6 @@ func TestHandleListCertificates_TenantScope_NilStewardStore_UnscopedAdminStillLi
 // signing rotation service for rotate-endpoint tests.
 func setupRotationTestServer(t *testing.T) (*Server, *cert.Manager, *service.SigningRotationService) {
 	t.Helper()
-	setTestSecretsEnv(t)
 	certMgr := newTestCertManager(t)
 	ensureSharedSigningCertificate(t, certMgr)
 	server, rotationSvc, _ := setupRotationTestServerWith(t, certMgr)
@@ -880,7 +861,7 @@ func setupRotationTestServer(t *testing.T) (*Server, *cert.Manager, *service.Sig
 func setupRotationTestServerWith(t *testing.T, certMgr *cert.Manager) (*Server, *service.SigningRotationService, *audit.Manager) {
 	t.Helper()
 
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 
 	logger := logging.NewNoopLogger()
@@ -957,8 +938,7 @@ func TestHandleRotateSigningCertRequiresAdminCert(t *testing.T) {
 
 	t.Run("nil_rbac_non_admin_principal_rejected", func(t *testing.T) {
 		// Build a server with rbacService == nil to verify authorization fails closed.
-		setTestSecretsEnv(t)
-		cfg := config.DefaultConfig()
+		cfg := testConfig(t)
 		cfg.Certificate.EnableCertManagement = false
 		logger := logging.NewNoopLogger()
 		storageManager := pkgtesting.SetupTestStorage(t)
@@ -999,17 +979,16 @@ func TestHandleRotateSigningCertRequiresAdminCert(t *testing.T) {
 func TestHandleRotateSigningCert_AdminSuccess(t *testing.T) {
 	server, certMgr, _ := setupRotationTestServer(t)
 
-	issuedCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issuedCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       "operator-admin",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 
 	x509Cert, err := cert.ParseCertificateFromPEM(issuedCert.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/signing/rotate", nil)
 	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{x509Cert}}
@@ -1037,16 +1016,15 @@ func TestHandleRotateSigningCert_AdminSuccess(t *testing.T) {
 func TestHandleRotateSigningCert_ZeroOverlapPreserved(t *testing.T) {
 	server, certMgr, _ := setupRotationTestServer(t)
 
-	issuedCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issuedCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       "operator-admin",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(issuedCert.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/signing/rotate",
 		strings.NewReader(`{"overlap_days":0}`))
@@ -1073,16 +1051,15 @@ func TestHandleRotateSigningCert_ZeroOverlapPreserved(t *testing.T) {
 func TestHandleRotateSigningCert_ForceBypassesInProgress(t *testing.T) {
 	server, certMgr, _ := setupRotationTestServer(t)
 
-	issuedCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issuedCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       "operator-admin",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(issuedCert.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 
 	do := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/api/v1/certificates/signing/rotate",
@@ -1123,16 +1100,15 @@ func TestHandleRotateSigningCert_ForceBypassesInProgress(t *testing.T) {
 func TestHandleRotateSigningCert_NegativeOverlapRejected(t *testing.T) {
 	server, certMgr, _ := setupRotationTestServer(t)
 
-	issuedCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issuedCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       "operator-admin",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(issuedCert.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/signing/rotate",
 		strings.NewReader(`{"overlap_days":-1}`))
@@ -1200,9 +1176,7 @@ func TestHandleRotateSigningCert_UnsetScope_Returns403(t *testing.T) {
 // through the cert store).
 func setupProvisionTestServer(t *testing.T) (*Server, *cert.Manager, string) {
 	t.Helper()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 
 	logger := logging.NewNoopLogger()
@@ -1284,18 +1258,17 @@ func scopedProvisionContextFor(tenantID string, p *Principal) context.Context {
 // newAdminPeerCert issues an mTLS admin certificate from certMgr and returns it parsed,
 // ready to attach to a request as a TLS peer certificate. certificate:provision requires
 // AssuranceStrong (assurance.go), so only an admin-marked client cert reaches the handler.
-func newAdminPeerCert(t *testing.T, certMgr *cert.Manager) *x509.Certificate {
+func newAdminPeerCert(t *testing.T, server *Server, certMgr *cert.Manager) *x509.Certificate {
 	t.Helper()
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       "operator-admin",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	parsed, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, parsed)
+	bindTestAdminCertOn(t, server, parsed)
 	return parsed
 }
 
@@ -1314,7 +1287,7 @@ func postProvision(server *Server, peer *x509.Certificate, body string) *httptes
 // provisioning service as unavailable rather than panicking when it is not wired.
 func TestHandleProvisionCertificate_NilService_Returns503(t *testing.T) {
 	server, certMgr := setupCertTestServer(t) // certProvisioningService == nil
-	peer := newAdminPeerCert(t, certMgr)
+	peer := newAdminPeerCert(t, server, certMgr)
 
 	rec := postProvision(server, peer, `{"steward_id":"steward-001"}`)
 
@@ -1328,7 +1301,7 @@ func TestHandleProvisionCertificate_NilService_Returns503(t *testing.T) {
 // rejected before any certificate is issued.
 func TestHandleProvisionCertificate_InvalidJSON_Returns400(t *testing.T) {
 	server, certMgr, _ := setupProvisionTestServer(t)
-	peer := newAdminPeerCert(t, certMgr)
+	peer := newAdminPeerCert(t, server, certMgr)
 
 	before, err := certMgr.ListCertificates()
 	require.NoError(t, err)
@@ -1349,7 +1322,7 @@ func TestHandleProvisionCertificate_InvalidJSON_Returns400(t *testing.T) {
 // check: a syntactically valid body with no steward_id is rejected with MISSING_STEWARD_ID.
 func TestHandleProvisionCertificate_MissingStewardID_Returns400(t *testing.T) {
 	server, certMgr, _ := setupProvisionTestServer(t)
-	peer := newAdminPeerCert(t, certMgr)
+	peer := newAdminPeerCert(t, server, certMgr)
 
 	rec := postProvision(server, peer, `{"common_name":"steward-001.example.com"}`)
 
@@ -1364,7 +1337,7 @@ func TestHandleProvisionCertificate_MissingStewardID_Returns400(t *testing.T) {
 // common_name is omitted so the steward_id default is exercised.
 func TestHandleProvisionCertificate_Success_Returns201(t *testing.T) {
 	server, certMgr, _ := setupProvisionTestServer(t)
-	peer := newAdminPeerCert(t, certMgr)
+	peer := newAdminPeerCert(t, server, certMgr)
 
 	rec := postProvision(server, peer, `{"steward_id":"steward-prov-01","validity_days":30}`)
 
@@ -1406,7 +1379,7 @@ func TestHandleProvisionCertificate_Success_Returns201(t *testing.T) {
 // refused with 400, not silently clamped down to the maximum.
 func TestHandleProvisionCertificate_ValidityDaysExceedsMaximum_Returns400(t *testing.T) {
 	server, certMgr, _ := setupProvisionTestServer(t)
-	peer := newAdminPeerCert(t, certMgr)
+	peer := newAdminPeerCert(t, server, certMgr)
 
 	rec := postProvision(server, peer,
 		`{"steward_id":"steward-prov-ceiling","validity_days":826}`)
@@ -1423,7 +1396,7 @@ func TestHandleProvisionCertificate_ValidityDaysExceedsMaximum_Returns400(t *tes
 // always the steward certificate organization (Issue #4665).
 func TestHandleProvisionCertificate_ExplicitCommonName_Returns201(t *testing.T) {
 	server, certMgr, _ := setupProvisionTestServer(t)
-	peer := newAdminPeerCert(t, certMgr)
+	peer := newAdminPeerCert(t, server, certMgr)
 
 	rec := postProvision(server, peer,
 		`{"steward_id":"steward-prov-02","common_name":"steward-prov-02.example.com"}`)
@@ -1481,7 +1454,7 @@ func TestHandleProvisionCertificate_ProvisioningFailure_Returns500(t *testing.T)
 // and Windows alike, whereas a missing path is treated as an empty list on Windows.
 func TestHandleProvisionCertificate_UnreadableRevocationList_Returns401(t *testing.T) {
 	server, certMgr, certStoragePath := setupProvisionTestServer(t)
-	peer := newAdminPeerCert(t, certMgr)
+	peer := newAdminPeerCert(t, server, certMgr)
 
 	revPath := filepath.Join(certStoragePath, "revocation.json")
 	require.NoError(t, os.RemoveAll(revPath))
@@ -1746,13 +1719,12 @@ func TestHandleGetCertificate_ReturnsRealData(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"certificate:get"})
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-getone",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-getone",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	req := httptest.NewRequest("GET", "/api/v1/certificates/"+issued.SerialNumber, nil)
 	req.Header.Set("X-API-Key", apiKey)
@@ -1833,13 +1805,12 @@ func TestHandleGetCertificate_TenantScope_OwnTenant_Visible(t *testing.T) {
 		Arch:     "amd64",
 	}))
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client1",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client1",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	apiKey := NewEphemeralTestKey(t, server, []string{"certificate:get"}, "client-1", 5*time.Minute)
 	req := httptest.NewRequest("GET", "/api/v1/certificates/"+issued.SerialNumber, nil)
@@ -1871,13 +1842,12 @@ func TestHandleGetCertificate_TenantScope_SiblingTenant_Returns404(t *testing.T)
 		Arch:     "amd64",
 	}))
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client2",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client2",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	// certificate:get has no AssuranceStrong requirement — use an API key scoped to client-1.
 	apiKey := NewEphemeralTestKey(t, server, []string{"certificate:get"}, "client-1", 5*time.Minute)
@@ -1910,13 +1880,12 @@ func TestHandleGetCertificate_TenantScope_NilStewardStore_Returns503(t *testing.
 		Arch:     "amd64",
 	}))
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client2",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client2",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	// Reproduce the unwired composition: no steward store on the server.
 	server.SetStewardStore(nil)
@@ -1957,13 +1926,12 @@ func TestHandleGetCertificate_TenantScope_StoreFault_Returns500(t *testing.T) {
 		Arch:     "amd64",
 	}))
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client2",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client2",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	// Corrupt the durable record so GetSteward returns an unmarshal error rather
 	// than business.ErrStewardNotFound.
@@ -2005,25 +1973,23 @@ func TestHandleGetCertificate_TenantScope_StoreFault_Returns500(t *testing.T) {
 func TestHandleRevokeCertificate_Success(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-revoke-ok",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-revoke-ok",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	// certificate:revoke requires AssuranceStrong — use mTLS admin cert.
-	adminCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	adminCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       "operator-admin",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(adminCert.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/"+issued.SerialNumber+"/revoke", nil)
 	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{x509Cert}}
@@ -2055,24 +2021,22 @@ func TestHandleRevokeCertificate_Success(t *testing.T) {
 func TestHandleRevokeCertificate_RevokedCertReportsCorrectly(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-revoke-report",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-revoke-report",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
-	adminCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	adminCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       "operator-admin",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(adminCert.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/"+issued.SerialNumber+"/revoke", nil)
 	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{x509Cert}}
@@ -2117,16 +2081,15 @@ func TestHandleRevokeCertificate_RevokedCertReportsCorrectly(t *testing.T) {
 func TestHandleRevokeCertificate_UnknownSerial_Returns404(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
 
-	adminCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	adminCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       "operator-admin",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(adminCert.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/99999999999999999999/revoke", nil)
 	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{x509Cert}}
@@ -2147,16 +2110,15 @@ func TestHandleRevokeCertificate_NilCertManager_Returns503(t *testing.T) {
 	// Replace server's cert manager with nil to trigger the guard.
 	server.certManager = nil
 
-	adminCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	adminCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       "operator-admin",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(adminCert.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/12345678901234567890/revoke", nil)
 	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{x509Cert}}
@@ -2188,13 +2150,12 @@ func TestHandleRevokeCertificate_TenantScope_SiblingTenant_Returns404_AndDoesNot
 		Arch:     "amd64",
 	}))
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client2",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client2",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	// Inject a Strong-assurance principal scoped to client-1 directly into the
 	// context. We call the handler method directly (bypassing requirePermission)
@@ -2236,13 +2197,12 @@ func TestHandleRevokeCertificate_TenantScope_OwnTenant_Succeeds(t *testing.T) {
 		Arch:     "amd64",
 	}))
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client1",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client1",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	ctx := withCallerTenant(context.Background(), "client-1")
 	ctx = context.WithValue(ctx, principalContextKey, &Principal{
@@ -2357,13 +2317,12 @@ func TestHandleRevokeCertificate_TenantScope_StewardNotInStore_Returns404_AndDoe
 	server, certMgr, _ := setupCertTestServerWithStewardStore(t)
 
 	// Issue a cert for a steward that is NOT registered in the stewardStore.
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "unregistered-steward",
 		Organization: "Test CFGMS",
 		ClientID:     "unregistered-steward",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/"+issued.SerialNumber+"/revoke", nil)
 	req = req.WithContext(scopedRevokeContext("client-1"))
@@ -2388,13 +2347,12 @@ func TestHandleRevokeCertificate_TenantScope_StewardNotInStore_Returns404_AndDoe
 func TestHandleRevokeCertificate_StewardNotInStore_UnscopedAdminSucceeds(t *testing.T) {
 	server, certMgr, _ := setupCertTestServerWithStewardStore(t)
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "unregistered-steward",
 		Organization: "Test CFGMS",
 		ClientID:     "unregistered-steward",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/"+issued.SerialNumber+"/revoke", nil)
 	req = req.WithContext(scopedRevokeContext(""))
@@ -2427,13 +2385,12 @@ func TestHandleRevokeCertificate_TenantScope_NilStewardStore_Returns503(t *testi
 		Arch:     "amd64",
 	}))
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client1",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client1",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	// Reproduce the unwired composition: no steward store on the server.
 	server.SetStewardStore(nil)
@@ -2471,13 +2428,12 @@ func TestHandleRevokeCertificate_TenantScope_StoreFault_Returns500(t *testing.T)
 		Arch:     "amd64",
 	}))
 
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   "steward-client1",
 		Organization: "Test CFGMS",
 		ClientID:     "steward-client1",
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	// Corrupt the durable record so GetSteward returns an unmarshal error rather
 	// than business.ErrStewardNotFound.
@@ -2528,7 +2484,7 @@ func TestCertificateHandlers_SucceedOnNonAuthoritativeNode(t *testing.T) {
 		before, err := certMgr.ListCertificates()
 		require.NoError(t, err)
 
-		peer := newAdminPeerCert(t, certMgr)
+		peer := newAdminPeerCert(t, server, certMgr)
 		rec := postProvision(server, peer, `{"steward_id":"provisioned-from-non-authoritative"}`)
 
 		require.Equal(t, http.StatusCreated, rec.Code,
@@ -2544,7 +2500,7 @@ func TestCertificateHandlers_SucceedOnNonAuthoritativeNode(t *testing.T) {
 		server.haManager = newNonAuthoritativeHAManager(t)
 
 		req := httptest.NewRequest("POST", "/api/v1/certificates/signing/rotate", nil)
-		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{newAdminPeerCert(t, certMgr)}}
+		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{newAdminPeerCert(t, server, certMgr)}}
 		rec := httptest.NewRecorder()
 		server.router.ServeHTTP(rec, req)
 
@@ -2556,16 +2512,15 @@ func TestCertificateHandlers_SucceedOnNonAuthoritativeNode(t *testing.T) {
 		server, certMgr := setupCertTestServer(t)
 		server.haManager = newNonAuthoritativeHAManager(t)
 
-		issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+		issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 			CommonName:   "revoked-from-non-authoritative",
 			Organization: "Test CFGMS",
 			ClientID:     "revoked-from-non-authoritative",
 			ValidityDays: 365,
 		})
-		require.NoError(t, err)
 
 		req := httptest.NewRequest("POST", "/api/v1/certificates/"+issued.SerialNumber+"/revoke", nil)
-		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{newAdminPeerCert(t, certMgr)}}
+		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{newAdminPeerCert(t, server, certMgr)}}
 		rec := httptest.NewRecorder()
 		server.router.ServeHTTP(rec, req)
 
@@ -2588,7 +2543,7 @@ func TestCertificateHandlers_SucceedOnAuthoritativeNode(t *testing.T) {
 	server.haManager = newAuthoritativeHAManager(t)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/signing/rotate", nil)
-	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{newAdminPeerCert(t, certMgr)}}
+	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{newAdminPeerCert(t, server, certMgr)}}
 	rec := httptest.NewRecorder()
 	server.router.ServeHTTP(rec, req)
 
@@ -2610,10 +2565,9 @@ func TestHandleListCertificates_TenantAndIssuedAt_BothBranches(t *testing.T) {
 		ID: "steward-client2", TenantID: "client-2", Hostname: "host2", Platform: "linux", Arch: "amd64",
 	}))
 	for _, id := range []string{"steward-client1", "steward-client2", "steward-unmapped"} {
-		_, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+		issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 			CommonName: id, Organization: "Test CFGMS", ClientID: id, ValidityDays: 365,
 		})
-		require.NoError(t, err)
 	}
 
 	created := map[string]time.Time{}
@@ -2679,7 +2633,7 @@ func TestHandleListCertificates_TenantAndIssuedAt_BothBranches(t *testing.T) {
 // serial, with no private key or PEM.
 func TestHandleProvisionCertificate_RecordsAuditEvent(t *testing.T) {
 	server, certMgr, _ := setupProvisionTestServer(t)
-	peer := newAdminPeerCert(t, certMgr)
+	peer := newAdminPeerCert(t, server, certMgr)
 
 	rec := postProvision(server, peer, `{"steward_id":"steward-audit-01","validity_days":30}`)
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
@@ -2706,7 +2660,7 @@ func TestHandleProvisionCertificate_RecordsAuditEvent(t *testing.T) {
 // writes no audit entry.
 func TestHandleProvisionCertificate_Failure_RecordsNoAuditEvent(t *testing.T) {
 	server, certMgr, _ := setupProvisionTestServer(t)
-	peer := newAdminPeerCert(t, certMgr)
+	peer := newAdminPeerCert(t, server, certMgr)
 
 	rec := postProvision(server, peer, `{"common_name":"x"}`)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
@@ -2725,10 +2679,9 @@ func TestHandleRevokeCertificate_RecordsAuditEvent(t *testing.T) {
 		}))
 	}
 	issue := func(id string) *cert.Certificate {
-		c, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+		c := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 			CommonName: id, Organization: "Test CFGMS", ClientID: id, ValidityDays: 365,
 		})
-		require.NoError(t, err)
 		return c
 	}
 	own, other := issue("steward-audit-c1"), issue("steward-audit-c2")
@@ -2809,10 +2762,9 @@ func TestHandleRevokeCertificate_NoActor_Returns401(t *testing.T) {
 	require.NoError(t, stewardStore.RegisterSteward(ctx, &business.StewardRecord{
 		ID: "steward-noactor-c1", TenantID: "client-1", Hostname: "h", Platform: "linux", Arch: "amd64",
 	}))
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName: "steward-noactor-c1", Organization: "Test CFGMS", ClientID: "steward-noactor-c1", ValidityDays: 365,
 	})
-	require.NoError(t, err)
 
 	revoke := func(p *Principal) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/api/v1/certificates/"+issued.SerialNumber+"/revoke", nil)
@@ -2872,4 +2824,107 @@ func TestRequireSigningAdmin_NoActor_Returns401(t *testing.T) {
 	rec, got, ok := gate(&Principal{ID: "signing-admin", Assurance: session.AssuranceStrong, CertSerial: "serial-1", GlobalScope: true})
 	require.True(t, ok, rec.Body.String())
 	assert.Equal(t, "signing-admin", got.ID)
+}
+
+// makeTenantRequest is makeAdminRequest for a caller scoped to one tenant.
+func makeTenantRequest(t *testing.T, tenantID, method, path, body string) *http.Request {
+	t.Helper()
+	req := makeAdminRequest(t, method, path, strings.NewReader(body))
+	principal, ok := req.Context().Value(principalContextKey).(*Principal)
+	require.True(t, ok, "makeAdminRequest must carry a principal")
+	principal.TenantID, principal.GlobalScope = tenantID, false
+	return req.WithContext(withCallerTenant(req.Context(), tenantID))
+}
+
+// provisionAs provisions through the router; an empty tenantID is a root caller.
+func provisionAs(t *testing.T, server *Server, tenantID, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	const path = "/api/v1/certificates/provision"
+	req := makeAdminRequest(t, http.MethodPost, path, strings.NewReader(body))
+	if tenantID != "" {
+		req = makeTenantRequest(t, tenantID, http.MethodPost, path, body)
+	}
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	return rec
+}
+
+func addCertSteward(t *testing.T, server *Server, id string, status business.StewardStatus) {
+	t.Helper()
+	require.NoError(t, server.stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: id, TenantID: "client-1", Hostname: id, Platform: "linux", Arch: "amd64", Status: status,
+	}))
+}
+
+func TestHandleProvisionCertificate_StatusCheck(t *testing.T) {
+	const stewardID = "steward-status"
+	for _, change := range statusChanges {
+		for _, tc := range []struct {
+			name, caller, body string
+		}{
+			{"tenant caller", "client-1", `{"steward_id":"` + stewardID + `"}`},
+			{"root caller", "", `{"steward_id":"` + stewardID + `"}`},
+			{"root caller, common_name", "", `{"steward_id":"unused-steward","common_name":"` + stewardID + `"}`},
+		} {
+			t.Run(string(change.status)+"/"+tc.name, func(t *testing.T) {
+				server, _, _ := setupProvisionTestServer(t)
+				// A status that both routes accept.
+				addCertSteward(t, server, stewardID, business.StewardStatusTampered)
+				issueTestClientCert(t, server.certManager, &cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
+				change.apply(t, server, stewardID)
+
+				rec := provisionAs(t, server, tc.caller, tc.body)
+
+				assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+				assert.Contains(t, rec.Body.String(), "STEWARD_NOT_ACTIVE")
+				assert.NotContains(t, rec.Body.String(), "PRIVATE KEY")
+				requireNoCertificate(t, rec)
+				assert.Empty(t, auditEntriesByAction(t, server, "certificate_provisioned"))
+			})
+		}
+	}
+}
+
+// TestHandleProvisionCertificate_OtherTenantSameAnswer: a caller of another tenant
+// gets one answer whatever the status of the steward is.
+func TestHandleProvisionCertificate_OtherTenantSameAnswer(t *testing.T) {
+	server, _, _ := setupProvisionTestServer(t)
+	addCertSteward(t, server, "steward-active", business.StewardStatusActive)
+	addCertSteward(t, server, "steward-gone", business.StewardStatusActive)
+	deleteSteward(t, server, "steward-gone")
+
+	answer := func(id string) (int, *APIError) {
+		rec := provisionAs(t, server, "client-2", `{"steward_id":"`+id+`"}`)
+		var resp ErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp), rec.Body.String())
+		return rec.Code, resp.Error
+	}
+	activeCode, activeBody := answer("steward-active")
+	goneCode, goneBody := answer("steward-gone")
+	assert.Equal(t, http.StatusForbidden, activeCode)
+	assert.Equal(t, activeCode, goneCode)
+	assert.Equal(t, activeBody, goneBody)
+}
+
+func TestHandleProvisionCertificate_RootProvisionsActiveSteward(t *testing.T) {
+	server, _, _ := setupProvisionTestServer(t)
+	addCertSteward(t, server, "steward-active", business.StewardStatusActive)
+
+	rec := provisionAs(t, server, "", `{"steward_id":"steward-active"}`)
+
+	assert.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+}
+
+func TestHandleRevokeCertificate_AfterStatusChange(t *testing.T) {
+	server, certMgr, _ := setupProvisionTestServer(t)
+	addCertSteward(t, server, "steward-gone", business.StewardStatusActive)
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{CommonName: "steward-gone", ValidityDays: 1})
+	deleteSteward(t, server, "steward-gone")
+
+	rec := serveAdmin(t, server, http.MethodPost, "/api/v1/certificates/"+issued.SerialNumber+"/revoke", "")
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	revoked, err := certMgr.IsRevoked(issued.SerialNumber)
+	require.NoError(t, err)
+	assert.True(t, revoked)
 }

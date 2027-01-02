@@ -14,7 +14,19 @@ const (
 	ApprovalStatusApproved = "approved"
 	ApprovalStatusRejected = "rejected"
 	ApprovalStatusExpired  = "expired"
+	// ApprovalStatusCancelled is a pending approval whose run was cancelled. Like an
+	// expired one it is never decided or resumed.
+	ApprovalStatusCancelled = "cancelled"
 )
+
+// CanCloseApproval reports whether DecideApproval may move a pending approval to status.
+func CanCloseApproval(status string) bool {
+	switch status {
+	case ApprovalStatusApproved, ApprovalStatusRejected, ApprovalStatusCancelled:
+		return true
+	}
+	return false
+}
 
 var (
 	// ErrApprovalNotFound is returned when no approval exists for (tenantID, approvalID).
@@ -24,11 +36,12 @@ var (
 	ErrApprovalAlreadyExists = errors.New("approval already exists")
 
 	// ErrApprovalAlreadyDecided is returned by DecideApproval when the approval has left
-	// the pending state (decided by another caller, or expired).
+	// the pending state (decided by another caller, expired, or its run was cancelled).
 	ErrApprovalAlreadyDecided = errors.New("approval already decided")
 
 	// ErrApprovalNotDecided is returned by ClaimResume and MarkResumed for an approval
-	// that is still pending or has expired: only approved or rejected approvals resume.
+	// that is still pending, has expired or was cancelled: only approved or rejected
+	// approvals resume.
 	ErrApprovalNotDecided = errors.New("approval not decided")
 
 	// ErrApprovalAlreadyClaimed is returned by ClaimResume when another node holds a live
@@ -88,8 +101,9 @@ type ApprovalStore interface {
 	// (non-nil) slice when there are none.
 	ListPending(ctx context.Context, tenantID string) ([]*WorkflowApproval, error)
 
-	// DecideApproval moves a pending approval to status (approved or rejected),
-	// recording principal, justification and at. It is a compare-and-set from pending:
+	// DecideApproval moves a pending approval to status (approved or rejected by a
+	// principal, or cancelled by the engine with its run), recording principal,
+	// justification and at. It is a compare-and-set from pending:
 	// of any number of concurrent calls exactly one succeeds and the rest get
 	// ErrApprovalAlreadyDecided. Returns ErrApprovalNotFound for an unknown approval.
 	DecideApproval(ctx context.Context, tenantID, approvalID, status, principal, justification string, at time.Time) error

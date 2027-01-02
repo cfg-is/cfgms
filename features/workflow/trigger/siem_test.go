@@ -857,7 +857,6 @@ func TestSIEMProcessor_FireTrigger(t *testing.T) {
 }
 
 func TestSIEMProcessor_ValidateSIEMConfig(t *testing.T) {
-	processor := &SIEMProcessor{}
 
 	tests := []struct {
 		name        string
@@ -882,7 +881,7 @@ func TestSIEMProcessor_ValidateSIEMConfig(t *testing.T) {
 				Enabled:    true,
 			},
 			expectError: true,
-			errorMsg:    "window size must be greater than zero",
+			errorMsg:    "window_size must be greater than 0",
 		},
 		{
 			name: "negative window size",
@@ -892,7 +891,7 @@ func TestSIEMProcessor_ValidateSIEMConfig(t *testing.T) {
 				Enabled:    true,
 			},
 			expectError: true,
-			errorMsg:    "window size must be greater than zero",
+			errorMsg:    "window_size must be greater than 0",
 		},
 		{
 			name: "config with aggregation",
@@ -924,7 +923,7 @@ func TestSIEMProcessor_ValidateSIEMConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := processor.validateSIEMConfig(tt.config)
+			err := validateSIEMConfig(tt.config)
 
 			if tt.expectError {
 				assert.Error(t, err)

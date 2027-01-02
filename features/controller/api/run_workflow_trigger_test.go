@@ -75,9 +75,15 @@ func (f *rwTriggers) createAs(t *testing.T, p *Principal, query string, body map
 	if _, ok := body["workflow_version"]; !ok {
 		body["workflow_version"] = "1.0.0"
 	}
+	return f.call(t, p, http.MethodPost, query, body)
+}
+
+// call sends body as p to the trigger routes, with path after /api/v1/triggers.
+func (f *rwTriggers) call(t *testing.T, p *Principal, method, path string, body interface{}) *httptest.ResponseRecorder {
+	t.Helper()
 	raw, err := json.Marshal(body)
 	require.NoError(t, err)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/triggers"+query, bytes.NewReader(raw))
+	req := httptest.NewRequest(method, "/api/v1/triggers"+path, bytes.NewReader(raw))
 	req = withPrincipal(req, p)
 	req = req.WithContext(context.WithValue(req.Context(), ctxkeys.UserIDKey, p.ID))
 	rec := httptest.NewRecorder()
@@ -106,10 +112,10 @@ func (f *rwTriggers) assertQueuedStored(t *testing.T) {
 	t.Helper()
 	for device, site := range rwDevices {
 		var queued []*script.QueuedExecution
-		require.Eventually(t, func() bool {
+		await(t, 10*time.Millisecond, func() bool {
 			queued = f.queue.PeekForDevice(device)
 			return len(queued) > 0
-		}, 10*time.Second, 10*time.Millisecond, device)
+		}, "a command is queued for "+device)
 		require.Len(t, queued, 1, device)
 		assert.Equal(t, map[string]string{"site": site, "zone": "eu"}, queued[0].Parameters,
 			"the stored literal value and this device's DNA-bound value, never the event's")
@@ -123,11 +129,11 @@ func (f *rwTriggers) assertQueuedStored(t *testing.T) {
 func (f *rwTriggers) finishedExec(t *testing.T, id string) *workflow.WorkflowExecution {
 	t.Helper()
 	var exec *workflow.WorkflowExecution
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		var err error
 		exec, err = f.engine.GetExecution(context.Background(), publishTenant, id)
 		return err == nil && exec.GetStatus() != workflow.StatusRunning && exec.GetStatus() != workflow.StatusPending
-	}, 10*time.Second, 10*time.Millisecond)
+	}, "the execution has left running")
 	return exec
 }
 
@@ -206,10 +212,10 @@ func TestRunWorkflowTrigger_EventPayloadNeverSetsRunInputs(t *testing.T) {
 	f.assertQueuedStored(t)
 
 	var fired *trigger.Trigger
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		fired, err = f.mgr.GetTrigger(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), tr.ID)
 		return err == nil && fired.LastFire != nil && len(fired.LastFire.ExecutionIDs) == 1
-	}, 10*time.Second, 10*time.Millisecond)
+	}, "the trigger has fired one execution")
 	done := f.finishedExec(t, fired.LastFire.ExecutionIDs[0])
 	require.Equal(t, workflow.StatusCompleted, done.GetStatus(), done.GetError())
 	for k, v := range storedInputs() {
@@ -367,6 +373,43 @@ func TestRunWorkflowTrigger_RunOfATriggerStartsAPublishedScriptRunThroughTheRela
 	refusal = check("1.0.0")
 	require.NotNil(t, refusal, "a publish that no longer stands is refused")
 	assert.Equal(t, trigger.FireReasonVersionNotVerified, refusal.Reason)
+}
+
+// The console's Triggers page edits a script trigger as it edits any other: it reads the
+// trigger and sends it back with the fields of its form. The stored run inputs stay, and an
+// edit that sends no variables is refused.
+func TestRunWorkflowTrigger_AnEditKeepsTheStoredInputs(t *testing.T) {
+	f := newRWTriggers(t)
+	tr := f.created(t, map[string]interface{}{
+		"name": "nightly-probe", "type": "schedule", "variables": storedInputs(),
+		"schedule": map[string]interface{}{"cron_expression": "0 2 * * *", "timezone": "UTC", "enabled": true},
+	})
+	read := f.call(t, f.person, http.MethodGet, "/"+tr.ID, nil)
+	require.Equal(t, http.StatusOK, read.Code, read.Body.String())
+	var shown map[string]interface{}
+	require.NoError(t, json.Unmarshal(read.Body.Bytes(), &shown))
+	edit := map[string]interface{}{
+		"name": "early-probe", "type": "schedule", "workflow_name": shown["workflow_name"],
+		"workflow_version": shown["workflow_version"], "variables": shown["variables"],
+		"schedule": map[string]interface{}{"cron_expression": "0 4 * * *", "timezone": "UTC", "enabled": true},
+	}
+	rec := f.call(t, f.person, http.MethodPut, "/"+tr.ID, edit)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	stored, err := f.mgr.GetTrigger(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), tr.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "early-probe", stored.Name)
+	assert.Equal(t, "0 4 * * *", stored.Schedule.CronExpression)
+	assert.Equal(t, storedInputs(), stored.Variables)
+	assert.Equal(t, tr.WorkflowHash, stored.WorkflowHash)
+	_, err = f.firer.Fire(context.Background(), &trigger.Trigger{ID: tr.ID}, map[string]interface{}{"trigger_type": "schedule"})
+	require.NoError(t, err)
+	f.assertQueuedStored(t)
+
+	delete(edit, "variables")
+	rec = f.call(t, f.person, http.MethodPut, "/"+tr.ID, edit)
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "inputs_invalid")
 }
 
 // A trigger's run now of a script's one-step workflow is unchanged by the person's

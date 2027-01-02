@@ -24,6 +24,7 @@ import (
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/directory"
+	"github.com/cfgis/cfgms/features/controller/service"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	dptypes "github.com/cfgis/cfgms/pkg/dataplane/types"
 	sdna "github.com/cfgis/cfgms/pkg/dna"
@@ -117,7 +118,7 @@ const _ = uint(sdna.MaxCanonicalFragmentSize - maxDNAFragmentBytes)
 // post-sync hook (#2524). A nil persister disables persistence (used by tests
 // that exercise only the receive/validation behavior).
 type DNAPersister interface {
-	SyncDNA(ctx context.Context, dna *common.DNA) (*common.Status, error)
+	SyncDNA(ctx context.Context, dna *common.DNA) (*service.DNASyncResult, error)
 }
 
 // DNAHandler handles DNA sync RPCs from stewards.
@@ -551,24 +552,18 @@ func (h *DNAHandler) HandleGRPC(stream grpc.ClientStreamingServer[transportpb.DN
 			"peer_id", logging.SanitizeLogValue(peerID), "rejected", driftRejected)
 	}
 
-	persistStatus, pErr := h.persister.SyncDNA(ctx, dna)
-	if pErr != nil {
-		return fmt.Errorf("failed to persist synced DNA for %s: %w", peerID, pErr)
+	if err := h.persistDNA(ctx, peerID, dna); err != nil {
+		return err
 	}
-	if persistStatus != nil && persistStatus.Code != common.Status_OK {
-		return status.Errorf(codes.Unavailable, "DNA persist rejected: %s", persistStatus.Message)
-	}
-
-	h.logger.Info("DNA sync persisted", "peer_id", peerID,
-		"attributes", dna.GetAttributeCount(), "fragments", len(dna.GetFragments()))
 
 	// Drift-diff write (Issue #3373, ADR-022 §6). Write any drift-diff records
-	// carried on the full sync. Failure is non-fatal — the DNA snapshot was already
-	// committed and the steward's stream must not be failed for a graph-write issue.
+	// carried on the full sync, also when the snapshot was refused: the steward has
+	// already drained them. Failure is non-fatal — the steward's stream must not be
+	// failed for a graph-write issue.
 	if h.egWriter != nil && h.egTaxonomy != nil && len(dna.GetDriftDiffs()) > 0 {
 		safePeerID := logging.SanitizeLogValue(peerID)
 		if ddErr := h.egWriter.WriteDriftDiffs(ctx, peerID, dna.GetDriftDiffs(), h.egTaxonomy); ddErr != nil {
-			h.logger.Warn("drift-diff write failed on full sync; DNA committed, drift graph may lag",
+			h.logger.Warn("drift-diff write failed on full sync; drift graph may lag",
 				"peer_id", safePeerID, "error", logging.SanitizeLogValue(ddErr.Error()))
 		}
 	}
@@ -577,6 +572,30 @@ func (h *DNAHandler) HandleGRPC(stream grpc.ClientStreamingServer[transportpb.DN
 		Accepted: true,
 		Message:  "accepted",
 	})
+}
+
+// persistDNA hands a full snapshot to the persister and logs what became of it. It
+// returns an error when the persister fails or answers with a non-OK status.
+func (h *DNAHandler) persistDNA(ctx context.Context, peerID string, dna *common.DNA) error {
+	result, err := h.persister.SyncDNA(ctx, dna)
+	if err != nil {
+		return fmt.Errorf("failed to persist synced DNA for %s: %w", peerID, err)
+	}
+	if result.Code != common.Status_OK {
+		return status.Errorf(codes.Unavailable, "DNA persist rejected: %s", result.Message)
+	}
+
+	fields := []interface{}{"peer_id", logging.SanitizeLogValue(peerID),
+		"attributes", dna.GetAttributeCount(), "fragments", len(dna.GetFragments())}
+	switch result.Outcome {
+	case service.DNAStored:
+		h.logger.Info("DNA sync persisted", fields...)
+	case service.DNARefused:
+		h.logger.Warn("DNA sync refused; the stored record is unchanged", fields...)
+	default:
+		h.logger.Warn("DNA sync accepted but not written to storage", fields...)
+	}
+	return nil
 }
 
 // handleDeltaGRPC processes a fragment-delta DNA sync (ADR-017 §7 step 3).

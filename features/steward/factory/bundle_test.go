@@ -25,7 +25,6 @@ import (
 	"gopkg.in/yaml.v3"
 
 	featuremodules "github.com/cfgis/cfgms/features/modules"
-	"github.com/cfgis/cfgms/features/modules/adapter"
 	"github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/features/steward/discovery"
 	"github.com/cfgis/cfgms/features/steward/modules/install"
@@ -211,8 +210,8 @@ func TestLoadModule_BundleBranch_LoadsInstalledBundle_WhenNoBuiltinMatches(t *te
 	require.NoError(t, err)
 	require.NotNil(t, instance)
 
-	_, isBundleClient := instance.(*adapter.Client)
-	assert.True(t, isBundleClient, "a bundle-loaded module must be wrapped in adapter.Client")
+	require.NoError(t, instance.Set(context.Background(), "res-1", &fakeConfigState{}),
+		"a bundle-loaded module is served by its process")
 
 	f.mu.RLock()
 	_, tracked := f.bundleHandles["widget"]
@@ -242,8 +241,8 @@ func TestLoadModule_BuiltinWinsOverBundle_WhenBothExist(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, instance)
 
-	_, isBundleClient := instance.(*adapter.Client)
-	assert.False(t, isBundleClient, "a built-in must win over a same-named installed bundle")
+	_, isBundleModule := instance.(*bundleModule)
+	assert.False(t, isBundleModule, "a built-in must win over a same-named installed bundle")
 
 	f.mu.RLock()
 	_, tracked := f.bundleHandles["file"]

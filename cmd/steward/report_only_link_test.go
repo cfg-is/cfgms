@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -38,7 +39,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
-	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
@@ -643,7 +643,6 @@ func TestConnectReportOnly_CertificateRenewerKeepsWorking(t *testing.T) {
 	h, lc := newDueLifecycle(t, lifecycleInWindow)
 	dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = h.tc.Disconnect(dctx)
-	_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
 	dcancel()
 
 	// Identity stored by the harness is a compile-baked one with the controller CA.
@@ -700,7 +699,6 @@ func TestNormalClient_TamperStateLocked_SwitchesToReportOnly(t *testing.T) {
 		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer dcancel()
 		_ = tc.Disconnect(dctx)
-		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
 	})
 	require.Eventually(t, tc.ControlStreamConnected, 10*time.Second, 50*time.Millisecond)
 	require.False(t, tc.IsReportOnly())
@@ -857,8 +855,73 @@ func TestConnectWithApprovedRegistration_FetchesRevocationManifestWithoutHTTPSEn
 		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer dcancel()
 		_ = tc.Disconnect(dctx)
-		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
 	})
 
 	requireManifestFetched(t, gets)
+}
+
+// A registration whose connect fails after its control connection came up does not
+// leave it open: the next attempt builds a new client.
+func TestConnectWithApprovedRegistration_FailedConnectLeavesNoConnectionOpen(t *testing.T) {
+	srv := newROServer(t)
+	clientCert, err := srv.mgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: roStewardID, ClientID: roStewardID, ValidityDays: 30})
+	require.NoError(t, err)
+	bundle := approvedRegistration{
+		StewardID: roStewardID, TenantID: "tenant-ro", TransportAddress: srv.addr,
+		ClientCert: string(clientCert.CertificatePEM), ClientKey: string(clientCert.PrivateKeyPEM),
+		// The first certificate anchors TLS. The second is no CA, so the bundle is not
+		// usable for signed scripts, which the command handler finds only after the
+		// control connection is up.
+		CACert: srv.caPEM + string(clientCert.CertificatePEM),
+	}
+	runtimeCfg := stewardconfig.StewardConfig{}
+	runtimeCfg.Steward.ScriptSigning.RequireSignedAdhoc = true
+
+	_, err = connectWithApprovedRegistration(t.Context(), bundle, t.TempDir(), "tok", "", trustSourceCompileBaked, "", "",
+		runtimeCfg, false, logging.NewLogger("error"))
+	require.ErrorContains(t, err, "failed to setup command handler")
+	assert.NotEmpty(t, srv.handshakeSerials(), "the connect got as far as the controller")
+	assert.Eventually(t, func() bool { return srv.ln.ActiveConnections() == 0 }, 10*time.Second, 20*time.Millisecond)
+}
+
+// A connect whose config executor cannot be initialized returns no client and leaves no
+// connection open.
+func TestConnect_FailedConfigExecutorLeavesNoConnectionOpen(t *testing.T) {
+	for name, connect := range map[string]func(*testing.T, *roFixture) (*client.TransportClient, error){
+		"approved registration": func(t *testing.T, f *roFixture) (*client.TransportClient, error) {
+			clientCert, err := f.srv.mgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: roStewardID, ClientID: roStewardID, ValidityDays: 30})
+			require.NoError(t, err)
+			return connectWithApprovedRegistration(t.Context(), approvedRegistration{
+				StewardID: roStewardID, TenantID: "tenant-ro", TransportAddress: f.srv.addr, CACert: f.srv.caPEM,
+				ClientCert: string(clientCert.CertificatePEM), ClientKey: string(clientCert.PrivateKeyPEM),
+			}, t.TempDir(), "tok", "", trustSourceCompileBaked, "", "", stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
+		},
+		"stored identity": func(t *testing.T, f *roFixture) (*client.TransportClient, error) {
+			serverCert, err := f.srv.mgr.GenerateServerCertificate(&cert.ServerCertConfig{CommonName: "localhost", ValidityDays: 30})
+			require.NoError(t, err)
+			id := f.id
+			id.ServerCertPEM = string(serverCert.CertificatePEM)
+			require.NoError(t, saveIdentity(f.dir, id))
+			return tryReconnectWithStoredIdentity(t.Context(), f.dir, "tok", "", trustSourceCompileBaked,
+				stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			shortAdmissionWindow(t)
+			f := newROFixture(t, trustSourceCompileBaked)
+			original := initializeConfigExecutor
+			t.Cleanup(func() { initializeConfigExecutor = original })
+			openAtFailure := 0
+			initializeConfigExecutor = func(*client.TransportClient, string) error {
+				openAtFailure = f.srv.ln.ActiveConnections()
+				return errors.New("no executor")
+			}
+
+			tc, err := connect(t, f)
+			require.ErrorContains(t, err, "failed to initialize config executor: no executor")
+			assert.Nil(t, tc)
+			assert.Positive(t, openAtFailure, "the client was connected when the executor failed")
+			assert.Eventually(t, func() bool { return f.srv.ln.ActiveConnections() == 0 }, 10*time.Second, 20*time.Millisecond)
+		})
+	}
 }

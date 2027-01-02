@@ -188,7 +188,7 @@ func (s *Server) notifyTenantAdmins(ctx context.Context, rule emailSenderRule, t
 	}
 	contacts, err := s.tenantManager.GetAdminContacts(ctx, tenantID)
 	if err != nil {
-		s.logger.Error("Tamper notification: reading administrator contacts failed",
+		s.logger.Error("Administrator notification: reading contacts failed",
 			"tenant_id", logging.SanitizeLogValue(tenantID),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return tamperNotifyFailed, source
@@ -201,7 +201,7 @@ func (s *Server) notifyTenantAdmins(ctx context.Context, rule emailSenderRule, t
 	}
 	result, err := notifier.Send(ctx, compose(contacts))
 	if err != nil {
-		s.logSenderFailure(ctx, "Tamper notification email failed", source, tenantID, err)
+		s.logSenderFailure(ctx, "Administrator notification email failed", source, tenantID, err)
 	}
 	return tamperSendOutcome(result, err), source
 }

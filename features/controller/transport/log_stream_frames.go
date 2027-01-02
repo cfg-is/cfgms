@@ -21,7 +21,7 @@ import (
 const (
 	// maxEventMessageBytes bounds the message of an event. A repair sends the
 	// local data it is about to delete as events of 32 KiB each, so what is
-	// confirmed must be stored whole.
+	// confirmed must not be cut.
 	maxEventMessageBytes = 48 * 1024
 
 	// maxLogMessageBytes bounds the message of a log frame.
@@ -32,11 +32,15 @@ const (
 	maxFrameFieldBytes = 16 * 1024
 	maxFieldValueBytes = 8 * 1024
 
+	// maxFrameFields is more fields than any log call has. Of a frame with more only
+	// the protocol fields and the component are kept, so that the work for one frame stays small.
+	maxFrameFields = 1000
+
 	// maxClockLead is how far ahead of the controller an entry may be dated.
 	maxClockLead = 5 * time.Minute
 
-	// reportedTimeField keeps the steward's own time of an entry whose time was
-	// not usable.
+	// reportedTimeField keeps the steward's own time of an entry that was dated too
+	// far ahead.
 	reportedTimeField = "reported_time"
 
 	// fieldsTruncatedField marks an entry whose fields were over the size bound.
@@ -66,20 +70,25 @@ func cleanText(s string) string {
 	return strings.ToValidUTF8(logging.SanitizeLogValue(s), "")
 }
 
-// boundedText is s in valid UTF-8 without control characters other than line
-// breaks and tabs, cut to at most limit bytes.
+// boundedText is s in valid UTF-8 with the line ends of Unix and without control
+// characters other than those and tabs, cut to at most limit bytes.
 func boundedText(s string, limit int) string {
 	const cut = "[truncated]"
+	whole := len(s) <= 2*limit
+	if !whole {
+		s = s[:2*limit] // the work does not depend on what was sent
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.Map(func(r rune) rune {
 		if r != '\n' && r != '\t' && unicode.IsControl(r) {
 			return '_'
 		}
 		return r
 	}, strings.ToValidUTF8(s, "?"))
-	if len(s) <= limit {
+	if whole && len(s) <= limit {
 		return s
 	}
-	return strings.ToValidUTF8(s[:limit-len(cut)], "") + cut
+	return strings.ToValidUTF8(s[:min(len(s), limit-len(cut))], "") + cut
 }
 
 // redactText removes secrets from the part of s that can be stored.
@@ -97,9 +106,10 @@ func truncateRunes(s string, n int) string {
 
 // frameFieldKeys returns the keys of wire in the order they are kept: the
 // protocol fields and the component first, then the others by name, until the
-// size bound is reached. whole is false when the bound left fields out.
+// size bound is reached. whole is false when fields were left out.
 func frameFieldKeys(wire map[string]string) (keys []string, whole bool) {
-	keys = make([]string, 0, len(wire))
+	whole = true
+	keys = make([]string, 0, min(len(wire), maxFrameFields))
 	size := 0
 	first := append(slices.Clone(stewardLogFrameFields), logging.StewardLogFieldComponent)
 	for _, key := range first {
@@ -108,10 +118,15 @@ func frameFieldKeys(wire map[string]string) (keys []string, whole bool) {
 			size += len(key) + min(len(value), maxFieldValueBytes)
 		}
 	}
+	if len(wire) > maxFrameFields {
+		return keys, false
+	}
 	others := make([]string, 0, len(wire))
 	for key := range wire {
 		// A name that is changed by cleaning could turn into a protocol field.
-		if !slices.Contains(first, key) && cleanText(key) == key {
+		if cleanText(key) != key {
+			whole = false
+		} else if !slices.Contains(first, key) {
 			others = append(others, key)
 		}
 	}
@@ -123,7 +138,7 @@ func frameFieldKeys(wire map[string]string) (keys []string, whole bool) {
 		}
 		keys = append(keys, key)
 	}
-	return keys, true
+	return keys, whole
 }
 
 // cleanFrameFields redacts and sanitizes the fields of a frame (ADR-012
@@ -159,9 +174,10 @@ func mapFrame(entry *transportpb.LogEntry, now time.Time, messageLimit int) time
 	fields := cleanFrameFields(entry.GetFields())
 	delete(fields, "steward_id")
 
-	// An entry from the future would stay the newest one of every answer.
+	// An entry from the future would stay the newest one of every answer. The zero
+	// values of a time and of a timestamp are no time.
 	at := now
-	if wire := entry.GetTimestamp(); wire != nil && wire.IsValid() && !wire.AsTime().IsZero() {
+	if wire := entry.GetTimestamp(); wire.IsValid() && !wire.AsTime().IsZero() && !wire.AsTime().Equal(time.Unix(0, 0)) {
 		at = wire.AsTime()
 		if at.After(now.Add(maxClockLead)) {
 			fields[reportedTimeField] = at.Format(time.RFC3339Nano)
@@ -194,9 +210,7 @@ type logFrame struct {
 func mapLogFrame(entry *transportpb.LogEntry, now time.Time) logFrame {
 	wire := entry.GetFields()
 	mapped := mapFrame(entry, now, maxLogMessageBytes)
-	mapped.Epoch = cleanText(wire[logging.StewardLogFieldEpoch])
-	seq, seqErr := strconv.ParseUint(wire[logging.StewardLogFieldSeq], 10, 64)
-	mapped.Seq = seq
+	identified := identifyFrame(&mapped, wire)
 
 	switch wire[logging.StewardLogFieldSource] {
 	case logging.StewardLogSourceSteward:
@@ -206,10 +220,7 @@ func mapLogFrame(entry *transportpb.LogEntry, now time.Time) logFrame {
 	default:
 		return unreadableFrame(mapped, timeseries.LogSourceSteward, timeseries.LogSourceLauncher)
 	}
-	if seqErr != nil || len(mapped.Epoch) > timeseries.MaxLogIDLength {
-		// Without its own identity a frame would be taken for a copy of another one,
-		// and a batch with a long epoch would be refused each time it is sent.
-		mapped.Epoch = ""
+	if !identified {
 		return unreadableFrame(mapped, mapped.Source)
 	}
 	frame := logFrame{source: mapped.Source}
@@ -235,6 +246,21 @@ func mapLogFrame(entry *transportpb.LogEntry, now time.Time) logFrame {
 	return frame
 }
 
+// identifyFrame sets the epoch and the number of a frame. It returns false, and sets no
+// epoch, when one of them is missing or not usable: with a number alone the frame would
+// be taken for a copy of another one, and a long epoch would make the store refuse the
+// whole batch each time it is sent.
+func identifyFrame(mapped *timeseries.LogEntry, wire map[string]string) bool {
+	epoch := cleanText(wire[logging.StewardLogFieldEpoch])
+	seq, err := strconv.ParseUint(wire[logging.StewardLogFieldSeq], 10, 64)
+	mapped.Seq = seq
+	if err != nil || epoch == "" || len(epoch) > timeseries.MaxLogIDLength {
+		return false
+	}
+	mapped.Epoch = epoch
+	return true
+}
+
 // logEntryFrame completes an entry of the log. The frame fields become columns.
 func logEntryFrame(mapped timeseries.LogEntry, wire map[string]string) timeseries.LogEntry {
 	switch level := wire[logging.StewardLogFieldLevel]; level {
@@ -252,12 +278,12 @@ func logEntryFrame(mapped timeseries.LogEntry, wire map[string]string) timeserie
 	return mapped
 }
 
-// logGapFrame reads a gap; ok is false when its times cannot be read.
+// logGapFrame reads a gap; ok is false when a part of it cannot be read.
 func logGapFrame(mapped timeseries.LogEntry, wire map[string]string, now time.Time) (gap timeseries.LogEntry, ok bool) {
 	from, fromOK := frameTime(wire, logging.StewardLogFieldGapFrom, now)
 	to, toOK := frameTime(wire, logging.StewardLogFieldGapTo, now)
-	count, _ := strconv.ParseUint(wire[logging.StewardLogFieldGapCount], 10, 63)
-	return gapEntry(mapped, from, to, count), fromOK && toOK
+	count, countErr := strconv.ParseUint(wire[logging.StewardLogFieldGapCount], 10, 63)
+	return gapEntry(mapped, from, to, count), fromOK && toOK && countErr == nil
 }
 
 // gapEntry is the stored form of a gap.

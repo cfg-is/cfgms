@@ -24,7 +24,7 @@
 // present on CI's hosted windows-latest runner image by default, so the live
 // run is opt-in.
 //
-//	CFGMS_E2E_OSQUERY_WINDOWS_BIN   path to a real osqueryi.exe matching pinnedVersion
+//	CFGMS_E2E_OSQUERY_WINDOWS_BIN   path to the osqueryd.exe of the pinned zip (release.go)
 //
 // No get_windows.go binary-path-resolution file accompanies this test, per
 // the ratified "AC #1 correction" recorded on issue #3570 (2026-08-26). The
@@ -46,9 +46,9 @@ package osquery
 import (
 	"context"
 	"os"
+	"slices"
 	"testing"
 
-	"github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/modules/conformance"
 )
 
@@ -56,16 +56,14 @@ const envOsqueryWindowsBin = "CFGMS_E2E_OSQUERY_WINDOWS_BIN"
 
 // liveWindowsModule installs a signed bundle around the real osquery binary
 // at the path named by CFGMS_E2E_OSQUERY_WINDOWS_BIN and returns a module
-// wired to invoke it. The full Get() path — trust gate, on-disk content-hash
-// re-check, GOOS-GOARCH platform resolution — runs exactly as production
-// does; only the binary bytes are real instead of the fake content
-// integrity_test.go's installOsqueryBundle uses for its unit coverage.
+// wired to invoke it. Everything runs as in production, the compiled-in pin
+// included, so only the pinned binary passes.
 func liveWindowsModule(t *testing.T) *osqueryModule {
 	t.Helper()
 	binPath := os.Getenv(envOsqueryWindowsBin)
 	if binPath == "" {
 		t.Skipf("%s not set — skipping live Windows osquery validation "+
-			"(set it to a real osqueryi.exe matching pinnedVersion=%s to run)",
+			"(set it to the osqueryd.exe of the pinned release %s to run)",
 			envOsqueryWindowsBin, pinnedVersion)
 	}
 
@@ -74,12 +72,7 @@ func liveWindowsModule(t *testing.T) *osqueryModule {
 		t.Fatalf("read live osquery binary at %s: %v", binPath, err)
 	}
 
-	root, b, enforcer := installOsqueryBundleAs(t, "osqueryi.exe", content, 0o700)
-	return newForTesting(NewPreExecVerifierWithEnforcer(enforcer), Installation{
-		Bundle:    b,
-		Root:      root,
-		TrustMode: stewardtypes.ModuleTrustModeStrict,
-	})
+	return newForTesting(signedInstallation(t, content))
 }
 
 // TestLiveWindows_CrossPlatformSchemaAssumption is the [REQUIRED TEST] from
@@ -99,6 +92,9 @@ func TestLiveWindows_CrossPlatformSchemaAssumption(t *testing.T) {
 				t.Fatalf("live Get(%q) against real Windows osquery binary: %v", kind, err)
 			}
 			got := state.AsMap()
+			if kind == "host:os" {
+				cols = append(slices.Clone(cols), "revision") // a column of the Windows table only
+			}
 			for _, col := range cols {
 				if _, ok := got[col]; !ok {
 					t.Errorf("live Windows osquery output for %q missing column %q — "+

@@ -7,19 +7,20 @@ package dna
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const darwinHwCmdTimeout = 30 * time.Second
 
 // CollectCPU gathers detailed CPU information on macOS using system_profiler
 func (d *DarwinHardwareCollector) CollectCPU(ctx context.Context, attributes map[string]string) error {
-	// Basic CPU count
-	attributes["cpu_count"] = fmt.Sprintf("%d", runtime.NumCPU())
 	attributes["cpu_arch"] = runtime.GOARCH
 
 	// Get detailed CPU info using sysctl
@@ -54,6 +55,8 @@ func (d *DarwinHardwareCollector) CollectCPU(ctx context.Context, attributes map
 
 	if logCores, err := d.getSysctl(ctx, "hw.logicalcpu"); err == nil {
 		attributes["cpu_logical_cores"] = strings.TrimSpace(logCores)
+		// The processors the system has now; runtime.NumCPU is fixed at start.
+		attributes["cpu_count"] = strings.TrimSpace(logCores)
 	}
 
 	return nil
@@ -106,30 +109,29 @@ func (d *DarwinHardwareCollector) CollectMotherboard(ctx context.Context, attrib
 		attributes["hardware_model"] = strings.TrimSpace(model)
 	}
 
-	// System version
-	if version, err := darwinRunCmd(ctx, darwinHwCmdTimeout, "sw_vers", "-productVersion"); err == nil {
-		attributes["os_version"] = strings.TrimSpace(string(version))
-	}
-
-	if build, err := darwinRunCmd(ctx, darwinHwCmdTimeout, "sw_vers", "-buildVersion"); err == nil {
-		attributes["os_build"] = strings.TrimSpace(string(build))
-	}
-
-	if name, err := darwinRunCmd(ctx, darwinHwCmdTimeout, "sw_vers", "-productName"); err == nil {
-		attributes["os_name"] = strings.TrimSpace(string(name))
-	}
-
 	// Hardware UUID (if available)
 	if uuid, err := d.getSysctl(ctx, "kern.uuid"); err == nil {
 		attributes["hardware_uuid"] = strings.TrimSpace(uuid)
 	}
 
-	// Boot time
-	if boottime, err := d.getSysctl(ctx, "kern.boottime"); err == nil {
-		attributes["boot_time"] = strings.TrimSpace(boottime)
+	// Serial number and manufacturer from the platform expert device
+	if output, err := darwinRunCmd(ctx, darwinHwCmdTimeout, "ioreg", "-rd1", "-c", "IOPlatformExpertDevice"); err == nil {
+		parseIORegPlatform(string(output), attributes)
 	}
 
 	return nil
+}
+
+// CollectBootTime returns kern.boottime.
+func (d *DarwinHardwareCollector) CollectBootTime(context.Context) (time.Time, error) {
+	boot, err := unix.SysctlTimeval("kern.boottime")
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read boot time: %w", err)
+	}
+	if boot.Sec <= 0 {
+		return time.Time{}, errors.New("read boot time: the system gave none")
+	}
+	return time.Unix(boot.Sec, 0), nil
 }
 
 // getSysctl executes sysctl to get system information

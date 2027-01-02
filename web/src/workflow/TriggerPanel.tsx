@@ -53,7 +53,8 @@ import {
 } from './useTriggers.ts'
 import { parseApiError, publicationNote } from './workflowErrors.ts'
 
-const TRIGGER_TYPES = ['schedule', 'webhook', 'siem', 'manual'] as const
+/* The types this form can set up; it has no fields for the SIEM settings a siem trigger needs. */
+const TRIGGER_TYPES = ['schedule', 'webhook', 'manual']
 
 function triggerStatusTone(status: string): string {
   switch (status) {
@@ -112,12 +113,16 @@ function attentionMarkers(t: TriggerItem): { key: string; text: string; tone: st
       case 'not_pinned':
         markers.push({ key: a, text: 'No pinned version: does not run', tone: 'warn' })
         break
-      case 'stopped':
-        markers.push({
-          key: a,
-          text: t.stopped?.reason ? `Stopped: ${stoppedSentence(t.stopped)}` : 'Stopped',
-          tone: 'crit',
-        })
+      case 'stopped': {
+        // No stopped record: error_handling stopped the schedule, and status_reason says so.
+        // When the trigger also cannot run, status_reason says both and shows once, there.
+        const reason = values.includes('cannot_run') ? undefined : t.status_reason
+        const why = t.stopped?.reason ? stoppedSentence(t.stopped) : reason
+        markers.push({ key: a, text: why ? `Stopped: ${why}` : 'Stopped', tone: 'crit' })
+        break
+      }
+      case 'schedule_off':
+        markers.push({ key: a, text: 'Schedule is off: no run starts at its times. To turn it on, edit the trigger.', tone: 'warn' })
         break
       case 'cannot_run':
         markers.push({ key: a, text: `Does not run: ${t.status_reason ?? 'the controller could not set it up'}`, tone: 'crit' })
@@ -165,7 +170,8 @@ interface TriggerPanelProps {
   onClose: () => void
   /*
    * When set (the workflow drawer's Schedule tab), the list shows only this
-   * workflow's triggers and a new trigger's workflow field defaults to it.
+   * workflow's triggers and a new trigger's workflow field defaults to it. Left out
+   * (the Triggers page), the list shows every trigger of the tenant.
    */
   workflowName?: string
   /*
@@ -175,6 +181,8 @@ interface TriggerPanelProps {
   tenantOptions?: RunTenantOption[]
   /** The tenant list behind tenantOptions is still loading. */
   tenantsLoading?: boolean
+  /** Why the tenant list could not be read: a stored clients or tenants scope is then read-only and kept. */
+  tenantsError?: string | null
   /** The user is root-scoped or in the root tenant: a trigger runs only in its own tenant. */
   rootOnly?: boolean
 }
@@ -196,6 +204,23 @@ interface StoredParts {
   variables?: Record<string, unknown>
   schedule?: Record<string, unknown>
   webhook?: Record<string, unknown>
+  hidden?: Record<string, unknown>
+}
+
+/** Trigger settings the form does not show: an edit sends them back as they were read. */
+const HIDDEN_FIELDS = [
+  'workflow_path',
+  'timeout',
+  'concurrency',
+  'conditions',
+  'error_handling',
+  'monitoring',
+  'tags',
+  'siem',
+]
+
+function hiddenFieldsOf(trigger: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(trigger).filter(([name]) => HIDDEN_FIELDS.includes(name)))
 }
 
 function objectOrUndefined(v: unknown): Record<string, unknown> | undefined {
@@ -208,6 +233,8 @@ interface TriggerForm {
   workflowName: string
   description: string
   scheduleExpression: string
+  scheduleTimezone: string
+  scheduleOn: boolean
   webhookPath: string
   workflowVersion: string
 }
@@ -219,6 +246,8 @@ function defaultForm(workflowName = ''): TriggerForm {
     workflowName,
     description: '',
     scheduleExpression: '',
+    scheduleTimezone: '',
+    scheduleOn: true,
     webhookPath: '',
     workflowVersion: '',
   }
@@ -229,13 +258,15 @@ export default function TriggerPanel({
   workflowName,
   tenantOptions,
   tenantsLoading = false,
+  tenantsError = null,
   rootOnly = false,
 }: TriggerPanelProps) {
   // No tenant list here (the builder) or a root-only user: a stored scope is read-only.
   const chooser: TenantChooser = {
     options: tenantOptions ?? [],
-    available: tenantOptions !== undefined && !rootOnly,
-    loading: tenantOptions !== undefined && !rootOnly && tenantsLoading,
+    available: tenantOptions !== undefined && tenantsError === null && !rootOnly,
+    loading: tenantOptions !== undefined && tenantsError === null && !rootOnly && tenantsLoading,
+    failed: tenantsError !== null,
   }
   const [formSA, setFormSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
   const [claimSA, setClaimSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
@@ -254,10 +285,17 @@ export default function TriggerPanel({
       : allTriggers.filter((t) => t.workflow_name === workflowName)
 
   const [formMode, setFormMode] = useState<'create' | 'edit' | null>(null)
-  // What an edit sends back as it was read: the stored inputs and the schedule's time zone.
+  // What an edit sends back as it was read: the stored inputs, schedule, webhook and hidden settings, but for the
+  // fields of the form.
   const editingStored = useRef<StoredParts>({})
   const [editingTriggerId, setEditingTriggerId] = useState<string | null>(null)
   const [form, setForm] = useState<TriggerForm>(() => defaultForm(workflowName))
+  // The type of the trigger being edited as stored: offered too when the form cannot set it up.
+  const [storedType, setStoredType] = useState('')
+  const typeOptions =
+    formMode === 'edit' && storedType !== '' && !TRIGGER_TYPES.includes(storedType)
+      ? [...TRIGGER_TYPES, storedType]
+      : TRIGGER_TYPES
   const [submitting, setSubmitting] = useState(false)
   // A save is one request at a time: a second click while it is open sends nothing.
   const submittingRef = useRef(false)
@@ -276,7 +314,7 @@ export default function TriggerPanel({
 
   const [confirmRun, setConfirmRun] = useState<TriggerItem | null>(null)
   // The run across tenants of a fire opened in the shared fan-out panel, and a run picked in it.
-  const [fanoutId, setFanoutId] = useState<string | null>(null)
+  const [fanout, setFanout] = useState<{ id: string; workflowName: string } | null>(null)
   const [openRun, setOpenRun] = useState<{ tenant: string; execution: string } | null>(null)
   const [runningId, setRunningId] = useState<string | null>(null)
   const [runResult, setRunResult] = useState<{ ok: boolean; text: string } | null>(null)
@@ -382,23 +420,31 @@ export default function TriggerPanel({
     setFormError(null)
 
     try {
+      const stored = isEdit ? editingStored.current : {}
       const body: Record<string, unknown> = {
+        ...stored.hidden,
         name: form.name.trim(),
         type: form.type,
         workflow_name: form.workflowName.trim(),
         description: form.description.trim() || undefined,
       }
+      if (form.type !== 'siem') delete body.siem
       if (version !== '') body.workflow_version = version
       addScopeAndAuthority(body, sa.scope, sa.authority)
 
-      // An update replaces the trigger: the stored schedule and webhook go back whole (time
-      // zone, authentication, allowed IPs, methods, validation, rate limit and enabled as
-      // stored), with only the expression or path the form edits; the stored inputs go back
-      // unchanged. Only a new schedule or webhook is enabled by default.
-      const stored = isEdit ? editingStored.current : {}
+      // An update replaces the trigger: the stored schedule and webhook go back whole
+      // (authentication, allowed IPs, methods, validation, rate limit and a webhook's enabled as
+      // stored), with only the fields the form edits; the stored inputs go back unchanged. A new
+      // webhook is enabled.
       if (form.type === 'schedule' && form.scheduleExpression.trim()) {
         const cron = form.scheduleExpression.trim()
-        body.schedule = stored.schedule ? { ...stored.schedule, cron_expression: cron } : { cron_expression: cron, enabled: true }
+        // An empty time zone is left out: the controller then reads the schedule in UTC.
+        body.schedule = {
+          ...stored.schedule,
+          enabled: form.scheduleOn,
+          cron_expression: cron,
+          timezone: form.scheduleTimezone.trim() || undefined,
+        }
       }
       if (form.type === 'webhook' && form.webhookPath.trim()) {
         const path = form.webhookPath.trim()
@@ -506,13 +552,18 @@ export default function TriggerPanel({
         variables: objectOrUndefined(trigger.variables),
         schedule: objectOrUndefined(sched),
         webhook: objectOrUndefined(wh),
+        hidden: hiddenFieldsOf(trigger),
       }
+      const type = String(trigger.type ?? 'manual')
+      setStoredType(type)
       setForm({
         name: String(trigger.name ?? ''),
-        type: String(trigger.type ?? 'manual'),
+        type,
         workflowName: String(trigger.workflow_name ?? ''),
         description: String(trigger.description ?? ''),
         scheduleExpression: String(sched?.cron_expression ?? ''),
+        scheduleTimezone: String(sched?.timezone ?? ''),
+        scheduleOn: sched?.enabled !== false,
         webhookPath: String(wh?.path ?? ''),
         workflowVersion:
           typeof trigger.workflow_version === 'string' ? trigger.workflow_version : '',
@@ -655,7 +706,7 @@ export default function TriggerPanel({
                 onChange={(e) => setField('type', e.target.value)}
                 data-testid="trigger-type-select"
               >
-                {TRIGGER_TYPES.map((t) => (
+                {typeOptions.map((t) => (
                   <option key={t} value={t}>
                     {t}
                   </option>
@@ -700,17 +751,41 @@ export default function TriggerPanel({
               />
             </div>
             {form.type === 'schedule' && (
-              <div className="wf-form-field">
-                <span className="wf-form-label">Cron expression</span>
-                <input
-                  type="text"
-                  aria-label="Cron expression"
-                  placeholder="0 * * * *"
-                  value={form.scheduleExpression}
-                  onChange={(e) => setField('scheduleExpression', e.target.value)}
-                  data-testid="trigger-schedule-expression-input"
-                />
-              </div>
+              <>
+                <div className="wf-form-field">
+                  <span className="wf-form-label">Cron expression</span>
+                  <input
+                    type="text"
+                    aria-label="Cron expression"
+                    placeholder="0 * * * *"
+                    value={form.scheduleExpression}
+                    onChange={(e) => setField('scheduleExpression', e.target.value)}
+                    data-testid="trigger-schedule-expression-input"
+                  />
+                </div>
+                <div className="wf-form-field">
+                  <span className="wf-form-label">Time zone</span>
+                  <input
+                    type="text"
+                    aria-label="Time zone"
+                    placeholder="UTC"
+                    value={form.scheduleTimezone}
+                    onChange={(e) => setField('scheduleTimezone', e.target.value)}
+                    data-testid="trigger-schedule-timezone-input"
+                  />
+                </div>
+                <div className="wf-form-field">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={form.scheduleOn}
+                      onChange={(e) => setField('scheduleOn', e.target.checked)}
+                      data-testid="trigger-schedule-on"
+                    />{' '}
+                    Schedule is on (start a run at its times)
+                  </label>
+                </div>
+              </>
             )}
             {form.type === 'webhook' && (
               <div className="wf-form-field">
@@ -794,6 +869,12 @@ export default function TriggerPanel({
         </div>
       )}
 
+      {tenantsError !== null && (
+        <div className="wf-form-error" role="alert" style={{ padding: '8px 14px' }} data-testid="trigger-tenants-error">
+          The tenants below yours could not be listed, so Runs in does not offer them: {tenantsError}
+        </div>
+      )}
+
       {toggleError && (
         <div
           className="wf-form-error"
@@ -832,24 +913,21 @@ export default function TriggerPanel({
           </div>
         ))}
 
-      {fanoutId !== null && (
+      {fanout !== null && (
         <>
           <FanoutPanel
-            key={fanoutId}
-            fanoutId={fanoutId}
+            key={fanout.id}
+            fanoutId={fanout.id}
             initial={null}
             tenantLabel={(id) => id}
             onOpenRun={(tenant, execution) => setOpenRun({ tenant, execution })}
             onClose={() => {
-              setFanoutId(null)
+              setFanout(null)
               setOpenRun(null)
             }}
           />
           {openRun !== null && (
-            <p className="mut" style={{ padding: '0 14px 8px' }} data-testid="trigger-open-run-note">
-              Run <span className="mono2">{openRun.execution}</span> in{' '}
-              <span className="mono2">{openRun.tenant}</span>: open it from the workflow&apos;s Run tab in that tenant.
-            </p>
+            <OpenRunNote run={openRun} workflowName={fanout.workflowName} />
           )}
         </>
       )}
@@ -908,54 +986,56 @@ export default function TriggerPanel({
           )}
         </div>
       ) : (
-        <table className="tbl" data-testid="trigger-table">
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>Type</th>
-              <th>Workflow</th>
-              <th>Version</th>
-              <th>Owner</th>
-              <th>Runs in</th>
-              <th>Runs as</th>
-              <th>Status</th>
-              <th>Last fire</th>
-              <th>Actions</th>
-              <th className="c-spacer" aria-hidden="true" />
-            </tr>
-          </thead>
-          <tbody>
-            {triggers.map((t) => (
-              <TriggerRow
-                key={t.id}
-                trigger={t}
-                isToggling={togglingId === t.id}
-                isRunning={runningId !== null}
-                onClaim={() => openClaim(t)}
-                onOpenRuns={(id) => {
-                  setOpenRun(null)
-                  setFanoutId(id)
-                }}
-                onRun={() => {
-                  setRunResult(null)
-                  setConfirmRun(t)
-                }}
-                onDelete={(id, name) => {
-                  setDeleteError(null)
-                  setDeletingId(id)
-                  setDeletingName(name)
-                }}
-                onEdit={(id) => {
-                  setFormError(null)
-                  void handleOpenEdit(id)
-                }}
-                onToggle={(id, enable) => {
-                  void handleToggle(id, enable)
-                }}
-              />
-            ))}
-          </tbody>
-        </table>
+        <div className="wf-table-scroll">
+          <table className="tbl" data-testid="trigger-table">
+            <thead>
+              <tr>
+                <th className="wf-col-name">Name</th>
+                <th>Type</th>
+                <th>Workflow</th>
+                <th>Version</th>
+                <th>Owner</th>
+                <th>Runs in</th>
+                <th>Runs as</th>
+                <th>Status</th>
+                <th>Last fire</th>
+                <th>Actions</th>
+                <th className="c-spacer" aria-hidden="true" />
+              </tr>
+            </thead>
+            <tbody>
+              {triggers.map((t) => (
+                <TriggerRow
+                  key={t.id}
+                  trigger={t}
+                  isToggling={togglingId === t.id}
+                  isRunning={runningId !== null}
+                  onClaim={() => openClaim(t)}
+                  onOpenRuns={(id) => {
+                    setOpenRun(null)
+                    setFanout({ id, workflowName: t.workflow_name ?? '' })
+                  }}
+                  onRun={() => {
+                    setRunResult(null)
+                    setConfirmRun(t)
+                  }}
+                  onDelete={(id, name) => {
+                    setDeleteError(null)
+                    setDeletingId(id)
+                    setDeletingName(name)
+                  }}
+                  onEdit={(id) => {
+                    setFormError(null)
+                    void handleOpenEdit(id)
+                  }}
+                  onToggle={(id, enable) => {
+                    void handleToggle(id, enable)
+                  }}
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
 
       {deletingId !== null && (
@@ -1090,6 +1170,18 @@ export default function TriggerPanel({
         </div>
       )}
     </div>
+  )
+}
+
+/* Where to follow a run picked in the fan-out panel: a library script has no Run tab. */
+function OpenRunNote({ run, workflowName }: { run: { tenant: string; execution: string }; workflowName: string }) {
+  return (
+    <p className="mut" style={{ padding: '0 14px 8px' }} data-testid="trigger-open-run-note">
+      Run <span className="mono2">{run.execution}</span> in <span className="mono2">{run.tenant}</span>:{' '}
+      {workflowName.startsWith('script-run-')
+        ? 'look in Run history on the Scripts page, with that tenant chosen. An opened run shows its execution ID.'
+        : 'open it from the workflow’s Run tab in that tenant.'}
+    </p>
   )
 }
 
@@ -1232,8 +1324,11 @@ function TriggerRow({
 
   return (
     <tr data-testid="trigger-row">
-      <td>
-        <span className="nm">{trigger.name}</span>
+      <td className="wf-col-name">
+        {/* A long name is cut; the title holds all of it. */}
+        <span className="nm" title={trigger.name}>
+          {trigger.name}
+        </span>
       </td>
       <td>
         <span className="mono2">{trigger.type}</span>
@@ -1260,7 +1355,7 @@ function TriggerRow({
           {authorityWords(trigger.authority)}
         </span>
       </td>
-      <td>
+      <td className="wf-trigger-status">
         <div className="wf-trigger-attention">
           <span className={`pill ${triggerStatusTone(trigger.status)}`}>
             <span className="dot" />

@@ -228,9 +228,7 @@ func (l *identityLifecycle) renew(ctx context.Context, certMgr *cert.Manager) bo
 		return l.keyUnusable(errors.New("device identity key store unavailable"))
 	}
 
-	attemptCtx, cancel := context.WithTimeout(ctx, renewAttemptTimeout)
-	defer cancel()
-	renewed, err := renewIntoCertStore(attemptCtx, id, l.ks, certMgr, l.certStoreDir, l.controllerURL, l.trustSrc, l.installCAPEM, l.logger)
+	renewed, err := l.requestCredential(ctx, id, certMgr)
 	switch {
 	case err == nil:
 	case errors.Is(err, errDeviceKeyUnusable), errors.Is(err, registration.ErrRefreshUnknownDevice):
@@ -243,6 +241,18 @@ func (l *identityLifecycle) renew(ctx context.Context, certMgr *cert.Manager) bo
 	return l.reconnect(ctx)
 }
 
+// requestCredential makes one bounded renewal attempt. A response that names
+// another controller root is refused and reported; the certificate in use stays.
+func (l *identityLifecycle) requestCredential(ctx context.Context, id *StewardIdentity, certMgr *cert.Manager) (renewedCredential, error) {
+	attemptCtx, cancel := context.WithTimeout(ctx, renewAttemptTimeout)
+	defer cancel()
+	renewed, err := renewIntoCertStore(attemptCtx, id, l.ks, certMgr, l.certStoreDir, l.controllerURL, l.trustSrc, l.installCAPEM, l.logger)
+	if err != nil {
+		reportControllerRoot(l.tc, err, l.logger)
+	}
+	return renewed, err
+}
+
 // reconnect re-dials on the same client so the renewed certificate is presented.
 func (l *identityLifecycle) reconnect(ctx context.Context) bool {
 	if err := l.tc.ReconnectWithNewCredentials(ctx); err != nil {
@@ -252,6 +262,7 @@ func (l *identityLifecycle) reconnect(ctx context.Context) bool {
 	l.failures = 0
 	l.keyUnusableNotified = false
 	l.tc.ClearHealthReason(clientCertReasonComponent)
+	reportControllerRoot(l.tc, nil, l.logger)
 	return true
 }
 
@@ -345,6 +356,7 @@ func (l *identityLifecycle) readmitOnce(ctx context.Context, stored *bool, rejec
 	l.keyUnusableNotified = false
 	l.tc.ClearHealthReason(identityReasonComponent)
 	l.tc.ClearHealthReason(clientCertReasonComponent)
+	reportControllerRoot(l.tc, nil, l.logger)
 	return 0, true
 }
 
@@ -374,9 +386,7 @@ func (l *identityLifecycle) requestReadmission(ctx context.Context, rejectedRetr
 		return rejectedRetry, false
 	}
 
-	attemptCtx, cancel := context.WithTimeout(ctx, renewAttemptTimeout)
-	renewed, err := renewIntoCertStore(attemptCtx, id, l.ks, certMgr, l.certStoreDir, l.controllerURL, l.trustSrc, l.installCAPEM, l.logger)
-	cancel()
+	renewed, err := l.requestCredential(ctx, id, certMgr)
 	if err != nil {
 		return l.readmissionFailed(err, rejectedRetry, pendingPoll), false
 	}

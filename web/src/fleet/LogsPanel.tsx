@@ -61,14 +61,15 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
-/** Fields whose value the entry already shows. */
-const SHOWN_FIELDS = ['steward_id', 'service_name', 'component']
+/** Fields that say nothing new: every entry of a steward has the same value. */
+const HIDDEN_FIELDS = ['steward_id', 'service_name']
 
-/** The fields shown with an entry: sorted, without log_* and the shown ones. */
-function parseLogFields(raw: unknown): [string, string][] {
+/** The fields shown with an entry: sorted, without log_* and what is shown already. */
+function parseLogFields(raw: unknown, component: string): [string, string][] {
   if (!isObject(raw)) return []
   return Object.entries(raw)
-    .filter(([name]) => !name.startsWith('log_') && !SHOWN_FIELDS.includes(name))
+    .filter(([name]) => !name.startsWith('log_') && !HIDDEN_FIELDS.includes(name))
+    .filter(([name]) => name !== 'component' || component === '')
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([name, value]) => [name, typeof value === 'string' ? value : JSON.stringify(value)])
 }
@@ -82,7 +83,7 @@ function parseLogEvent(raw: unknown): LogEvent | null {
     message: str(r.message),
     component: str(r.component),
     source: str(r.source),
-    fields: parseLogFields(r.fields),
+    fields: parseLogFields(r.fields, str(r.component)),
   }
 }
 
@@ -181,9 +182,20 @@ const DEFAULT_FILTERS: Filters = {
   to: '',
 }
 
-/** A datetime-local value, entered as UTC like the timestamps shown, as RFC 3339. */
-function toRFC3339(value: string): string {
-  return /T\d{2}:\d{2}$/.test(value) ? `${value}:00Z` : `${value}Z`
+/**
+ * A datetime-local value, entered as UTC like the timestamps shown, as RFC 3339. A
+ * value without seconds takes the given ones.
+ */
+function toRFC3339(value: string, seconds: string): string {
+  return /T\d{2}:\d{2}$/.test(value) ? `${value}:${seconds}Z` : `${value}Z`
+}
+
+/** The custom range. The minute chosen as the end belongs to it. */
+function customRange(filters: Filters): { since: string; until: string } {
+  return {
+    since: filters.from === '' ? '' : toRFC3339(filters.from, '00'),
+    until: filters.to === '' ? '' : toRFC3339(filters.to, '59.999999999'),
+  }
 }
 
 /**
@@ -199,8 +211,9 @@ function logsQuery(filters: Filters): string {
     query.set('level', LEVELS.slice(LEVELS.indexOf(filters.minLevel)).join(','))
   }
   if (filters.range === 'custom') {
-    if (filters.from !== '') query.set('since', toRFC3339(filters.from))
-    if (filters.to !== '') query.set('until', toRFC3339(filters.to))
+    const { since, until } = customRange(filters)
+    if (since !== '') query.set('since', since)
+    if (until !== '') query.set('until', until)
   } else if (filters.range !== '24h') {
     query.set('since', filters.range)
   }
@@ -284,8 +297,8 @@ function Completeness({
       )}
       {completeness.truncated && (
         <p className="log-warn">
-          The list is cut: older entries or gaps are left out. Show more entries or narrow the time
-          range to see them.
+          The list is cut: older entries or gaps are left out. Narrow the time range, or show more
+          entries, to see them.
         </p>
       )}
     </div>
@@ -474,12 +487,9 @@ export default function LogsPanel() {
   const query = logsQuery(filters)
   const key = `${stewardId}:${attempt}:${query}`
   const reload = () => setAttempt((n) => n + 1)
-  // RFC 3339 UTC strings of one shape order as text.
+  const custom = customRange(filters)
   const badRange =
-    filters.range === 'custom' &&
-    filters.from !== '' &&
-    filters.to !== '' &&
-    toRFC3339(filters.from) > toRFC3339(filters.to)
+    filters.range === 'custom' && Date.parse(custom.since) > Date.parse(custom.until)
 
   useEffect(() => {
     if (badRange) return

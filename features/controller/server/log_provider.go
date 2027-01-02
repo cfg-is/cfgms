@@ -20,9 +20,9 @@ func LogProvider(cfg *config.Config) string {
 	return "file"
 }
 
-// LogProviderConfig creates provider-specific configuration.
-// For the timescale provider all 6 connection fields are read exclusively from
-// the SecretStore under the "controller/logging/timescale/<field>" keys.
+// LogProviderConfig creates provider-specific configuration: the configured one, or
+// the default of the provider. The 6 default connection fields of the timescale provider
+// are read from the SecretStore under the "controller/logging-timescale-<field>" keys.
 // A missing secret is a hard startup error — there is no env var fallback.
 func LogProviderConfig(cfg *config.Config, store secretsif.SecretStore) (map[string]interface{}, error) {
 	if cfg.Logging != nil && cfg.Logging.Config != nil && len(cfg.Logging.Config) > 0 {

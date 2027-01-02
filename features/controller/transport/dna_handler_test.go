@@ -394,9 +394,9 @@ type stubPersister struct {
 	got *common.DNA
 }
 
-func (p *stubPersister) SyncDNA(_ context.Context, dna *common.DNA) (*common.Status, error) {
+func (p *stubPersister) SyncDNA(_ context.Context, dna *common.DNA) (*service.DNASyncResult, error) {
 	p.got = dna
-	return &common.Status{Code: common.Status_OK}, nil
+	return &service.DNASyncResult{Status: &common.Status{Code: common.Status_OK}, Outcome: service.DNAStored}, nil
 }
 
 // TestDNAHandler_MultiChunkReassembly (#2616): a snapshot split across multiple

@@ -5,7 +5,6 @@ package nodes
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"time"
 
@@ -47,143 +46,78 @@ func NewMoveResourceToClusterNodeExecutor(store cfgconfig.ConfigStore, configSvc
 // Required variables in execution.Variables: steward_id, tenant_id, vm_name, cluster_name.
 func (e *MoveResourceToClusterNodeExecutor) ExecuteMoveResourceToClusterStep(ctx context.Context, step workflow.Step, execution *workflow.WorkflowExecution) (workflow.StepResult, error) {
 	startTime := time.Now()
-
-	stewardID, err := requireStringVar(execution, "steward_id")
-	if err != nil {
-		return failedMoveResult(startTime, fmt.Errorf("move_resource_to_cluster step %q: %w", step.Name, err)), err
-	}
-	configuredTenantID, _ := optionalStringVar(execution, "tenant_id")
-	tenantID, err := requireAuthorizedTenant(execution, configuredTenantID)
-	if err != nil {
-		return failedMoveResult(startTime, fmt.Errorf("move_resource_to_cluster step %q: %w", step.Name, err)), err
-	}
-	vmName, err := requireStringVar(execution, "vm_name")
-	if err != nil {
-		return failedMoveResult(startTime, fmt.Errorf("move_resource_to_cluster step %q: %w", step.Name, err)), err
-	}
-	clusterName, err := requireStringVar(execution, "cluster_name")
-	if err != nil {
-		return failedMoveResult(startTime, fmt.Errorf("move_resource_to_cluster step %q: %w", step.Name, err)), err
-	}
-
-	clusterKey := &cfgconfig.ConfigKey{
-		TenantID:  tenantID,
-		Namespace: "cluster-policies",
-		Name:      clusterName,
-	}
-	deviceKey := &cfgconfig.ConfigKey{
-		TenantID:  tenantID,
-		Namespace: "stewards",
-		Name:      stewardID,
-	}
-
-	// Step 1: Read cluster doc. A missing cluster doc is not an error — treat as empty config.
-	var clusterCfg stewardtypes.StewardConfig
-	clusterEntry, clusterErr := e.store.GetConfig(ctx, clusterKey)
-	if clusterErr != nil {
-		if !errors.Is(clusterErr, cfgconfig.ErrConfigNotFound) {
-			err = fmt.Errorf("move_resource_to_cluster step %q: read cluster config %q: %w", step.Name, clusterName, clusterErr)
-			return failedMoveResult(startTime, err), err
-		}
-		// No cluster doc yet; clusterCfg stays zero-valued.
-	} else {
-		if unmarshalErr := yaml.Unmarshal(clusterEntry.Data, &clusterCfg); unmarshalErr != nil {
-			err = fmt.Errorf("move_resource_to_cluster step %q: unmarshal cluster config %q: %w", step.Name, clusterName, unmarshalErr)
-			return failedMoveResult(startTime, err), err
-		}
-	}
-
-	// Step 2: Read device doc.
-	deviceEntry, deviceErr := e.store.GetConfig(ctx, deviceKey)
-	if deviceErr != nil {
-		if errors.Is(deviceErr, cfgconfig.ErrConfigNotFound) {
-			err = fmt.Errorf("move_resource_to_cluster step %q: device config for steward %q not found", step.Name, stewardID)
-		} else {
-			err = fmt.Errorf("move_resource_to_cluster step %q: read device config for steward %q: %w", step.Name, stewardID, deviceErr)
-		}
+	if err := e.moveResource(ctx, execution); err != nil {
+		err = configStepError(workflow.StepTypeMoveResourceToCluster, step.Name, err)
 		return failedMoveResult(startTime, err), err
 	}
-	var deviceCfg stewardtypes.StewardConfig
-	if unmarshalErr := yaml.Unmarshal(deviceEntry.Data, &deviceCfg); unmarshalErr != nil {
-		err = fmt.Errorf("move_resource_to_cluster step %q: unmarshal device config for steward %q: %w", step.Name, stewardID, unmarshalErr)
-		return failedMoveResult(startTime, err), err
-	}
-
-	deviceIdx := findHypervVMResource(deviceCfg.Resources, vmName)
-	clusterIdx := findHypervVMResource(clusterCfg.Resources, vmName)
-
-	devicePresent := deviceIdx >= 0
-	clusterPresent := clusterIdx >= 0
-
-	// Step 7: Missing from both — hard error.
-	if !devicePresent && !clusterPresent {
-		err = fmt.Errorf("move_resource_to_cluster step %q: hyperv.vm resource %q not found in device config for steward %q or cluster-policies %q — nothing to migrate",
-			step.Name, vmName, stewardID, clusterName)
-		return failedMoveResult(startTime, err), err
-	}
-
-	// Step 3: Fully migrated — absent from device, present in cluster. No-op.
-	if !devicePresent && clusterPresent {
-		return completedMoveResult(startTime), nil
-	}
-
-	// Steps 4 / 4a: Present in both docs — check Config equality.
-	if clusterPresent {
-		deviceConfig := deviceCfg.Resources[deviceIdx].Config
-		clusterConfig := clusterCfg.Resources[clusterIdx].Config
-		if !reflect.DeepEqual(deviceConfig, clusterConfig) {
-			// Step 4a: Conflicting definitions — hard error, no writes.
-			err = fmt.Errorf("move_resource_to_cluster step %q: conflicting resource definitions for %q in device (steward %q) and cluster-policies %q — manual reconciliation required",
-				step.Name, vmName, stewardID, clusterName)
-			return failedMoveResult(startTime, err), err
-		}
-		// Step 4: Partial-run recovery — identical Config. Skip cluster write; go straight to device removal.
-		return e.removeResourceFromDevice(ctx, step.Name, startTime, tenantID, stewardID, &deviceCfg, deviceIdx)
-	}
-
-	// Step 5 (normal first run): Upsert resource into cluster doc and write cluster FIRST.
-	resource := deviceCfg.Resources[deviceIdx]
-	upsertResourceByName(&clusterCfg, resource)
-
-	clusterData, marshalErr := yaml.Marshal(&clusterCfg)
-	if marshalErr != nil {
-		err = fmt.Errorf("move_resource_to_cluster step %q: marshal cluster config %q: %w", step.Name, clusterName, marshalErr)
-		return failedMoveResult(startTime, err), err
-	}
-	if storeErr := e.store.StoreConfig(ctx, &cfgconfig.ConfigEntry{
-		Key:    clusterKey,
-		Data:   clusterData,
-		Format: cfgconfig.ConfigFormatYAML,
-	}); storeErr != nil {
-		err = fmt.Errorf("move_resource_to_cluster step %q: store cluster config %q: %w", step.Name, clusterName, storeErr)
-		return failedMoveResult(startTime, err), err
-	}
-
-	// Step 6: Remove resource from device doc and write device SECOND.
-	return e.removeResourceFromDevice(ctx, step.Name, startTime, tenantID, stewardID, &deviceCfg, deviceIdx)
+	return completedMoveResult(startTime), nil
 }
 
-// removeResourceFromDevice removes the resource at idx from cfg.Resources and persists
-// via ConfigurationServiceV2.SetConfiguration (the validated + fan-out device-scope write path).
-// idx < 0 is treated as a no-op (resource already absent).
-func (e *MoveResourceToClusterNodeExecutor) removeResourceFromDevice(
-	ctx context.Context,
-	stepName string,
-	startTime time.Time,
-	tenantID, stewardID string,
-	cfg *stewardtypes.StewardConfig,
-	idx int,
-) (workflow.StepResult, error) {
-	if idx < 0 {
-		return completedMoveResult(startTime), nil
+func (e *MoveResourceToClusterNodeExecutor) moveResource(ctx context.Context, execution *workflow.WorkflowExecution) error {
+	in, err := readConfigStepInputs(execution)
+	if err != nil {
+		return err
 	}
-	cfg.Resources = append(cfg.Resources[:idx], cfg.Resources[idx+1:]...)
-	if writeErr := e.configSvc.SetConfiguration(ctx, tenantID, stewardID, cfg); writeErr != nil {
-		err := fmt.Errorf("move_resource_to_cluster step %q: persist device config for steward %q: %w", stepName, stewardID, writeErr)
-		return failedMoveResult(startTime, err), err
+	clusterKey := &cfgconfig.ConfigKey{TenantID: in.tenantID, Namespace: "cluster-policies", Name: in.clusterName}
+	clusterCfg, err := e.readClusterConfig(ctx, clusterKey)
+	if err != nil {
+		return err
 	}
-	deliverConfig(ctx, e.deliver, tenantID, stewardID)
-	return completedMoveResult(startTime), nil
+	deviceCfg, err := readDeviceConfig(ctx, e.store, in)
+	if err != nil {
+		return err
+	}
+	deviceIdx := findHypervVMResource(deviceCfg.Resources, in.vmName)
+	clusterIdx := findHypervVMResource(clusterCfg.Resources, in.vmName)
+
+	switch {
+	case deviceIdx < 0 && clusterIdx < 0:
+		return errors.New("the hyperv.vm resource that vm_name names was not found in the device config or the cluster config; nothing to migrate")
+	case deviceIdx < 0:
+		return nil // Fully migrated: absent from the device, present in the cluster.
+	case clusterIdx < 0:
+		// Normal first run: write the resource to the cluster doc FIRST.
+		upsertResourceByName(clusterCfg, deviceCfg.Resources[deviceIdx])
+		if err := e.storeClusterConfig(ctx, clusterKey, clusterCfg); err != nil {
+			return err
+		}
+	case !reflect.DeepEqual(deviceCfg.Resources[deviceIdx].Config, clusterCfg.Resources[clusterIdx].Config):
+		// No writes.
+		return errors.New("conflicting definitions of the resource that vm_name names in the device config and the cluster config; manual reconciliation required")
+	}
+	// Here the cluster doc has the resource, from this run or from one that stopped before
+	// this point (identical Config). Remove it from the device doc SECOND.
+	deviceCfg.Resources = append(deviceCfg.Resources[:deviceIdx], deviceCfg.Resources[deviceIdx+1:]...)
+	return storeDeviceConfig(ctx, e.configSvc, e.deliver, in, deviceCfg)
+}
+
+// readClusterConfig returns the cluster doc under key. A missing one is not an error: it is
+// an empty config.
+func (e *MoveResourceToClusterNodeExecutor) readClusterConfig(ctx context.Context, key *cfgconfig.ConfigKey) (*stewardtypes.StewardConfig, error) {
+	var cfg stewardtypes.StewardConfig
+	entry, err := e.store.GetConfig(ctx, key)
+	if errors.Is(err, cfgconfig.ErrConfigNotFound) {
+		return &cfg, nil
+	}
+	if err != nil {
+		return nil, configStoreError("the cluster config that cluster_name names could not be read", err)
+	}
+	if yaml.Unmarshal(entry.Data, &cfg) != nil {
+		return nil, errors.New("the cluster config that cluster_name names is not readable YAML")
+	}
+	return &cfg, nil
+}
+
+func (e *MoveResourceToClusterNodeExecutor) storeClusterConfig(ctx context.Context, key *cfgconfig.ConfigKey, cfg *stewardtypes.StewardConfig) error {
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return errors.New("the changed cluster config could not be written as YAML")
+	}
+	err = e.store.StoreConfig(ctx, &cfgconfig.ConfigEntry{Key: key, Data: data, Format: cfgconfig.ConfigFormatYAML})
+	if err != nil {
+		return configStoreError("the cluster config that cluster_name names could not be stored", err)
+	}
+	return nil
 }
 
 // findHypervVMResource returns the index of the first ResourceConfig with the given name

@@ -2,9 +2,9 @@
 // Copyright 2026 Jordan Ritz
 package api
 
-// GET /api/v1/stewards/{id}/logs. Everything in a stored entry except its
-// steward, its tenant and the time it was received was written by the steward, which may be
-// compromised. It is data to show, never an input to a decision.
+// GET /api/v1/stewards/{id}/logs. The text, the fields and the times
+// of a stored entry come from the steward, which may be compromised. They are data to
+// show, never an input to a decision. Its steward and its tenant are set by the controller.
 
 import (
 	"context"
@@ -26,7 +26,11 @@ const (
 	// stewardLogDefaultWindow is the window of a request without since.
 	stewardLogDefaultWindow = 24 * time.Hour
 
-	// stewardLogMaxGaps is the most gaps one answer shows, newest first.
+	// stewardLogMaxBytes bounds the text of the entries in one answer. The newest
+	// 1000 entries are far below it, unless a steward fills its log with large ones.
+	stewardLogMaxBytes = 8 << 20
+
+	// stewardLogMaxGaps is the most gaps one answer shows. Of more it shows the newest.
 	stewardLogMaxGaps = 1000
 )
 
@@ -43,7 +47,8 @@ type stewardLogEvent struct {
 
 // stewardLogRecord is one logical event in the logs response. Correlated
 // detection+outcome pairs share a CorrelationID and are rolled into one record.
-// A detection with no outcome in the query window carries PendingOutcome=true
+// A detection with no outcome in the answer carries PendingOutcome=true, unless a filter
+// may have left the outcome out
 // (the "monitor fired, convergence never completed" wedge signal from ADR-012 §2).
 // A log entry is always a record of its own.
 type stewardLogRecord struct {
@@ -54,7 +59,7 @@ type stewardLogRecord struct {
 }
 
 // stewardLogGap is a span of entries that the endpoint dropped before it could
-// send them.
+// send them, or that reached the controller unreadable.
 type stewardLogGap struct {
 	From  time.Time `json:"from"`
 	To    time.Time `json:"to"`
@@ -136,7 +141,8 @@ func (s *Server) handleGetStewardLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 // stewardLastSeen is when the steward was last heard from, read as the steward
-// detail route reads it. It is nil for a steward never seen.
+// detail route reads it. It is the time of the registration for a
+// steward that has registered and sent no heartbeat, and nil when no time is known.
 func (s *Server) stewardLastSeen(ctx context.Context, stewardID string) *time.Time {
 	var seen time.Time
 	rec := s.durableStewardRecord(ctx, stewardID)
@@ -273,7 +279,7 @@ func parseStewardLogLevels(value string) ([]string, bool) {
 }
 
 // parseStewardLogTime parses since or until: a Go duration before now, or an
-// RFC 3339 time. Absent is the zero time.
+// RFC 3339 time. Absent is the zero time. A year that JSON cannot hold is refused.
 func parseStewardLogTime(value string, now time.Time) (time.Time, bool) {
 	if value == "" {
 		return time.Time{}, true
@@ -282,7 +288,7 @@ func parseStewardLogTime(value string, now time.Time) (time.Time, bool) {
 		return now.Add(-d), d >= 0
 	}
 	t, err := time.Parse(time.RFC3339, value)
-	return t, err == nil && !t.IsZero()
+	return t, err == nil && !t.IsZero() && t.UTC().Year() >= 1 && t.UTC().Year() <= 9999
 }
 
 // windowStart is since when given. Otherwise the window is the 24 hours that end
@@ -336,9 +342,29 @@ func (rd stewardLogReader) read(response *stewardLogsResponse, now time.Time) er
 		completeness.Truncated = true
 		entries = entries[:rd.params.tail]
 	}
+	if n := entriesWithin(entries, stewardLogMaxBytes); n < len(entries) {
+		completeness.Truncated = true
+		entries = entries[:n]
+	}
 	slices.Reverse(entries)
 	response.Events = rollupStewardLogsByCorrelationID(entries, rd.params.seesOutcomes())
 	return rd.readRemoved(completeness)
+}
+
+// entriesWithin is how many of entries, from the first on, fit in limit bytes. The
+// first one always does.
+func entriesWithin(entries []timeseries.LogEntry, limit int) int {
+	size := 0
+	for i, e := range entries {
+		size += len(e.Message) + len(e.Component) + len(e.CorrelationID)
+		for name, value := range e.Fields {
+			size += len(name) + len(value)
+		}
+		if size > limit && i > 0 {
+			return i
+		}
+	}
+	return len(entries)
 }
 
 // entryQuery selects the newest limit requested entries of the window.
@@ -461,8 +487,9 @@ func (p stewardLogParams) overlapsWindow(gap stewardLogGap, start time.Time) boo
 
 // rollupStewardLogsByCorrelationID turns entries, ordered oldest first, into
 // records in the order of their detection. Log entries, and events without a
-// correlation_id, are records of their own. Correlated events are merged into
-// one record (detection = earlier timestamp, outcome = later). A detection
+// correlation_id, are records of their own. The first two events with
+// one correlation_id are one record (detection = earlier timestamp, outcome = later), and
+// a steward sends no more. A detection
 // without an outcome is marked PendingOutcome=true, unless seesOutcomes is false:
 // the outcome may then be held and not shown. An outcome whose detection was cut
 // off is a record of its own.

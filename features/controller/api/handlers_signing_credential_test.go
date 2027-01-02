@@ -47,13 +47,12 @@ func generateSigningCredentialTestKey(t *testing.T) (*ecdsa.PrivateKey, string) 
 // (ADMIN_CERT_UNBOUND).
 func issueUnboundSigningCredentialAdminCert(t *testing.T, certMgr *cert.Manager, commonName string) *x509.Certificate {
 	t.Helper()
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:       commonName,
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
 	require.NoError(t, err)
 	return x509Cert
@@ -62,10 +61,10 @@ func issueUnboundSigningCredentialAdminCert(t *testing.T, certMgr *cert.Manager,
 // issueSigningCredentialAdminCert issues an mTLS admin certificate and binds it to a test
 // administrator account, usable to drive the full router path in tests, mirroring
 // TestHandleRotateSigningCert_AdminSuccess in handlers_certificates_test.go.
-func issueSigningCredentialAdminCert(t *testing.T, certMgr *cert.Manager, commonName string) *x509.Certificate {
+func issueSigningCredentialAdminCert(t *testing.T, server *Server, certMgr *cert.Manager, commonName string) *x509.Certificate {
 	t.Helper()
 	x509Cert := issueUnboundSigningCredentialAdminCert(t, certMgr, commonName)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 	return x509Cert
 }
 
@@ -88,7 +87,7 @@ func bindSigningCredentialAdminCert(t *testing.T, server *Server, adminCert *x50
 func TestHandleRequestSigningCredential_Success(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
 
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "operator-admin")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin")
 	accountID := bindSigningCredentialAdminCert(t, server, adminCert)
 	priv, pubPEM := generateSigningCredentialTestKey(t)
 
@@ -155,7 +154,7 @@ func TestHandleRequestSigningCredential_Success(t *testing.T) {
 func TestHandleRequestSigningCredential_ResponseNeverCarriesPrivateKeyMaterial(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
 
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "operator-admin-2")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-2")
 	accountID := bindSigningCredentialAdminCert(t, server, adminCert)
 	_, pubPEM := generateSigningCredentialTestKey(t)
 
@@ -212,7 +211,7 @@ func TestHandleRequestSigningCredential_MachineAssurance403(t *testing.T) {
 func TestHandleRequestSigningCredential_TenantScope_MismatchRejected(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
 
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "mismatched-admin")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "mismatched-admin")
 	_, pubPEM := generateSigningCredentialTestKey(t)
 	body, err := json.Marshal(SigningCredentialRequest{PublicKeyPEM: pubPEM})
 	require.NoError(t, err)
@@ -241,7 +240,7 @@ func TestHandleRequestSigningCredential_TenantScope_MismatchRejected(t *testing.
 func TestHandleRequestSigningCredential_UnsetScope_Returns403(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
 
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "unset-scope-admin")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "unset-scope-admin")
 	_, pubPEM := generateSigningCredentialTestKey(t)
 	body, err := json.Marshal(SigningCredentialRequest{PublicKeyPEM: pubPEM})
 	require.NoError(t, err)
@@ -291,7 +290,7 @@ func TestHandleRequestSigningCredential_BasicAssuranceGetsStepUp(t *testing.T) {
 func TestHandleRequestSigningCredential_NoPresenceTokenRejected(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
 
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "operator-admin-3")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-3")
 	_, pubPEM := generateSigningCredentialTestKey(t)
 	body, err := json.Marshal(SigningCredentialRequest{PublicKeyPEM: pubPEM})
 	require.NoError(t, err)
@@ -308,7 +307,7 @@ func TestHandleRequestSigningCredential_NoPresenceTokenRejected(t *testing.T) {
 
 func TestHandleRequestSigningCredential_MissingPublicKey_Returns400(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "operator-admin-4")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-4")
 
 	body, err := json.Marshal(SigningCredentialRequest{PublicKeyPEM: ""})
 	require.NoError(t, err)
@@ -327,7 +326,7 @@ func TestHandleRequestSigningCredential_MissingPublicKey_Returns400(t *testing.T
 
 func TestHandleRequestSigningCredential_InvalidJSON_Returns400(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "operator-admin-5")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-5")
 
 	req := httptest.NewRequest("POST", "/api/v1/signing-credential/request", strings.NewReader("{not json"))
 	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{adminCert}}
@@ -343,7 +342,7 @@ func TestHandleRequestSigningCredential_InvalidJSON_Returns400(t *testing.T) {
 
 func TestHandleRequestSigningCredential_RSAKeyRejected(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "operator-admin-6")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-6")
 
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -368,7 +367,7 @@ func TestHandleRequestSigningCredential_RSAKeyRejected(t *testing.T) {
 
 func TestHandleRequestSigningCredential_WrongCurveRejected(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "operator-admin-7")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-7")
 
 	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	require.NoError(t, err)
@@ -467,7 +466,7 @@ func TestRequestSigningCredential_SucceedsOnNonAuthoritativeNode(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
 	server.haManager = newNonAuthoritativeHAManager(t)
 
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "operator-admin-any-node")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin-any-node")
 	accountID := bindSigningCredentialAdminCert(t, server, adminCert)
 	priv, pubPEM := generateSigningCredentialTestKey(t)
 
@@ -524,7 +523,7 @@ func auditEntriesByAction(t *testing.T, server *Server, action string) []*busine
 // principal and the issued serial, with no PEM material.
 func TestHandleRequestSigningCredential_RecordsAuditEvent(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "operator-admin")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin")
 	accountID := bindSigningCredentialAdminCert(t, server, adminCert)
 	_, pubPEM := generateSigningCredentialTestKey(t)
 
@@ -559,7 +558,7 @@ func TestHandleRequestSigningCredential_RecordsAuditEvent(t *testing.T) {
 // produces no audit entry.
 func TestHandleRequestSigningCredential_Failure_RecordsNoAuditEvent(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "operator-admin")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin")
 	accountID := bindSigningCredentialAdminCert(t, server, adminCert)
 
 	req := httptest.NewRequest("POST", "/api/v1/signing-credential/request", strings.NewReader(`{"public_key_pem":"not-a-key"}`))
@@ -578,7 +577,7 @@ func TestHandleRequestSigningCredential_Failure_RecordsNoAuditEvent(t *testing.T
 // same request from an authenticated admin issues a credential and audits it.
 func TestHandleRequestSigningCredential_NoActor_Returns401(t *testing.T) {
 	server, certMgr := setupCertTestServer(t)
-	adminCert := issueSigningCredentialAdminCert(t, certMgr, "operator-admin")
+	adminCert := issueSigningCredentialAdminCert(t, server, certMgr, "operator-admin")
 	accountID := bindSigningCredentialAdminCert(t, server, adminCert)
 	_, pubPEM := generateSigningCredentialTestKey(t)
 	body, err := json.Marshal(SigningCredentialRequest{PublicKeyPEM: pubPEM})

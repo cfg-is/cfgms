@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	controller "github.com/cfgis/cfgms/api/proto/controller"
@@ -103,9 +104,10 @@ func ToProto(config *StewardConfig) (*controller.StewardConfig, error) {
 	}
 
 	return &controller.StewardConfig{
-		Steward:   stewardSettings,
-		Resources: resources,
-		Modules:   config.Modules,
+		Steward:         stewardSettings,
+		Resources:       resources,
+		Modules:         config.Modules,
+		RequiredModules: stewardtypes.RequiredModulesToProto(config.RequiredModules),
 	}, nil
 }
 
@@ -134,7 +136,8 @@ func FromProto(proto *controller.StewardConfig) (*StewardConfig, error) {
 				AllowLauncherDowngrade: proto.Steward.AllowLauncherDowngrade,
 			},
 		},
-		Modules: proto.Modules,
+		Modules:         proto.Modules,
+		RequiredModules: stewardtypes.RequiredModulesFromProto(proto.RequiredModules),
 	}
 
 	config.Steward.DriftMode = DriftMode(proto.Steward.DriftMode)
@@ -181,8 +184,8 @@ func FromProto(proto *controller.StewardConfig) (*StewardConfig, error) {
 	// Convert resources
 	config.Resources = make([]ResourceConfig, len(proto.Resources))
 	for i, res := range proto.Resources {
-		// Convert protobuf Struct to map
 		configMap := res.Config.AsMap()
+		wholeNumbersToInt(configMap)
 
 		config.Resources[i] = ResourceConfig{
 			Name:   res.Name,
@@ -192,4 +195,26 @@ func FromProto(proto *controller.StewardConfig) (*StewardConfig, error) {
 	}
 
 	return config, nil
+}
+
+// wholeNumbersToInt replaces, in place and at every depth, each float64 in v that
+// is a whole number an int can hold with that int, and returns v. A protobuf
+// Struct holds every number as a float64; a module expects the type that YAML
+// gives the number.
+func wholeNumbersToInt(v interface{}) interface{} {
+	switch value := v.(type) {
+	case float64:
+		if value == math.Trunc(value) && value >= math.MinInt && value < -math.MinInt {
+			return int(value)
+		}
+	case map[string]interface{}:
+		for key, item := range value {
+			value[key] = wholeNumbersToInt(item)
+		}
+	case []interface{}:
+		for i, item := range value {
+			value[i] = wholeNumbersToInt(item)
+		}
+	}
+	return v
 }

@@ -6,6 +6,7 @@ package database
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -485,4 +486,37 @@ func TestDatabaseRateCounterStore_IncrementWindowEmptyKeyRejected(t *testing.T) 
 	_, ws, err := store.IncrementWindow(context.Background(), "", time.Minute)
 	require.Error(t, err)
 	assert.True(t, ws.IsZero())
+}
+
+func TestDatabaseRateCounterStore_AddWindowAddsAnAmountAndStopsAtTheColumnMaximum(t *testing.T) {
+	store := newTestRateCounterStore(t)
+	ctx := context.Background()
+	key := "route-a:amount"
+
+	count, start, err := store.AddWindow(ctx, key, time.Hour, 40)
+	require.NoError(t, err)
+	assert.Equal(t, 40, count)
+
+	count, again, err := store.AddWindow(ctx, key, time.Hour, 2)
+	require.NoError(t, err)
+	assert.Equal(t, 42, count)
+	assert.True(t, start.Equal(again), "one window")
+
+	for _, amount := range []int{business.MaxRateCounterCount, math.MaxInt} {
+		count, _, err = store.AddWindow(ctx, key, time.Hour, amount)
+		require.NoError(t, err)
+		assert.Equal(t, business.MaxRateCounterCount, count)
+	}
+	count, _, err = store.IncrementWindow(ctx, key, time.Hour)
+	require.NoError(t, err)
+	assert.Equal(t, business.MaxRateCounterCount, count)
+
+	count, _, err = store.AddWindow(ctx, "route-a:amount-new", time.Hour, math.MaxInt)
+	require.NoError(t, err)
+	assert.Equal(t, business.MaxRateCounterCount, count, "a new key is capped too")
+
+	for _, amount := range []int{0, -1} {
+		_, _, err = store.AddWindow(ctx, key, time.Hour, amount)
+		assert.Error(t, err, "amount %d", amount)
+	}
 }

@@ -1089,6 +1089,7 @@ func readRootFileTail(root *os.Root, rel string) ([]byte, error) {
 // the hold stays until it finishes.
 func (r *repairer) finish(ctx context.Context, repairID string) {
 	err := r.complete(ctx, repairID)
+	reportControllerRoot(nil, err, r.logger)
 	switch {
 	case errors.Is(err, errRepairTransient):
 		r.mu.Lock()
@@ -1331,6 +1332,20 @@ func (r *repairer) httpClient(id *StewardIdentity) (*registration.HTTPClient, er
 	return httpc, nil
 }
 
+// checkRoot requires the answer to come from the controller root id is pinned to. A
+// refused answer is retried with the same keys.
+func (r *repairer) checkRoot(dir string, id *StewardIdentity, st *repairState, resp *registration.RefreshCompleteResponse) error {
+	installCA, err := loadInstallCAPEM(id, r.logger)
+	if err != nil {
+		r.logger.Warn("Installed CA file is not usable; comparing with the stored CA alone",
+			"operation", "repair", "error", logging.SanitizeLogValue(err.Error()))
+	}
+	if _, _, err := readmittedCA(dir, id, trustSourceFromMode(id.TrustMode), installCA, resp, st.ClientKeyPEM); err != nil {
+		return fmt.Errorf("%w: %w", errRepairTransient, err)
+	}
+	return nil
+}
+
 // persist stores the accepted credential: the new certificate and mTLS key, the
 // identity record with the new key, then the new identity key; the old
 // certificates go last. A crash before the promotion leaves the old identity key
@@ -1339,6 +1354,9 @@ func (r *repairer) persist(dir string, id *StewardIdentity, ks identity.KeyStore
 	fullChain := resp.ClientCert + resp.IssuerChain
 	if _, err := tls.X509KeyPair([]byte(fullChain), []byte(st.ClientKeyPEM)); err != nil {
 		return fmt.Errorf("the issued certificate does not match the new mTLS key: %w", err)
+	}
+	if err := r.checkRoot(dir, id, st, resp); err != nil {
+		return err
 	}
 	certMgr, err := cert.NewManager(&cert.ManagerConfig{StoragePath: dir, LoadExistingCA: true})
 	if err != nil {

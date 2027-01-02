@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
@@ -120,6 +119,11 @@ type staticRunFleetQuery struct {
 
 func (q *staticRunFleetQuery) Search(_ context.Context, _ fleet.Filter) ([]fleet.StewardResult, error) {
 	return q.results, nil
+}
+
+func (q *staticRunFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := q.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
 }
 
 func (q *staticRunFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, error) {
@@ -271,17 +275,15 @@ func signedOperatorEnvelopeFieldsWithMarker(t *testing.T, server *Server, conten
 	t.Helper()
 	require.NotNil(t, server.certManager, "test server must have a certManager to sign an operator envelope")
 
-	operator, err := server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
+	operator := issueTestOperatorCert(t, server.certManager, &cert.ClientCertConfig{
 		CommonName:       "test-operator",
 		ValidityDays:     1,
-		KeySize:          2048,
 		ClientID:         "test-operator",
 		TemplateModifier: marker,
 	})
-	require.NoError(t, err)
 
 	nonceBytes := make([]byte, 16)
-	_, err = rand.Read(nonceBytes)
+	_, err := rand.Read(nonceBytes)
 	require.NoError(t, err)
 
 	envelope := operatorpayload.Envelope{
@@ -1101,16 +1103,38 @@ func TestPostRunCommand_RejectedBlastRadius_AuditedAsBoundViolation(t *testing.T
 	require.NotNil(t, found.Details)
 	reason, _ := found.Details["rejection_reason"].(string)
 	assert.Contains(t, reason, "exceeds tenant bound", "the record must name the rejection as a blast-radius bound violation")
-	// The payload is identified by digest, never stored verbatim: an investigator
-	// holding a candidate payload can confirm it is the one dispatched, while an
-	// operator payload carrying an inline credential never reaches the audit store.
-	wantDigest := sha256.Sum256([]byte("echo audit-me"))
-	assert.Equal(t, hex.EncodeToString(wantDigest[:]), found.Details["payload_sha256"],
-		"the audit record must identify the payload by its SHA-256 digest")
+	// The payload is identified by a keyed digest, never stored verbatim.
+	requireKeyedPayloadDigest(t, server, found, rawContent)
 	assert.Equal(t, "13", found.Details["payload_bytes"],
 		"the audit record must carry the payload byte length")
 	assert.NotContains(t, found.Details, "payload",
 		"the audit record must never carry the literal payload text")
+}
+
+// requireKeyedPayloadDigest asserts that entry names payload by the digest keyed with the
+// controller secret, for the entry's tenant.
+func requireKeyedPayloadDigest(t *testing.T, server *Server, entry *business.AuditEntry, payload []byte) {
+	t.Helper()
+	digest, keyID, err := controllerrun.NewPayloadDigester(server.GetSecretStore(), nil).
+		Digest(context.Background(), entry.TenantID, payload)
+	require.NoError(t, err)
+	require.Equal(t, digest, entry.Details["payload_hmac_sha256"])
+	require.Equal(t, keyID, entry.Details["payload_key_id"])
+	require.NotContains(t, entry.Details, "payload_sha256")
+}
+
+// A dispatch whose digest key cannot be loaded is still audited, and says so.
+func TestOperatorPayloadDispatchAudit_WithoutTheDigestKey(t *testing.T) {
+	server, _, _ := setupRunServer(t, nil)
+	server.payloadDigester = controllerrun.NewPayloadDigester(nil, nil)
+	server.emitOperatorPayloadDispatchAudit(context.Background(), "test-tenant", "caller",
+		auditedPayload{content: []byte("echo hi")}, "cred", []string{"s-1"}, "run-1", business.AuditResultSuccess, "")
+
+	details := dispatchAuditDetails(t, server, "test-tenant")
+	assert.Equal(t, payloadDigestUnavailable, details["payload_hmac_sha256"])
+	assert.NotContains(t, details, "payload_key_id")
+	assert.Equal(t, "7", details["payload_bytes"])
+	assert.Equal(t, "run-1", details["run_id"])
 }
 
 // ---- Tenant isolation (IDOR prevention) -------------------------------------
@@ -1392,6 +1416,11 @@ func (errorRunFleetQuery) Search(_ context.Context, _ fleet.Filter) ([]fleet.Ste
 	return nil, errors.New("fleet store unavailable")
 }
 
+func (q errorRunFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := q.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
+}
+
 func (errorRunFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, error) {
 	return 0, errors.New("fleet store unavailable")
 }
@@ -1486,6 +1515,11 @@ func (q deviceFilteringRunFleetQuery) Search(ctx context.Context, f fleet.Filter
 		}
 	}
 	return out, nil
+}
+
+func (q deviceFilteringRunFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := q.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
 }
 
 func (q deviceFilteringRunFleetQuery) Count(ctx context.Context, f fleet.Filter) (int, error) {
@@ -1921,6 +1955,11 @@ type countingFleetQuery struct {
 func (q *countingFleetQuery) Search(ctx context.Context, f fleet.Filter) ([]fleet.StewardResult, error) {
 	q.searches.Add(1)
 	return q.FleetQuery.Search(ctx, f)
+}
+
+func (q *countingFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := q.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
 }
 
 // setupCrossingRunServer is a run server over the real fleet.MemoryQuery with a

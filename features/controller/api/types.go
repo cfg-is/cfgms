@@ -65,6 +65,10 @@ type StewardInfo struct {
 	DNA                     *DNAInfo          `json:"dna,omitempty"`
 	// Hidden is the operator-controlled fleet-view visibility flag (Issue #2918).
 	Hidden bool `json:"hidden,omitempty"`
+	// DNAUnreadable reports that the stored DNA of the steward could not be read, so a
+	// selector on DNA cannot decide it (see stewardsUndecidedHeader). Set in the steward
+	// lists.
+	DNAUnreadable bool `json:"dna_unreadable,omitempty"`
 	// Tags are the steward's operator-assigned tags (Issue #4595). Omitted when empty.
 	Tags []string `json:"tags,omitempty"`
 	// ClockOffsetMs is the steward clock minus the controller clock in
@@ -89,11 +93,31 @@ type StewardInfo struct {
 	// non-healthy status, read from the durable record so every controller node
 	// returns the same answer. Omitted when the steward reports none.
 	HealthReasons []HealthReasonInfo `json:"health_reasons,omitempty"`
+	// Removal is the requested removal of the agent from the device, read from the
+	// durable record. Omitted when none was requested.
+	Removal *AgentRemovalView `json:"removal,omitempty"`
+	// NeverConnected is set for a registered steward that has had no connection recorded.
+	NeverConnected *NeverConnectedInfo `json:"never_connected,omitempty"`
 	// TamperCodes are the tamper codes of the last alarm, kept until an operator
 	// restores or bans the steward even after a healthy heartbeat replaces the live
 	// reasons. Read from the latest steward_tamper_alarm audit event, capped and
 	// sanitized; present only for a tampered steward.
 	TamperCodes []string `json:"tamper_codes,omitempty"`
+	// Compliance is the steward's compliance verdict. Only GET /stewards/{id} sets it,
+	// and there it is always present; a caller who may not read the verdict gets the
+	// reason in its Error field.
+	Compliance *StewardComplianceInfo `json:"compliance,omitempty"`
+}
+
+// NeverConnectedInfo describes a steward that registered and has not opened its control
+// connection.
+type NeverConnectedInfo struct {
+	RegisteredAt time.Time `json:"registered_at"`
+	// WaitingSeconds is the time since RegisteredAt on the controller clock, never negative.
+	WaitingSeconds int64 `json:"waiting_seconds"`
+	// LastAttemptAt is the time of the last reported failed connection attempt, nil when
+	// none was reported.
+	LastAttemptAt *time.Time `json:"last_attempt_at,omitempty"`
 }
 
 // HealthReasonInfo is one machine-readable health reason in an API response.
@@ -176,13 +200,19 @@ type CertificateProvisionResult struct {
 
 // RoleInfo represents role information
 type RoleInfo struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	Permissions []string  `json:"permissions"`
-	TenantID    string    `json:"tenant_id"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Permissions []string `json:"permissions"`
+	TenantID    string   `json:"tenant_id"`
+	// QuerySetID is the query set of the role. Omitted in a create it is the
+	// minimal technician set; omitted in an update the set is kept.
+	QuerySetID string `json:"query_set_id,omitempty"`
+	// QueryLimit is the number of questions one holder of the role may ask in a
+	// minute. Omitted in a create it is the default; an update does not change it.
+	QueryLimit int32     `json:"query_limit,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // SubjectInfo represents subject information
@@ -382,4 +412,22 @@ func ValidationErrorFromProto(err *controller.ValidationError) ValidationError {
 		Code:       err.Code,
 		Suggestion: err.Suggestion,
 	}
+}
+
+// AgentRemovalView is the state of a requested removal of the agent.
+type AgentRemovalView struct {
+	ID string `json:"id"`
+	// State is "pending", "waiting_signature", "sent", "started", "finished",
+	// "failed" or "cancelled".
+	State       string     `json:"state"`
+	RequestedAt time.Time  `json:"requested_at"`
+	RequestedBy string     `json:"requested_by,omitempty"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+	SentAt      *time.Time `json:"sent_at,omitempty"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	EndedAt     *time.Time `json:"ended_at,omitempty"`
+	// Reason says why the removal failed, waits or was cancelled.
+	Reason string `json:"reason,omitempty"`
+	// Left holds notes of what stays on the device.
+	Left []string `json:"left,omitempty"`
 }

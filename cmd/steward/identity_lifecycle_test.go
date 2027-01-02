@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,10 +31,10 @@ import (
 	"github.com/cfgis/cfgms/features/steward/client"
 	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/pkg/cert"
+	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
-	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	dataplaneGRPC "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/registration/identity"
@@ -59,6 +60,8 @@ type lifecycleHarness struct {
 
 	server   *grpcCP.Provider
 	endpoint *testEndpoint
+	// heartbeats holds the first heartbeats the controller received.
+	heartbeats chan *cpTypes.Heartbeat
 
 	mu         sync.Mutex
 	handshakes []string // serial of the client certificate presented on each handshake
@@ -98,9 +101,16 @@ func newLifecycleHarnessMode(t *testing.T, completeMode string, initialAge, init
 // address and the server certificate.
 func newLifecycleServer(t *testing.T, completeMode string, renewedLifetime time.Duration) (*lifecycleHarness, string, string) {
 	t.Helper()
-	controller := newReadmitTestController(t, completeMode)
+	return newLifecycleServerOn(t, newReadmitTestController(t, completeMode), renewedLifetime)
+}
+
+// newLifecycleServerOn is newLifecycleServer for an existing controller. The
+// transport trusts client certificates under the CA the controller names now.
+func newLifecycleServerOn(t *testing.T, controller *readmitTestController, renewedLifetime time.Duration) (*lifecycleHarness, string, string) {
+	t.Helper()
 	controller.lifetime = renewedLifetime
-	h := &lifecycleHarness{controller: controller, dir: t.TempDir(), ks: newReadmitKeyStore(t)}
+	h := &lifecycleHarness{controller: controller, dir: t.TempDir(), ks: newReadmitKeyStore(t),
+		heartbeats: make(chan *cpTypes.Heartbeat, 16)}
 	h.endpoint = newTestEndpoint(t, h.ks.DeviceID())
 
 	serverCert := controller.serverCert
@@ -131,6 +141,13 @@ func newLifecycleServer(t *testing.T, completeMode string, renewedLifetime time.
 		"grpc_server": grpcServer,
 	}))
 	require.NoError(t, server.Start(context.Background()))
+	require.NoError(t, server.SubscribeHeartbeats(context.Background(), func(_ context.Context, hb *cpTypes.Heartbeat) error {
+		select {
+		case h.heartbeats <- hb:
+		default:
+		}
+		return nil
+	}))
 	require.NoError(t, server.SubscribeEvents(context.Background(), nil, h.endpoint.recordEvent))
 	require.NoError(t, server.SubscribeResponses(context.Background(), h.endpoint.recordResponse))
 	transportpb.RegisterStewardTransportServer(grpcServer, &testTransportServer{control: server.ServerHandler(), endpoint: h.endpoint})
@@ -154,13 +171,6 @@ func (h *lifecycleHarness) connect(t *testing.T, connect func(context.Context, c
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	// The data plane provider is process-global; release it for the next test,
-	// also when the connect below fails after starting it.
-	t.Cleanup(func() {
-		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer dcancel()
-		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
-	})
 	// The bound cancels the harness context, which also governs the established
 	// session, so it is armed only for the connect.
 	tc, err := connect(ctx, cancel)
@@ -196,12 +206,24 @@ func (s *testTransportServer) ControlChannel(stream grpc.BidiStreamingServer[tra
 	return s.control.ControlChannel(stream)
 }
 
+// SyncDNA serves the full DNA sync with the controller's DNAHandler when the test
+// set one.
+func (s *testTransportServer) SyncDNA(stream grpc.ClientStreamingServer[transportpb.DNAChunk, transportpb.DNASyncResponse]) error {
+	if h := s.endpoint.dnaHandler.Load(); h != nil {
+		return h.HandleGRPC(stream)
+	}
+	return s.UnimplementedStewardTransportServer.SyncDNA(stream)
+}
+
 // SyncConfig records the client certificate of the fetch and answers it with the
 // controller's ConfigHandler.
 func (s *testTransportServer) SyncConfig(req *transportpb.ConfigSyncRequest, stream grpc.ServerStreamingServer[transportpb.ConfigChunk]) error {
 	serial, err := peerSerial(stream.Context())
 	if err != nil {
 		return status.Error(codes.Unauthenticated, "mTLS certificate required")
+	}
+	if s.endpoint.refusePulls.Load() {
+		return controlplaneInterfaces.NewLockedDownError()
 	}
 	if s.endpoint.takeUnanswered() {
 		<-stream.Context().Done()
@@ -210,6 +232,17 @@ func (s *testTransportServer) SyncConfig(req *transportpb.ConfigSyncRequest, str
 	signer := s.endpoint.recordFetch(serial)
 	return controllerTransport.NewConfigHandler(s.endpoint.configSvc, logging.NewNoopLogger(), signer).
 		WithControllerService(s.endpoint.controllerSvc).HandleGRPC(stream.Context(), req, stream)
+}
+
+// LogStream holds its stream open without an answer while silentLogs is set, as when
+// the controller's log store stalls. Otherwise the endpoint takes no logs.
+func (s *testTransportServer) LogStream(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
+	if !s.endpoint.silentLogs.Load() {
+		return s.UnimplementedStewardTransportServer.LogStream(stream)
+	}
+	s.endpoint.silentStreams.Add(1)
+	<-stream.Context().Done()
+	return stream.Context().Err()
 }
 
 func peerSerial(ctx context.Context) (string, error) {
@@ -229,6 +262,10 @@ type testEndpoint struct {
 	stewardID     string // the common name of the steward's client certificate
 	controllerSvc *service.ControllerService
 	configSvc     *service.ConfigurationServiceV2
+	refusePulls   atomic.Bool // SyncConfig answers with the typed lockdown refusal
+	silentLogs    atomic.Bool // LogStream holds its stream open and answers nothing
+	silentStreams atomic.Int64
+	dnaHandler    atomic.Pointer[controllerTransport.DNAHandler]
 
 	mu        sync.Mutex
 	signer    signature.Signer // nil until a configuration is assigned

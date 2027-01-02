@@ -307,7 +307,7 @@ func TestCompaction_WritesOfOtherStoresWaitForTheLock(t *testing.T) {
 			return err
 		},
 		func() error {
-			changed, err := updater.UpdateTriggerState(ctx, trigger.ID, trigger.UpdatedAt, "paused", trigger.ConfigPayload, time.Now().UTC())
+			changed, err := updater.UpdateTriggerState(ctx, trigger.ID, business.TriggerVersion{UpdatedAt: trigger.UpdatedAt}, "paused", trigger.ConfigPayload, time.Now().UTC())
 			if err == nil && !changed {
 				err = errors.New("the trigger was not changed")
 			}

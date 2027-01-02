@@ -43,6 +43,16 @@ type cloneEnv struct {
 	tokenSt   registration.Store
 	regToken  string
 	deviceKey ed25519.PublicKey
+	// onRequest, when set, changes each request before its handler sees it.
+	onRequest func(*http.Request) *http.Request
+}
+
+// handler returns h behind onRequest.
+func (e *cloneEnv) handler(h http.HandlerFunc) http.HandlerFunc {
+	if e.onRequest == nil {
+		return h
+	}
+	return func(w http.ResponseWriter, r *http.Request) { h(w, e.onRequest(r)) }
 }
 
 // newCloneEnv builds a server with real audit, steward, pending and cert stores,
@@ -87,8 +97,7 @@ func (e *cloneEnv) issueClientCerts(t *testing.T, stewardID string, n int) []str
 	t.Helper()
 	serials := make([]string, 0, n)
 	for i := 0; i < n; i++ {
-		c, err := e.certMgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
-		require.NoError(t, err)
+		c := issueTestClientCert(t, e.certMgr, &cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
 		serials = append(serials, c.SerialNumber)
 	}
 	return serials
@@ -450,7 +459,7 @@ func (e *cloneEnv) link(oldID, pendingID string, confirm bool) *httptest.Respons
 	if confirm {
 		body["confirm_live"] = true
 	}
-	return callClone(e.server.handleMoveIdentity, http.MethodPost, "/", map[string]string{"id": oldID}, cloneTenant, body)
+	return callClone(e.handler(e.server.handleMoveIdentity), http.MethodPost, "/", map[string]string{"id": oldID}, cloneTenant, body)
 }
 
 // liveSerials returns the client-certificate serials issued for cn that are not revoked.
@@ -519,6 +528,7 @@ func TestLinkLockedCopy_RetiresCopyRebindsOldAndSupersedesEntry(t *testing.T) {
 func TestLinkLockedCopy_OldRecordKeepsActiveStatus(t *testing.T) {
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-old-act", cloneTenant, cloneDeviceA, business.StewardStatusActive)
+	env.issueClientCerts(t, "steward-old-act", 1)
 	_, entry := env.admitLocked(t, "steward-old-act")
 	require.Equal(t, http.StatusOK, env.link("steward-old-act", entry.PendingID, false).Code)
 	old, err := env.steward.GetSteward(context.Background(), "steward-old-act")
@@ -535,6 +545,7 @@ func TestLinkLockedCopy_RequiresStrongAssurance(t *testing.T) {
 func TestLinkLockedCopy_LiveOldRecordNeedsConfirmation(t *testing.T) {
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-old-live", cloneTenant, cloneDeviceA, business.StewardStatusTampered)
+	env.issueClientCerts(t, "steward-old-live", 1)
 	require.NoError(t, env.steward.UpdateHeartbeat(context.Background(), "steward-old-live", "1.0.0"))
 	copyID, entry := env.admitLocked(t, "steward-old-live")
 
@@ -594,6 +605,7 @@ func (f *failingApproveStore) UpdateStatus(ctx context.Context, id, status strin
 func TestLinkLockedCopy_RebindFailureLeavesOldRecordUntouchedAndRetryCompletes(t *testing.T) {
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-old-rb", cloneTenant, cloneDeviceA, business.StewardStatusTampered)
+	env.issueClientCerts(t, "steward-old-rb", 1)
 	copyID, entry := env.admitLocked(t, "steward-old-rb")
 	env.server.SetStewardStore(&failingRebindStore{StewardStore: env.steward, failures: 1})
 
@@ -716,6 +728,7 @@ func TestMoveIdentity_OrdinaryMoveStillRefusesTamperedSource(t *testing.T) {
 func TestMoveIdentity_RepeatedOrdinaryMoveDoesNotSupersede(t *testing.T) {
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-mv-rep", cloneTenant, cloneDeviceA, business.StewardStatusActive)
+	env.issueClientCerts(t, "steward-mv-rep", 1)
 	env.addPending(t, "pending-mv-rep", cloneTenant, "steward-mv-rep", cloneDeviceB)
 	require.Equal(t, http.StatusOK, env.link("steward-mv-rep", "pending-mv-rep", false).Code)
 	rec := env.link("steward-mv-rep", "pending-mv-rep", false)
@@ -723,4 +736,20 @@ func TestMoveIdentity_RepeatedOrdinaryMoveDoesNotSupersede(t *testing.T) {
 	entry, err := env.server.pendingStore.GetPendingByID(context.Background(), "pending-mv-rep")
 	require.NoError(t, err)
 	assert.Equal(t, business.PendingRegistrationStatusApproved, entry.Status)
+}
+
+// TestMoveIdentity_StatusChangesBeforeClaim changes the status of the steward between the
+// move and the poll of the queued machine.
+func TestMoveIdentity_StatusChangesBeforeClaim(t *testing.T) {
+	env := newCloneEnv(t)
+	env.addSteward(t, "steward-mv-gone", cloneTenant, cloneDeviceA, business.StewardStatusActive)
+	env.issueClientCerts(t, "steward-mv-gone", 1)
+	env.addPending(t, "pending-mv-gone", cloneTenant, "steward-mv-gone", cloneDeviceB)
+	rec := serveAdmin(t, env.server, http.MethodPost, "/api/v1/stewards/steward-mv-gone/identity/move", `{"pending_id":"pending-mv-gone"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	deleteSteward(t, env.server, "steward-mv-gone")
+
+	rec = env.pollRegistration("pending-mv-gone")
+
+	env.requireRefusedClaim(t, rec, "pending-mv-gone", business.StewardStatusDeregistered)
 }

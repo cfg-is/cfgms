@@ -255,7 +255,7 @@ func (c *compositeTransportServer) Terminal(stream grpc.BidiStreamingServer[tran
 }
 
 // OsqueryQuery is handled directly by the osquery handler. The steward opens
-// this bidi stream to receive ad-hoc catalog query requests from the controller
+// this bidi stream to receive live query requests from the controller
 // and return result rows. The handler enforces mTLS peer authentication.
 func (c *compositeTransportServer) OsqueryQuery(stream grpc.BidiStreamingServer[transportpb.OsqueryQueryResponse, transportpb.OsqueryQueryRequest]) error {
 	if c.osqueryHandler != nil {

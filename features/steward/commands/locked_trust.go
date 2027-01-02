@@ -807,8 +807,7 @@ func hasX509Proof(cmd *cpTypes.Command) bool {
 // hasX509ProofKeys reports whether all three X.509 proof params named by keys are
 // non-empty strings.
 func hasX509ProofKeys(cmd *cpTypes.Command, keys x509ProofKeys) bool {
-	return stringParam(cmd, keys.algorithm) != "" && stringParam(cmd, keys.value) != "" &&
-		stringParam(cmd, keys.publicKey) != ""
+	return keys.allSet(func(key string) string { return stringParam(cmd, key) })
 }
 
 func hasWebAuthnProof(cmd *cpTypes.Command) bool {

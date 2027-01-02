@@ -505,7 +505,15 @@ func TestSharedRunStore_OlderNodeKeepsTheOlderFormUntilItIsGone(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, text, got.InlineContent, runID)
 	}
-	var floor int
-	require.NoError(t, db.QueryRow(`SELECT min_node_version FROM cfgms_schema_version WHERE id = 1`).Scan(&floor))
-	assert.Equal(t, 4, floor, "the version gate refuses a node that does not read them from here on")
+	floor := func() (version int) {
+		require.NoError(t, db.QueryRow(`SELECT min_node_version FROM cfgms_schema_version WHERE id = 1`).Scan(&version))
+		return version
+	}
+	assert.GreaterOrEqual(t, floor(), 2, "the version gate refuses a node that does not read them from here on")
+	// The step for the trigger configurations is a transaction of its own. The first pass of
+	// one of the stores above may be the one that applies it, a moment later.
+	for end := time.Now().Add(10 * time.Second); floor() != 4 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	assert.Equal(t, 4, floor(), "and one that does not read encrypted trigger configurations")
 }
