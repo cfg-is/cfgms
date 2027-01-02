@@ -234,11 +234,7 @@ func TestTriggerSetupAudit_TenantsThatCannotBeRead(t *testing.T) {
 	ctx := ctxFor(alice, tsMSPA)
 	require.NoError(t, f.mgr.CreateTrigger(ctx, setupTrigger("rd", "1.0.0", clientsScope())))
 
-	v, ok := testTenantStores.Load(f.server.tenantManager)
-	require.True(t, ok)
-	healthy := f.server.tenantManager
-	t.Cleanup(func() { f.server.tenantManager = healthy })
-	f.server.tenantManager = tenant.NewManager(childListingFailingStore{Store: v.(tenant.Store)}, nil)
+	f.useTenantStore(t, func(real tenant.Store) tenant.Store { return childListingFailingStore{Store: real} })
 
 	err := f.mgr.UpdateTrigger(ctx, setupTrigger("rd", "1.0.0", nil))
 	require.ErrorIs(t, err, trigger.ErrSetupAuditUnavailable)
@@ -276,11 +272,7 @@ func TestTriggerSetupAudit_OneTenantThatCannotBeRead(t *testing.T) {
 	ctx := ctxFor(alice, tsMSPA)
 	require.NoError(t, f.mgr.CreateTrigger(ctx, setupTrigger("one", "1.0.0", tenantsScope(scClient1, scClient2))))
 
-	v, ok := testTenantStores.Load(f.server.tenantManager)
-	require.True(t, ok)
-	healthy := f.server.tenantManager
-	t.Cleanup(func() { f.server.tenantManager = healthy })
-	f.server.tenantManager = tenant.NewManager(ancestryFailingFor{Store: v.(tenant.Store), id: scClient1}, nil)
+	f.useTenantStore(t, func(real tenant.Store) tenant.Store { return ancestryFailingFor{Store: real, id: scClient1} })
 
 	require.NoError(t, f.mgr.DisableTrigger(ctx, "one"))
 	created, disabled := okRecord("trigger.create", true), okRecord("trigger.disable", true)
