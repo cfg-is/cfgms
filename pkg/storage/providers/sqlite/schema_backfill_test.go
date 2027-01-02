@@ -1694,3 +1694,86 @@ func TestInitializeSchema_AddsSubjectQuerySetColumn(t *testing.T) {
 	assert.Equal(t, "Renamed", subject.DisplayName)
 	assert.Equal(t, "all", subject.QuerySetId)
 }
+
+// An existing database gains rbac_query_sets.openings: its sets keep their content
+// and have no opening, and the previous version still writes the table.
+func TestInitializeSchema_AddsQuerySetOpenings(t *testing.T) {
+	ctx := context.Background()
+	db := openMemDB(t)
+	_, err := db.ExecContext(ctx, `CREATE TABLE rbac_query_sets (
+		id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '', fact_kinds TEXT NOT NULL DEFAULT '[]',
+		table_names TEXT NOT NULL DEFAULT '[]', allow_raw INTEGER NOT NULL DEFAULT 0,
+		version INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`)
+	require.NoError(t, err)
+	const oldInsert = `INSERT INTO rbac_query_sets
+		(id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version, created_at, updated_at)
+		VALUES (?, 'tenant-a', ?, 'desk', '["os"]', '["processes"]', 1, 4, 10, 20)`
+	_, err = db.ExecContext(ctx, oldInsert, "old-set", "Old")
+	require.NoError(t, err)
+
+	require.NoError(t, initializeSchema(ctx, db))
+	require.NoError(t, initializeSchema(ctx, db), "a second open")
+	_, err = db.ExecContext(ctx, oldInsert, "old-node-set", "Old node")
+	require.NoError(t, err)
+
+	store := &SQLiteRBACStore{db: db}
+	for _, id := range []string{"old-set", "old-node-set"} {
+		set, err := store.GetQuerySet(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, "desk", set.Description)
+		assert.Equal(t, []string{"os"}, set.FactKinds)
+		assert.Equal(t, []string{"processes"}, set.Tables)
+		assert.True(t, set.AllowRaw)
+		assert.Equal(t, int64(4), set.Version)
+		assert.Empty(t, set.Openings)
+	}
+}
+
+// An update of the previous version does not name the openings column and leaves it as it
+// was. The openings of the older version of the set do not count after it.
+func TestRBACStore_OlderVersionVoidsOpenings(t *testing.T) {
+	ctx := context.Background()
+	db := openMemDB(t)
+	require.NoError(t, initializeSchema(ctx, db))
+	store := &SQLiteRBACStore{db: db}
+	now := time.Now().UTC()
+	require.NoError(t, store.StoreQuerySet(ctx, &business.QuerySet{
+		ID: "opened", TenantID: "tenant-a", Name: "opened", Tables: []string{"shell_history"}, Version: 1,
+		CreatedAt: now, UpdatedAt: now,
+		Openings: []business.QuerySetOpening{{Table: "shell_history", OpenedBy: "account-1", Signature: []byte{1}}},
+	}))
+	set, err := store.GetQuerySet(ctx, "opened")
+	require.NoError(t, err)
+	require.NotNil(t, set.Opening("shell_history"))
+
+	_, err = db.ExecContext(ctx, `UPDATE rbac_query_sets
+		SET name = 'opened', description = '', fact_kinds = '[]', table_names = '["shell_history"]', allow_raw = 1,
+			version = 2, updated_at = 30
+		WHERE id = 'opened' AND tenant_id = 'tenant-a' AND version < 2`)
+	require.NoError(t, err)
+	set, err = store.GetQuerySet(ctx, "opened")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), set.Version)
+	assert.Empty(t, set.Openings)
+}
+
+// Openings that cannot be read are an error, not a set without openings.
+func TestRBACStore_QuerySetUnreadableOpenings(t *testing.T) {
+	ctx := context.Background()
+	db := openMemDB(t)
+	require.NoError(t, initializeSchema(ctx, db))
+	store := &SQLiteRBACStore{db: db}
+	now := time.Now().UTC()
+	require.NoError(t, store.StoreQuerySet(ctx, &business.QuerySet{
+		ID: "bad", TenantID: "tenant-a", Name: "bad", Version: 1, CreatedAt: now, UpdatedAt: now,
+	}))
+	for _, stored := range []string{"", "not json", "{}", `[{"table":"shell_history"}]`, `{"set_version":1,"openings":[]}`} {
+		_, err := db.ExecContext(ctx, `UPDATE rbac_query_sets SET openings = ?`, stored)
+		require.NoError(t, err)
+		_, err = store.GetQuerySet(ctx, "bad")
+		assert.Error(t, err, "get %q", stored)
+		_, err = store.ListQuerySets(ctx, "")
+		assert.Error(t, err, "list %q", stored)
+	}
+}

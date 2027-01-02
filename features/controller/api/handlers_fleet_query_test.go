@@ -43,7 +43,7 @@ import (
 // silentDispatcher fails the test when a question reaches a steward.
 type silentDispatcher struct{ t *testing.T }
 
-func (d silentDispatcher) QuerySteward(_ context.Context, stewardID string, _ *osquerymodule.CheckedQuery, _ *stewardosquery.Budget) (*stewardosquery.Answer, error) {
+func (d silentDispatcher) QuerySteward(_ context.Context, stewardID string, _ *osquerymodule.CheckedQuery, _ *stewardosquery.Openings, _ *stewardosquery.Budget) (*stewardosquery.Answer, error) {
 	d.t.Errorf("a steward was asked: %s", stewardID)
 	return nil, stewardosquery.ErrStewardNotConnected
 }

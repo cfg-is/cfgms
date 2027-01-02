@@ -12,7 +12,7 @@ import (
 // The catalogs of the safe-table review for query sets are in this file. The
 // review can be stricter on one platform; a set names tables without a platform.
 // The query check of the platform has the last word, so a table in a set is
-// refused where it is risky or closed.
+// refused where it is closed, and needs an opening where it is risky.
 
 // SafeTable is one safe table as a person picks it for a set.
 type SafeTable struct {
@@ -93,7 +93,7 @@ type TableRisk struct {
 }
 
 // RisksOf returns the platforms on which the table is risky, grouped by reason.
-// The platforms of a group are sorted.
+// The platforms of a group and the groups, by their first platform, are sorted.
 func RisksOf(table string) []TableRisk {
 	var risks []TableRisk
 	for _, platform := range osquerymodule.RiskyOn(table) {
@@ -108,17 +108,25 @@ func RisksOf(table string) []TableRisk {
 	return risks
 }
 
-// RiskyTable is one risky table as the catalog lists it.
+// RiskyTable is one risky table as a person picks it to open it for a set.
 type RiskyTable struct {
 	Name  string
 	Risks []TableRisk
+	// ClosedOn lists the platforms that have the table and on which it is closed.
+	ClosedOn []string
 }
 
 // RiskyTables returns the tables that are risky on at least one platform, sorted.
 func RiskyTables() []RiskyTable {
 	var tables []RiskyTable
 	for _, name := range osquerymodule.RiskyTables() {
-		tables = append(tables, RiskyTable{Name: name, Risks: RisksOf(name)})
+		table := RiskyTable{Name: name, Risks: RisksOf(name)}
+		for _, platform := range osquerymodule.ExistsOn(name) {
+			if review, _ := osquerymodule.ReviewOf(platform, name); review.Verdict == osquerymodule.VerdictClosed {
+				table.ClosedOn = append(table.ClosedOn, platform)
+			}
+		}
+		tables = append(tables, table)
 	}
 	return tables
 }

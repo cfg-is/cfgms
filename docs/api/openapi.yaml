@@ -2920,7 +2920,7 @@ paths:
                             name: {type: string}
                             platforms:
                               type: array
-                              description: The platforms on which the table is safe.
+                              description: The platforms on which the caller can read the table. It is safe there, or risky and opened for a set of the caller.
                               items: {type: string}
                             columns:
                               type: array
@@ -3088,7 +3088,7 @@ paths:
         '429':
           description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
         '500':
-          description: The roles of the account could not be read (STORE_ERROR), or the tenants of the devices could not be read or the question could not be answered (INTERNAL_ERROR)
+          description: The roles of the account could not be read (STORE_ERROR), the tenants of the devices could not be read or the question could not be answered (INTERNAL_ERROR), or the signed roster for the opened tables is longer than a device takes (OPENING_ROSTER_TOO_LONG)
         '503':
           description: AUDIT_UNAVAILABLE, QUERY_BUSY, QUERY_NOT_CHECKED or SERVICE_UNAVAILABLE
 
@@ -3503,7 +3503,7 @@ paths:
                           $ref: '#/components/schemas/QueryTable'
                       risky_tables:
                         type: array
-                        description: Risky tables. A query over one is refused on the platforms listed for it.
+                        description: The risky tables, which a person can open for a custom set
                         items:
                           $ref: '#/components/schemas/QueryRiskyTable'
                   timestamp:
@@ -3513,6 +3513,137 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+
+  /rbac/query-sets/{id}/tables/{table}/open/begin:
+    post:
+      summary: Begin opening a risky table for a query set
+      description: >-
+        Returns a WebAuthn challenge over the opening of one risky osquery table for one
+        custom query set. Takes rbac:open-risky-table for the tenant of the set, strong
+        assurance, a cookie-authenticated web session and a registered passkey. The passkey
+        assertion is the presence tap. Refused for automation callers and for every agent
+        account (allow_software_authenticator). The opening counts for every holder of the
+        set, also a later one, in the tenant of the set and every tenant below it.
+      operationId: beginOpenQuerySetTable
+      tags:
+        - RBAC
+      parameters:
+        - $ref: '#/components/parameters/querySetOpenId'
+        - $ref: '#/components/parameters/querySetOpenTable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - version
+              properties:
+                version:
+                  type: integer
+                  format: int64
+                  description: The version of the set the person looked at
+      responses:
+        '200':
+          description: Challenge issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      assertion:
+                        type: object
+                        description: WebAuthn credential assertion options
+                      envelope:
+                        type: object
+                        description: What the assertion signs
+                        properties:
+                          content: {type: string, format: byte}
+                          shell: {type: string}
+                          targets:
+                            type: array
+                            items: {type: string}
+                          nonce: {type: string}
+                          expires_at: {type: string, format: date-time}
+                      table: {type: string}
+                      risks:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/QueryTableRisk'
+                      closed_on:
+                        type: array
+                        items: {type: string}
+                      query_set:
+                        type: object
+                        properties:
+                          id: {type: string}
+                          tenant_id: {type: string}
+                          name: {type: string}
+                          version: {type: integer, format: int64}
+                          allow_raw:
+                            type: boolean
+                            description: An opening has an effect only while the set allows raw queries
+                  timestamp:
+                    type: string
+                    format: date-time
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: >-
+            VERSION_CONFLICT, TABLE_ALREADY_OPEN or NO_CREDENTIALS
+
+  /rbac/query-sets/{id}/tables/{table}/open/finish:
+    post:
+      summary: Finish opening a risky table for a query set
+      description: >-
+        Verifies the passkey assertion, checks the permission and the version of the set
+        again, records the audit event query_set.open_table and stores the opening. The
+        ceremony can be finished once.
+      operationId: finishOpenQuerySetTable
+      tags:
+        - RBAC
+      parameters:
+        - $ref: '#/components/parameters/querySetOpenId'
+        - $ref: '#/components/parameters/querySetOpenTable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: The WebAuthn assertion of the challenge of begin
+      responses:
+        '200':
+          description: The set with the opened table
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuerySetResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: >-
+            VERSION_CONFLICT when the set was changed after begin; TABLE_OPENING_CHANGED when
+            the path names another set or table than begin at the same version
+        '429':
+          description: Too many failed attempts
+        '503':
+          description: The audit record cannot be stored (AUDIT_UNAVAILABLE); nothing changes
 
   /rbac/query-sets/{id}:
     parameters:
@@ -7024,6 +7155,20 @@ components:
       schema:
         type: string
         enum: [script, workflow]
+    querySetOpenId:
+      name: id
+      in: path
+      required: true
+      description: Query set ID
+      schema:
+        type: string
+    querySetOpenTable:
+      name: table
+      in: path
+      required: true
+      description: osquery table name in lower case
+      schema:
+        type: string
     workflowPublishId:
       name: id
       in: path
@@ -9144,8 +9289,8 @@ components:
           type: boolean
           description: >-
             The set allows raw queries: a caller with the set may write one, a person or an
-            agent account alike. API keys and scripts may not. The value is stored; no
-            route uses it.
+            agent account alike. API keys and scripts may not. The opening of a risky table
+            has an effect only while this is true.
         version:
           type: integer
           format: int64
@@ -9158,6 +9303,48 @@ components:
         updated_at:
           type: string
           format: date-time
+        openings:
+          type: array
+          description: >-
+            The risky tables a person opened for the set; absent when there are none. A set
+            of a tenant above the caller's shows table and usable only.
+          items:
+            type: object
+            properties:
+              table: {type: string}
+              opened_by: {type: string, description: "Account ID. Absent when the caller may not read the account"}
+              opened_by_name: {type: string, description: "Username. Absent when opened_by is absent, and for a deleted account"}
+              opened_at: {type: string, format: date-time}
+              usable:
+                type: boolean
+                description: False when the controller does not send the opening, because a steward refuses it
+              reason:
+                type: string
+                description: Why the opening is not usable; in general terms when opened_by is absent
+
+    QueryTableRisk:
+      type: object
+      properties:
+        platforms:
+          type: array
+          items:
+            type: string
+        reason:
+          type: string
+
+    QueryRiskyTable:
+      type: object
+      properties:
+        name:
+          type: string
+        risks:
+          type: array
+          items:
+            $ref: '#/components/schemas/QueryTableRisk'
+        closed_on:
+          type: array
+          items:
+            type: string
 
     QuerySetRequest:
       type: object
@@ -9242,23 +9429,6 @@ components:
           type: array
           items:
             type: string
-
-    QueryRiskyTable:
-      type: object
-      properties:
-        name:
-          type: string
-        risks:
-          type: array
-          items:
-            type: object
-            properties:
-              platforms:
-                type: array
-                items:
-                  type: string
-              reason:
-                type: string
 
     PermissionCheckRequest:
       type: object

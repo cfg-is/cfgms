@@ -5,6 +5,7 @@ package osquery
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -29,17 +30,35 @@ const (
 	redactedMark = "[REDACTED]"
 )
 
-// RawTableList is the tables that an asker may read with a raw query in one tenant: the
-// RawTables of its Grant. It is made once for a tenant and shared by its devices, so that
-// two lists are compared without their names. The zero value has no table.
+// RawTableList is the tables that an asker may read with a raw query in one tenant, with
+// the openings of the risky ones: the RawTables and Openings of its Grant. It is made once
+// for a tenant and shared by its devices, so that two lists are compared without their
+// names. The zero value has no table.
 type RawTableList struct {
-	names []string
-	key   unique.Handle[string]
+	names    []string
+	openings []GrantedOpening
+	// key names the tables and each opening, so that tenants with the same tables and
+	// other openings are not taken for one.
+	key unique.Handle[string]
 }
 
-// NewRawTableList returns the list of the names, which are sorted.
-func NewRawTableList(names []string) RawTableList {
-	return RawTableList{names: names, key: unique.Make(strings.Join(names, ","))}
+// NewRawTableList returns the list of the names, which are sorted, with the openings,
+// which are sorted and have one for a table.
+func NewRawTableList(names []string, openings []GrantedOpening) RawTableList {
+	key := strings.Join(names, ",")
+	for _, o := range openings {
+		key += fmt.Sprintf(";%q,%q,%q,%q", o.Table, o.TenantID, o.QuerySetID, o.Nonce)
+	}
+	return RawTableList{names: names, openings: openings, key: unique.Make(key)}
+}
+
+// opened returns the names of the opened tables.
+func (l RawTableList) opened() []string {
+	var names []string
+	for _, o := range l.openings {
+		names = append(names, o.Table)
+	}
+	return names
 }
 
 // RawTarget is what the check of a raw query needs to know about one device.
@@ -56,14 +75,21 @@ var errNoRawTarget = errors.New("osquery: a raw query without a target cannot be
 // error that says why the device gets none.
 type QueryCheck struct {
 	Query *osquerymodule.CheckedQuery
-	Err   error
+	// Openings has one for each table of the query that is risky on the platform of the
+	// device. It is nil when there is no such table.
+	Openings *Openings
+	Err      error
 }
+
+// queryCheckFunc has the form of osquerymodule.CheckQuery. opened are the risky tables
+// that the query may read.
+type queryCheckFunc func(platform string, tables []string, sql string, opened ...string) (*osquerymodule.CheckedQuery, error)
 
 // rawChecker checks one query once for each distinct pair of a platform and a table
 // list, because a check compiles it.
 type rawChecker struct {
 	sql        string
-	checkQuery func(platform string, tables []string, sql string) (*osquerymodule.CheckedQuery, error)
+	checkQuery queryCheckFunc
 	done       map[rawPair]QueryCheck
 	passed     *osquerymodule.CheckedQuery // the first one
 	// refusal is the first refusal. A check that could not be made takes its place: then
@@ -84,8 +110,12 @@ func (c *rawChecker) check(target RawTarget) QueryCheck {
 	if result, known := c.done[pair]; known {
 		return result
 	}
-	query, err := c.checkQuery(target.Platform, target.Tables.names, c.sql)
-	c.done[pair] = QueryCheck{Query: query, Err: err}
+	query, err := c.checkQuery(target.Platform, target.Tables.names, c.sql, target.Tables.opened()...)
+	result := QueryCheck{Query: query, Err: err}
+	if err == nil {
+		result.Openings = newOpenings(target.Tables.openings, query.RiskyTables())
+	}
+	c.done[pair] = result
 	switch {
 	case err != nil && (c.refusal == nil || !errors.Is(err, osquerymodule.ErrQueryRefused)):
 		c.refusal = err
@@ -108,7 +138,8 @@ func (c *rawChecker) checkAnywhere(targets []RawTarget) {
 	}
 }
 
-// CheckRaw checks a raw query for each target with the tables of that target only. The
+// CheckRaw checks a raw query for each target with the tables and openings of that target
+// only. The
 // checks are in the order of the targets. passed is the query as it is sent to a device:
 // its text and tables are the same for every target for which it passes.
 //
@@ -142,30 +173,44 @@ func (c *rawChecker) checkTargets(targets []RawTarget) (checks []QueryCheck, pas
 // RawTable is a table that a caller may name in a raw query.
 type RawTable struct {
 	Name string `json:"name"`
-	// Platforms are those on which the table is safe.
+	// Platforms are those on which the caller can read the table: where it is safe, and
+	// where it is risky and was opened for the caller.
 	Platforms []string `json:"platforms"`
 	// Columns are those that a query may name on at least one of the platforms.
 	Columns []string `json:"columns"`
 }
 
-// RawTables describes the named tables, sorted by name. It is never nil.
-func RawTables(names []string) []RawTable {
+// RawTables describes the named tables with their openings, sorted by name. It is never nil.
+func RawTables(names []string, openings []GrantedOpening) []RawTable {
+	opened := NewRawTableList(names, openings).opened()
 	tables := []RawTable{}
-	for _, table := range SafeTables() {
-		if !slices.Contains(names, table.Name) {
-			continue
-		}
-		columns := []string{}
-		for _, platform := range table.Platforms {
-			for _, column := range osquerymodule.QueryColumns(platform, table.Name) {
-				if !slices.Contains(columns, column) {
-					columns = append(columns, column)
-				}
+	for _, name := range sortedSet(names) {
+		table := RawTable{Name: name, Platforms: []string{}, Columns: []string{}}
+		for _, platform := range queryPlatforms {
+			columns := osquerymodule.QueryColumns(platform, name)
+			if len(columns) == 0 && slices.Contains(opened, name) {
+				columns = osquerymodule.OpenedColumns(platform, name)
 			}
+			table.add(platform, columns)
 		}
-		tables = append(tables, RawTable{Name: table.Name, Platforms: table.Platforms, Columns: columns})
+		if len(table.Platforms) > 0 {
+			tables = append(tables, table)
+		}
 	}
 	return tables
+}
+
+// add adds a platform with the columns that a query may name there, if there are any.
+func (t *RawTable) add(platform string, columns []string) {
+	if len(columns) == 0 {
+		return
+	}
+	t.Platforms = append(t.Platforms, platform)
+	for _, column := range columns {
+		if !slices.Contains(t.Columns, column) {
+			t.Columns = append(t.Columns, column)
+		}
+	}
 }
 
 // ColumnsOf returns the columns of all entries that have rows, each once, in the order

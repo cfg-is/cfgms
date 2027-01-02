@@ -19,7 +19,7 @@ import (
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
-func rawTables(names ...string) osquery.RawTableList { return osquery.NewRawTableList(names) }
+func rawTables(names ...string) osquery.RawTableList { return osquery.NewRawTableList(names, nil) }
 
 func TestCheckRaw_EachTargetHasItsOwnTables(t *testing.T) {
 	uptime, users := rawTables("uptime"), rawTables("users")
@@ -87,12 +87,12 @@ func TestCheckRaw_ACheckThatCouldNotBeMade(t *testing.T) {
 	const sql = "SELECT days FROM uptime"
 	tables, other := rawTables("uptime"), rawTables("users")
 	checks := 0
-	check := func(platform string, names []string, sql string) (*osquerymodule.CheckedQuery, error) {
+	check := func(platform string, names []string, sql string, opened ...string) (*osquerymodule.CheckedQuery, error) {
 		checks++
 		if platform == "windows" {
 			return nil, osquerymodule.ErrCheckFailed
 		}
-		return osquerymodule.CheckQuery(platform, names, sql)
+		return osquerymodule.CheckQuery(platform, names, sql, opened...)
 	}
 	windows, linux := osquery.RawTarget{Platform: "windows", Tables: tables}, osquery.RawTarget{Platform: "linux", Tables: tables}
 	refused := osquery.RawTarget{Platform: "linux", Tables: other}
@@ -118,7 +118,7 @@ func TestCheckRaw_ACheckThatCouldNotBeMade(t *testing.T) {
 }
 
 func TestRawTables_ListsWhatAQueryMayName(t *testing.T) {
-	tables := osquery.RawTables([]string{"uptime", "npm_packages", "file", "no_such_table"})
+	tables := osquery.RawTables([]string{"uptime", "npm_packages", "file", "no_such_table"}, nil)
 	require.Len(t, tables, 2)
 	assert.Equal(t, "npm_packages", tables[0].Name)
 	assert.NotContains(t, tables[0].Platforms, "windows", "risky there")
@@ -128,7 +128,7 @@ func TestRawTables_ListsWhatAQueryMayName(t *testing.T) {
 	assert.Equal(t, []string{"darwin", "linux", "windows"}, tables[1].Platforms)
 	assert.Equal(t, []string{"days", "hours", "minutes", "seconds", "total_seconds"}, tables[1].Columns)
 
-	none := osquery.RawTables(nil)
+	none := osquery.RawTables(nil, nil)
 	assert.NotNil(t, none)
 	assert.Empty(t, none)
 }

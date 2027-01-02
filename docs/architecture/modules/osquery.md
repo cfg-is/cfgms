@@ -24,25 +24,35 @@ the tables of the sets that allow one. The use of osquery for DNA is not impleme
 
 The table review and the query check are compiled into both the controller and the steward. The
 controller checks a query before it sends it, and the steward checks every query again before it
-runs, because a controller or an administrator account can be compromised. A compromised controller
-can then read what the safe tables show, and nothing else, through this path.
+runs, because a controller or an administrator account can be compromised. What each verdict means
+through this path when that happens:
+
+- **Safe tables:** a compromised controller can send any query over them that passes the query check.
+- **Closed tables:** every steward refuses them, whoever asks and whatever is signed.
+- **Risky tables:** the steward refuses them without an [opening](#the-opening-of-a-risky-table), the
+  passkey signature of a person. So a stolen login, a stolen API key and everyone who cannot use
+  the controller's signing key cannot open a risky table. A thief who runs
+  the controller or has that key can: the list of the passkeys that count comes from the
+  controller, signed with that key, so the thief can sign a list with a passkey of their own.
 
 ## The way of a query
 
 1. `POST /api/v1/query` takes a fact kind and filters, never SQL. Only `POST /api/v1/query/raw`
-   takes SQL, and checks it once for each distinct pair of operating system and allowed tables
-   among the targets (`CheckRaw` in `features/controller/osquery`). For a fact kind, before the
+   takes SQL, and checks it once for each distinct pair of operating system and allowed tables,
+   with the openings of the risky ones, among the targets (`CheckRaw` in `features/controller/osquery`). For a fact kind, before the
    controller asks a steward it builds the `SELECT` of the kind for the operating system in the
    fleet record of each target and checks it once for each operating system (`LiveQuery`). A
    steward without a known operating system, or with one for which the kind has no query, gets no
    query and is `not_available`.
 2. `QuerySteward` (`features/controller/osquery`) takes only a `CheckedQuery`. It sends the SQL,
-   the table names and a random request id on the stream the steward holds open. An answer
+   the table names and a random request id on the stream the steward holds open. For each risky
+   table of the query it needs the [opening](#the-opening-of-a-risky-table), which it sends with the
+   signed roster; without it nothing is sent. An answer
    counts only when it comes on the stream of that steward and with that request id, within 10
    seconds. Every other answer is dropped and its rows are not decoded.
-3. The steward (`features/steward/client/osquery_stream.go`) runs `CheckQuery` on every request,
-   looks up and verifies the installed bundle, and runs the query. While the stream lives, it
-   gives exactly one answer for each request. When the stream ends first, the query is stopped and
+3. The steward (`features/steward/client/osquery_stream.go`) verifies the openings in the request.
+   When they are valid, or there are none, it runs `CheckQuery`, looks up and verifies the installed bundle, and runs the
+   query. While the stream lives, it gives exactly one answer for each request. When the stream ends first, the query is stopped and
    there is no answer; the controller reports a disconnected steward.
 
 ### A query in a cluster
@@ -59,8 +69,10 @@ CA of the cluster issued it
 ([client certificates](../../security/certificate-architecture.md#client-purposeclient--certificatetypeclient-type2)).
 The holding node trusts the asking node for who may ask (tenant, roles, query set), and itself
 checks the marker, the membership, the lockdown and the query. It runs `CheckQuery` again, sends
-the query on its own stream and never asks a third node. A query that passes and a refusal are kept
-for one minute, so the same platform, tables and SQL are checked once and not for each device. A
+the query on its own stream and never asks a third node. It takes the tables of the openings in the
+request as opened, at most 4 openings of 16 KiB each and a roster of 1 MiB, and passes them on. It
+does not verify their signature: the steward does. A query that passes and a refusal are kept
+for one minute, so the same platform, tables, opened tables and SQL are checked once and not for each device. A
 check that could not be made, such as one over its time limit, is made again for the next request;
 the query is `failed` with "the query could not be checked, try again".
 
@@ -128,15 +140,96 @@ The number of stewards that one question asks at the same time has no limit: a s
 not make the others wait.
 
 A reason that leaves the device is a fixed text for each kind of error. Only a refusal of the query
-check says more: it names what is not allowed, such as a table or a word of the query. The text of
-the runner, which can hold local paths, goes to the local log only. The steward logs each query with its
-request id, at most 8 table names and their number, outcome, row count and duration, but neither the
-SQL nor rows. What osquery prints on its error output can hold parts of the query, so an error says
+check or of an opening says more: it names what is not allowed, such as a table or a word of the
+query. The text of the runner, which can hold local paths, goes to the local log only. The steward logs each query with its
+request id, at most 8 table names and their number, the opened tables, outcome, row count and
+duration, but neither the SQL nor rows. What osquery prints on its error output can hold parts of the query, so an error says
 only how many bytes it was.
 
 When the certificate of a steward is revoked, the controller ends its open stream at the next check
 (every 30 seconds). When a steward goes into report-only mode it closes the stream itself, so no
 operator can query a locked host this way.
+
+## The opening of a risky table
+
+An opening is the passkey signature of a person over one table, one query set and the tenant that owns
+the set (`TableOpeningEnvelope` in `pkg/operatorpayload`). `OsqueryQueryRequest` has a field for
+openings and one for the signed roster, the list of the passkeys that count. The steward refuses the
+whole query, before the query check, when one opening in it
+
+- comes with more than 3 others (a query reads at most 4 tables), or is the second one for its table,
+- names a table that is not in `tables` of the request, or one that is closed on the device or has no
+  review,
+- is signed for another table, query set, tenant, nonce or expiry than it says,
+- is signed with a passkey that the roster does not list, or whose account does not hold
+  `rbac:open-risky-table` or does not cover both the tenant of the steward and the tenant that owns
+  the set. `operator-payload:sign` does not count, and an opening authorizes no script, action,
+  terminal or run.
+
+It also refuses it when the roster is missing, longer than 1 MiB, older than 15 minutes or more than
+2 minutes in the future, and when the steward is locked. The signer of the roster must chain to the
+controller CA of the steward and be a signing certificate that the steward trusts for commands now. A
+[retired certificate](../../security/certificate-rotation.md) that the steward has dropped signs no roster. When a signature or a roster does not
+count, the controller learns only which table it was, and the cause is in the local log.
+
+An opening serves many queries and has no end date: the expiry in it ends the signing ceremony. It no
+longer counts with a roster that does not list the passkey with the permission any more. The steward
+keeps no mark of the newest roster it saw for an opening, so an older one still counts until it is 15
+minutes old. The steward cannot check three things, because nothing in the request proves them: whether the caller has the query set,
+whether the set still has the opening, and whether the tenant of the set is above the tenant of the
+steward. The roster entry proves only that the person who signed covers both tenants.
+
+### Who opens a table
+
+A person opens one table for one custom query set with a passkey, in the ceremony
+[`open/begin` and `open/finish`](../../api/rest-api.md#query-sets). It takes the permission
+`rbac:open-risky-table` for the tenant of the set. Only a person can do it: automation cannot, and an
+agent account (`allow_software_authenticator`) cannot in any tenant, whatever permissions it has. The
+roster gives an agent account no such grant, so a steward refuses its signature too. A shipped set never
+holds an opening. Before the person signs, `begin` returns the
+reason text of the table review for each platform on which the table is risky, the platforms on which
+it is closed, and whether the set allows raw queries now. The signed bytes hold the table, the set and its tenant, and not the reason text.
+
+The opening is stored with the set. An update of the set keeps the opening of a table that stays in the
+set and removes that of a table that is left out. The openings are stored with the version of the set: a
+controller of an earlier version that changes the set during an upgrade does not know them, and its
+change closes the tables of the set.
+
+An opening counts for every holder of the set, also one who gets the set or raw queries later, in the
+tenant of the set and in every tenant below it. The administrators of a tenant below may give the set to
+their own roles and accounts, agent accounts included. Whoever opens a table for a set of a tenant with
+many below it opens it for all of them.
+
+### Which opening a question uses
+
+An opening serves raw queries only. No fact kind reads a table on a platform where it is risky. For each
+tenant of the devices the controller takes the query sets that count there and allow raw queries; the own
+set of an account counts in place of the sets of its roles. Of their openings it uses one that
+
+- is for a table that the set still holds,
+- is signed by an account that exists, is not disabled, is not an agent account and holds `rbac:open-risky-table` for the tenant
+  of the set at this moment,
+- is signed with a passkey that is still registered, and
+- belongs to a set of the tenant of the device or of a tenant above it. The steward cannot check this.
+
+One usable opening is enough when two sets open the same table. A table that is risky on every platform
+and has no usable opening is not among the tables that the caller may read. A device gets the openings of
+the tables of the query that are risky on its platform, and no others, with a roster that the controller
+signs for the question. The roster names only the passkeys that signed
+these openings, each with the tenants that the person covers. Like every signed roster it also holds the
+revoked certificates of the fleet. When it is over the 1 MiB that a steward takes, the controller refuses
+the question, writes the size to its log and asks nobody. The audit record of the
+question, `fleet.question`, has `opened_tables`: each risky table that was read in the tenant of the
+record and the query set that it was opened for.
+
+### What the signature does not stop
+
+The signature stops a stolen login, a stolen API key, a changed request, and everyone else who cannot use
+the controller's signing key. It does not stop a thief who runs the controller: that thief can sign a
+roster with a passkey of their own. A removed opening also stays a valid signature. The controller no
+longer sends it, but a thief who can use the signing key and has a copy of the opening can send it as long
+as they want. Only taking the passkey or the permission from the account keeps it out of the rosters that
+an honest controller signs.
 
 ## A question of a workflow run
 
@@ -171,7 +264,7 @@ verdicts, from the strictest to the most open. A table with no entry is refused.
 | Verdict | What happens |
 |---|---|
 | Closed | every query is refused, with the reason |
-| Risky | every query is refused; the reason names what the table returns or does, and the catalog of the query sets lists it |
+| Risky | a query is refused without an [opening](#the-opening-of-a-risky-table) for the table, which a person signs for one query set; the reason names what the table returns or does, and the catalog of the query sets lists it |
 | Safe | a query of a caller whose set holds the table may use it |
 
 A table is closed when it says nothing about the device here (event tables, which need event
@@ -183,8 +276,6 @@ request to a place or with text that the asker chooses (`curl`, `curl_certificat
 write files or run code (`carves`; `windows_crashes`, which downloads debug symbols into a folder).
 On Windows a path that the asker chooses can be a network path, and
 the device would sign in to that machine, so `authenticode` and `ntfs_acl_permissions` are closed.
-`programs` is closed as well: the DNA of a Windows device holds its installed software, so no query
-is needed.
 
 A table is risky when it returns secrets or free file content, reads a path that the asker chooses
 on Linux or macOS, reads raw disk or process memory, acts on the device, asks the LXD service, the
@@ -202,22 +293,24 @@ The entry of a table in `tables.go` applies to every platform that has it. A sec
   They open a path from the registry of a user, or files in the folder of a user. On Windows such a
   path or a link can name another machine, and the device would sign in there. `ssh_configs` is
   risky on every platform and has this reason on Windows too. `ie_extensions`,
-  `autoexec` and `recent_files`, which exist only on Windows, are risky in the general list.
+  `autoexec`, `programs` and `recent_files`, which exist only on Windows, are risky in the general list.
   `processes` stays safe, but a query may not read its columns `path` and `on_disk`, by name or with
   `SELECT *`: osquery looks for the program file only when a query reads one of them.
 - **Linux, risky:** `groups` and `user_groups`. Without a condition they can ask the directory
   server for every account.
 
-The general list has 295 tables: 198 safe, 53 risky and 44 closed. 64 tables are risky on at least
+The general list has 295 tables: 198 safe, 54 risky and 43 closed. 65 tables are risky on at least
 one platform; 11 of them are safe on another one. Counted over the tables that each platform has:
 
 | Platform | Safe | Risky | Closed |
 |---|---|---|---|
 | Linux | 102 | 38 | 27 |
 | macOS | 132 | 39 | 22 |
-| Windows | 69 | 24 | 30 |
+| Windows | 69 | 25 | 29 |
 
-No safe table lets text of the asker choose a place on the network that the device contacts. The
+No safe table lets text of the asker choose a place on the network that the device contacts. A path
+that the asker chooses in a risky table can lead to a network folder that the device mounts by itself
+(automount). The reason of a table that opens such a path says so. The
 operating system may ask the directory of a joined device for the name of an account; on Windows
 osquery does this at every start. A question with a user or group number, for example over
 `user_groups` or `user_ssh_keys`, can make the device ask its directory for that number too.
@@ -230,11 +323,13 @@ command lines too and are not private, because basic facts need them.
 Some columns steer what a table reads: a condition on `path`, for example, makes osquery read
 that path. The review lists such columns as `NoName` (a query may not name them) or
 `Accepted` (in a safe table they only pick rows that the table lists anyway; in a risky table the
-reason of the table covers what they do). A test compares the review with
+reason of the table covers what they do). `NoName` also holds the columns with which text of the asker
+would choose a network place in a risky table: `sigurl` of the YARA tables, `metadata_endpoint` of
+`ycloud_instance_metadata` and `username` of `preferences`. A test compares the review with
 the table definitions of the release and fails when a table, or a column that the release marks as steering, has no entry. A column
 that may not even be read is `NoRead`: a query may not name it, and may not use `*` over its table.
 A column that holds a number, but that osquery uses as text, is `Number`: `pid` in `processes`,
-`process_open_files`, `process_open_sockets`, `process_memory_map` and `process_namespaces`. A query
+`process_open_files`, `process_open_sockets`, `process_memory_map`, `process_namespaces` and `process_envs`. A query
 may name it only as a whole function argument, alone as a column of the result or of a subquery in `FROM`,
 in `GROUP BY`, `ORDER BY` and `USING`, and in a comparison that stands where a condition starts, for example after `WHERE`, `ON`, `AND` or `(`: `=`, `<>`, `<` and the like with 1 to 18 digits
 or another `pid`, `IN` with a list of such numbers, `IS NULL`, `IS NOT NULL`, and `GLOB` with a text. In a query with
@@ -242,22 +337,42 @@ or another `pid`, `IN` with a list of such numbers, `IS NULL`, `IS NOT NULL`, an
 another `pid`, and `*` is not allowed. `CAST(pid AS INTEGER)` is allowed wherever a value is.
 
 A query set holds tables without a platform. It can hold a table that is safe on one platform and
-risky or closed on another; the query check of the platform refuses it there.
+risky or closed on another. The query check of the platform refuses it where it is closed, and where it is
+risky without an opening. A table that is risky on every platform that has it can be in a set only with
+an opening.
 
 ## Query check
 
-`CheckQuery(platform, allowedTables, query)` returns a `CheckedQuery` or a refusal. The runner
-accepts only a `CheckedQuery`. The rules are closed by default:
+`CheckQuery(platform, allowedTables, query, opened...)` returns a `CheckedQuery` or a refusal.
+`opened` names the risky tables that are opened for the caller. The runner accepts only a
+`CheckedQuery`. The rules are closed by default:
 
 1. One `SELECT` of at most 8192 bytes, made of plain names, numbers, text in single quotes and
    a fixed list of signs. No comments, quoted names, semicolon, `WITH`, `NATURAL` or window
    functions. Keywords and functions come from fixed lists. At most 8 `SELECT`s in all
    (`maxSelects`) and 4 inside each other (`maxSelectDepth`), counted before SQLite sees the
    query: SQLite can compile a subquery twice for each level around it, and nothing can stop it.
-2. Every table is reviewed as safe, exists on the platform and is in the caller's set. A risky
-   table and a closed one are refused in every case.
+2. Every table is reviewed as safe or risky, exists on the platform and is in the caller's set. A
+   risky table is also in `opened`. A closed table is refused in every case.
 3. No `NoName` column is named, not as an alias or as a text of the same spelling either.
-4. SQLite compiles the query, without running it, against empty tables that have the real
+4. A query over `file`, `hash`, `extended_attributes`, `yara_file`, `mdls`, `plist` or
+   `signature` (`Paths` in the review) follows one more rule. On Linux and macOS osquery reads the
+   text after `LIKE` on the path column as a file pattern, in which the system expands `~` and `{`.
+   So each `LIKE` and `GLOB` of the query is followed by one text in single quotes that holds
+   neither sign, and the expression does not continue after it (no `||`, `ESCAPE` or `COLLATE`).
+   This holds for every `LIKE` and `GLOB`, whatever stands on its left. `=` and `IN` are free:
+   osquery takes their paths as they are. Only `extended_attributes` on macOS also reads a
+   `directory` that exists as the start of a pattern.
+5. `yara_file`, `yara_process`, `magic`, `device_file`, `device_hash` and `device_partitions`
+   (`Opens` in the review) open a path after `=` or `IN`, or a file that a YARA rule includes, without
+   a look at the kind of file. After `LIKE`, `yara_file` takes only regular files. To open some device files acts on the device: a watchdog can restart
+   it. So such a table is the only table of the query and stands in it once, the query has no `||`
+   and no function that builds a text, and no text in it may name a file in a folder `dev` or
+   `proc`. The three `device_` tables may name a disk, such as `/dev/sda` or `/dev/mapper/vg-root`.
+   A YARA rule can still search for such a name as a regular expression, for example
+   `/\/dev\/tcp/`. The check does not find a link with another name, or a rule file on the device,
+   that leads to a device file.
+6. SQLite compiles the query, without running it, against empty tables that have the real
    columns. The compiled program may open at most four tables and nothing else.
 
 ## Runner

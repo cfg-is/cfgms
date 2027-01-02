@@ -17,6 +17,23 @@ are wired or a release has passed security validation.
 - Publisher-signed modules, script-signing floors and operator proof are separate
   controls. A [behavioral envelope](../architecture/modules/behavioral-envelope.md)
   declares intent; it does not create OS confinement in the current runtime.
+- A steward lets a live query read a risky osquery table only with an opening: a passkey
+  signature by which a person lets one query set read one table. The steward verifies the
+  signature itself, against a list of passkeys that the controller signs. The signer's
+  account must hold `rbac:open-risky-table` and cover the steward's tenant. Only a person's
+  account does: an agent account holds it in no tenant, so it opens no table.
+  `operator-payload:sign` does not count, and an opening authorizes no script, action or
+  terminal. It counts for every holder of the set, also a later one, in the tenant of the set
+  and every tenant below it.
+  A stolen login, a stolen API key and anyone who cannot use
+  the controller's signing key cannot open a table. A thief who runs the controller or has
+  that key can: such a thief can sign a list with a passkey of their own, and a copy of an
+  opening that was removed from its set stays a valid signature for them. The controller
+  sends an opening only to devices in the tenant of the set and the tenants below it, and
+  only while the signer's account, permission and passkey count. A steward cannot check
+  the tenant of the set. A closed
+  table is refused in every case. See
+  [the osquery module](../architecture/modules/osquery.md#the-rules-do-not-trust-the-controller).
 - Audit evidence is tamper-evident within its documented adversary bound, not
   universally tamper-proof. [ADR-033](../architecture/decisions/033-audit-sink-architecture-and-adversary-bound.md)
   owns that boundary.
@@ -316,6 +333,7 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `rbac:revoke-role` | `DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}` |
 | `rbac:list-query-sets` | `GET /api/v1/rbac/query-sets`, `GET /api/v1/rbac/query-sets/kinds` |
 | `rbac:read-query-set` | `GET /api/v1/rbac/query-sets/{id}` |
+| `rbac:open-risky-table` | `POST /api/v1/rbac/query-sets/{id}/tables/{table}/open/begin`, `POST /api/v1/rbac/query-sets/{id}/tables/{table}/open/finish` (the passkey assertion of the ceremony is the presence tap) |
 | `osquery:execute` | `POST /api/v1/query`, `POST /api/v1/query/raw` |
 | `api-key:delete` | `DELETE /api/v1/api-keys/{id}` |
 | `registration:create-token` | `POST /api/v1/registration/tokens` |
@@ -325,7 +343,6 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `registration:approve` | `POST /api/v1/registration/{id}/approve`, `POST /api/v1/registration/approve-all` |
 | `registration:manage-ip-trust` | `POST /api/v1/registration/ip-trust`, `DELETE /api/v1/registration/ip-trust/{tenant_id}/{cidr}` |
 | `tenant:create` | `POST /api/v1/tenants` |
-| `tenant:update` | `PUT /api/v1/tenants/{id}`, `PUT /api/v1/tenants/{id}/admin-contacts` |
 | `tenant:manage` | `POST /api/v1/tenants/{id}/suspend`, `POST /api/v1/tenants/{id}/restore`, `POST /api/v1/tenants/{id}/config-source/test`, `PUT /api/v1/tenants/{id}/config-source/credential`, `PUT /api/v1/tenants/{id}/m365-connection`, `DELETE /api/v1/tenants/{id}/m365-connection`, `POST /api/v1/tenants/{id}/m365-gdap-customers`, `POST /api/v1/tenants/{id}/m365-gdap-links` |
 | `tenant:delete` | `POST /api/v1/tenants/{id}/delete`, `DELETE /api/v1/tenants/{id}/delete` |
 | `tenant:crossing-grant` | `POST /api/v1/tenants/{id}/access-grants` |
@@ -409,6 +426,7 @@ The table lists every presence-gated permission. A route in the third column is 
 | `rollout-credential:create` | `POST /api/v1/rollout-credentials` | — | `403` |
 | `directory:credential-reveal` | `POST /api/v1/directory/credentials/{id}/reveal` | — | `403` |
 | `tenant:approve-delete` | `POST /api/v1/tenants/{id}/delete/approve` | — | `403` |
+| `tenant:update` | `PUT /api/v1/tenants/{id}/admin-contacts` | `PUT /api/v1/tenants/{id}` | `403` |
 | `tenant:crossing-break-glass` | `POST /api/v1/tenants/{id}/break-glass` | — | `403` |
 | `tenant:crossing-approve-break-glass` | `POST /api/v1/tenants/{id}/break-glass/{crossing_id}/approve` | — | `403` |
 | `refresh:set-policy` | `PUT /api/v1/tenants/{tenant_path}/refresh-policy` | — | `403` |
@@ -442,6 +460,7 @@ What the tap protects:
 - **Identities, credentials and authority:** creating or changing an account, registering a passkey, binding or rotating an admin certificate, allowing a software authenticator, creating an API key, writing or assigning a role, requesting a signing credential, approving a credential request, minting a rollout credential, and the one-time reveal of a directory credential.
 - **Code that runs on managed endpoints:** an approved module bundle is code that executes on every managed endpoint (`publisher-trust:add` is in the registry for the same reason); the same reach holds for a script run, a script's privilege, a Hyper-V provisioning profile, a workflow and its triggers, and installer artifacts, steward binaries and their rollout.
 - **Trust boundaries:** `registration:approve-by-cidr` admits every pending steward in an IP range in a single call; RFC1918 ranges collide across tenants, so the match set is a trust-boundary decision, not a convenience filter. A break-glass session, and its approval by a second root-scope operator, open a client tenant to a root-scope operator. `refresh:set-policy` sets a tenant's steward refresh policy. Approving a tenant deletion is irreversible — the subtree and all its resources are permanently removed.
+- **Who is warned:** the administrator contacts of a tenant receive its security notices (`PUT /api/v1/tenants/{id}/admin-contacts` under `tenant:update`).
 - **Standing permission for machines:** an automation grant, a content approval, a library's approval mode and the unattended-rollout setting each let automation act later with no person present.
 - **Content offered to other tenants:** sharing a published workflow lets every descendant tenant's users run it in their own tenants.
 

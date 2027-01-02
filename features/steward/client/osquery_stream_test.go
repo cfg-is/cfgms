@@ -148,7 +148,7 @@ func (c *liveController) askUntilAnswered(stewardID string, q *osquerymodule.Che
 
 func (c *liveController) askWhile(stewardID string, q *osquerymodule.CheckedQuery, again func(error) bool) (*stewardosquery.Answer, error) {
 	for end := time.Now().Add(liveWait); ; time.Sleep(20 * time.Millisecond) {
-		answer, err := c.handler.QuerySteward(context.Background(), stewardID, q, nil)
+		answer, err := c.handler.QuerySteward(context.Background(), stewardID, q, nil, nil)
 		if err == nil || !again(err) || time.Now().After(end) {
 			return answer, err
 		}
@@ -282,7 +282,7 @@ func TestLiveQuery_StewardChecksEverything(t *testing.T) {
 	}{
 		{"unreviewed table", &transportpb.OsqueryQueryRequest{Sql: "SELECT * FROM no_such_table", Tables: []string{"no_such_table"}}, "was not reviewed"},
 		{"closed table", &transportpb.OsqueryQueryRequest{Sql: "SELECT * FROM curl", Tables: []string{"curl"}}, "is closed"},
-		{"risky table", &transportpb.OsqueryQueryRequest{Sql: "SELECT name FROM chrome_search_engines", Tables: []string{"chrome_search_engines"}}, "is risky"},
+		{"risky table without an opening", &transportpb.OsqueryQueryRequest{Sql: riskyQuery, Tables: []string{riskyTable}}, "was not opened"},
 		{"table missing in tables", &transportpb.OsqueryQueryRequest{Sql: "SELECT name FROM users", Tables: []string{"os_version"}}, "users is not in your set"},
 		{"no tables", &transportpb.OsqueryQueryRequest{Sql: versionQuery}, "not in your set"},
 		{"not a SELECT", &transportpb.OsqueryQueryRequest{Sql: "DELETE FROM os_version", Tables: []string{"os_version"}}, "query refused"},
@@ -328,7 +328,7 @@ func TestLiveQuery_OneAtATime(t *testing.T) {
 	first := make(chan result, 1)
 	go func() {
 		for {
-			answer, err := ctl.handler.QuerySteward(context.Background(), "steward-1", q, nil)
+			answer, err := ctl.handler.QuerySteward(context.Background(), "steward-1", q, nil, nil)
 			if !errors.Is(err, stewardosquery.ErrStewardNotConnected) {
 				first <- result{answer, err}
 				return
@@ -338,7 +338,7 @@ func TestLiveQuery_OneAtATime(t *testing.T) {
 	}()
 	receive(t, "the first query", started)
 
-	_, err := ctl.handler.QuerySteward(context.Background(), "steward-1", q, nil)
+	_, err := ctl.handler.QuerySteward(context.Background(), "steward-1", q, nil, nil)
 	assert.ErrorIs(t, err, stewardosquery.ErrStewardBusy)
 	release <- struct{}{}
 	r := receive(t, "the first answer", first)
@@ -350,7 +350,7 @@ func TestLiveQuery_OneAtATime(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	late := make(chan error, 1)
 	go func() {
-		_, err := ctl.handler.QuerySteward(ctx, "steward-1", q, nil)
+		_, err := ctl.handler.QuerySteward(ctx, "steward-1", q, nil, nil)
 		late <- err
 	}()
 	receive(t, "the late query", started)

@@ -53,9 +53,9 @@ func newRoutedOsqueryDispatcher(offline []string, failing map[string]error) *rou
 	}
 }
 
-func (d *routedOsqueryDispatcher) QuerySteward(ctx context.Context, stewardID string, query *osquerymodule.CheckedQuery, budget *stewardosquery.Budget) (*stewardosquery.Answer, error) {
+func (d *routedOsqueryDispatcher) QuerySteward(ctx context.Context, stewardID string, query *osquerymodule.CheckedQuery, openings *stewardosquery.Openings, budget *stewardosquery.Budget) (*stewardosquery.Answer, error) {
 	if d.offline[stewardID] {
-		return d.real.QuerySteward(ctx, stewardID, query, budget)
+		return d.real.QuerySteward(ctx, stewardID, query, openings, budget)
 	}
 	if reason, ok := d.partial[stewardID]; ok {
 		answer := answerWith(d.rows)

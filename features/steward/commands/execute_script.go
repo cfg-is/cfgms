@@ -392,12 +392,15 @@ func newEventID() string {
 
 // reservedEnvelopeShells maps each envelope Shell value that is not a script shell
 // to the purpose it is reserved for: a steward action (ActionShell), a terminal
-// session (TerminalShell) and a person's library-script run (LibraryRunShell,
-// which binds a library script's identity, hash and inputs, never inline content).
+// session (TerminalShell), a person's library-script run (LibraryRunShell, which
+// binds a library script's identity, hash and inputs, never inline content) and the
+// opening of a risky osquery table for a query set (TableOpeningShell).
 var reservedEnvelopeShells = map[string]string{
 	operatorpayload.ActionShell:     "steward actions",
 	operatorpayload.TerminalShell:   "terminal sessions",
 	operatorpayload.LibraryRunShell: "library-script runs",
+
+	operatorpayload.TableOpeningShell: "query table openings",
 }
 
 // preflightScriptSignature verifies the script signature of a CommandExecuteScript
@@ -604,6 +607,7 @@ func (h *Handler) verifyWebAuthnOperatorSignature(roots, intermediates *x509.Cer
 		caRoots:       roots,
 		intermediates: intermediates,
 		stewardTenant: h.tenantID,
+		grant:         operatorPayloadSignGrant,
 		freshness:     h.webauthnManifestFloor,
 	})
 	if err := credVerifier.Verify(envelope, proof); err != nil {

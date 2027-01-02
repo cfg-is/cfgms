@@ -70,23 +70,25 @@ func TestValidateQuerySet(t *testing.T) {
 		set  business.QuerySet
 		want string
 	}{
-		"shipped id":      {business.QuerySet{ID: "all", Name: "x"}, "all is a shipped query set"},
-		"shipped name":    {business.QuerySet{Name: "Agent-Default"}, "agent-default is a shipped query set"},
-		"imitated name":   {business.QuerySet{Name: "Minimal_technician."}, "minimal-technician is a shipped query set"},
-		"spaced name":     {business.QuerySet{Name: "agent  default"}, "agent-default is a shipped query set"},
-		"other letters":   {business.QuerySet{Name: "\u0430ll"}, "only ASCII letters"},
-		"hidden mark":     {business.QuerySet{Name: "all\u200b"}, "only ASCII letters"},
-		"leading mark":    {business.QuerySet{Name: "-all"}, "only ASCII letters"},
-		"no name":         {business.QuerySet{}, "only ASCII letters"},
-		"unknown kind":    {business.QuerySet{Name: "x", FactKinds: []string{"registry"}}, `unknown fact kind "registry"`},
-		"unreviewed":      {business.QuerySet{Name: "x", Tables: []string{"no_such_table"}}, `"no_such_table" was not reviewed`},
-		"upper case":      {business.QuerySet{Name: "x", Tables: []string{"Uptime"}}, `"Uptime" was not reviewed`},
-		"closed":          {business.QuerySet{Name: "x", Tables: []string{"curl"}}, "table curl is closed: sends a request"},
-		"risky":           {business.QuerySet{Name: "x", Tables: []string{"file"}}, "table file is risky: shows the facts of any file or folder the query names"},
-		"programs":        {business.QuerySet{Name: "x", Tables: []string{"programs"}}, "table programs is closed: the DNA of the device holds its installed software, so no query is needed"},
-		"missing table":   {business.QuerySet{Name: "x", FactKinds: []string{"listening_ports"}, Tables: []string{"listening_ports"}}, "not in the set: processes"},
-		"too many tables": {business.QuerySet{Name: "x", Tables: long(1000)}, "at most"},
-		"too many kinds":  {business.QuerySet{Name: "x", FactKinds: long(100)}, "at most"},
+		"shipped id":        {business.QuerySet{ID: "all", Name: "x"}, "all is a shipped query set"},
+		"shipped name":      {business.QuerySet{Name: "Agent-Default"}, "agent-default is a shipped query set"},
+		"imitated name":     {business.QuerySet{Name: "Minimal_technician."}, "minimal-technician is a shipped query set"},
+		"spaced name":       {business.QuerySet{Name: "agent  default"}, "agent-default is a shipped query set"},
+		"other letters":     {business.QuerySet{Name: "\u0430ll"}, "only ASCII letters"},
+		"hidden mark":       {business.QuerySet{Name: "all\u200b"}, "only ASCII letters"},
+		"leading mark":      {business.QuerySet{Name: "-all"}, "only ASCII letters"},
+		"no name":           {business.QuerySet{}, "only ASCII letters"},
+		"unknown kind":      {business.QuerySet{Name: "x", FactKinds: []string{"registry"}}, `unknown fact kind "registry"`},
+		"unreviewed":        {business.QuerySet{Name: "x", Tables: []string{"no_such_table"}}, `"no_such_table" was not reviewed`},
+		"upper case":        {business.QuerySet{Name: "x", Tables: []string{"Uptime"}}, `"Uptime" was not reviewed`},
+		"closed":            {business.QuerySet{Name: "x", Tables: []string{"curl"}}, "table curl is closed: sends a request"},
+		"closed, opened":    {business.QuerySet{Name: "x", Tables: []string{"curl"}, Openings: []business.QuerySetOpening{{Table: "curl"}}}, "table curl is closed"},
+		"risky":             {business.QuerySet{Name: "x", Tables: []string{"file"}}, "table file is risky: shows the facts of any file or folder the query names"},
+		"risky, no opening": {business.QuerySet{Name: "x", Tables: []string{"file"}}, "; a person with the permission to open risky tables must open it for this set"},
+		"programs":          {business.QuerySet{Name: "x", Tables: []string{"programs"}}, "table programs is risky: opens a path that a local user can choose"},
+		"missing table":     {business.QuerySet{Name: "x", FactKinds: []string{"listening_ports"}, Tables: []string{"listening_ports"}}, "not in the set: processes"},
+		"too many tables":   {business.QuerySet{Name: "x", Tables: long(1000)}, "at most"},
+		"too many kinds":    {business.QuerySet{Name: "x", FactKinds: long(100)}, "at most"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := ValidateQuerySet(&tt.set)
@@ -130,16 +132,41 @@ func TestShippedQuerySets_NoCommandTextWithoutRaw(t *testing.T) {
 	}
 }
 
-func TestRiskyTables_NotInShippedOrEffectiveSets(t *testing.T) {
+func TestShippedQuerySets_HoldNoRiskyTable(t *testing.T) {
 	riskyOnly := slices.DeleteFunc(osquerymodule.RiskyTables(), func(name string) bool {
 		return slices.Contains(osquerymodule.SafeTables(), name)
 	})
 	require.NotEmpty(t, riskyOnly)
 	for _, set := range ShippedQuerySets() {
+		assert.Empty(t, set.Openings, set.ID)
+		assert.Empty(t, OpenedTables(set), set.ID)
 		for _, table := range riskyOnly {
 			assert.NotContains(t, set.Tables, table, set.ID)
 		}
 	}
-	stored := &business.QuerySet{Tables: []string{"curl", "file", "startup_items", "uptime"}}
-	assert.Equal(t, []string{"startup_items", "uptime"}, Effective(stored).Tables)
+}
+
+func TestEffective_RiskyTablesNeedAnOpening(t *testing.T) {
+	stored := &business.QuerySet{
+		ID:       "custom",
+		Tables:   []string{"curl", "file", "hash", "startup_items", "uptime"},
+		Openings: []business.QuerySetOpening{{Table: "curl"}, {Table: "file"}, {Table: "registry"}, {Table: "startup_items"}, {Table: "uptime"}},
+	}
+	effective := Effective(stored)
+	assert.Equal(t, []string{"file", "startup_items", "uptime"}, effective.Tables)
+	assert.Equal(t, []business.QuerySetOpening{{Table: "file"}, {Table: "startup_items"}}, effective.Openings)
+	assert.Equal(t, []string{"file", "startup_items"}, OpenedTables(stored))
+	assert.Len(t, stored.Openings, 5, "the stored set is not changed")
+}
+
+func TestValidateQuerySet_OpenedTables(t *testing.T) {
+	set := &business.QuerySet{Name: "x", Tables: []string{"file", "startup_items", "uptime"},
+		Openings: []business.QuerySetOpening{{Table: "file"}}}
+	require.NoError(t, ValidateQuerySet(set))
+
+	limit := len(osquerymodule.SafeTables())
+	tables := slices.Repeat([]string{"uptime"}, limit+1)
+	require.Error(t, ValidateQuerySet(&business.QuerySet{Name: "x", Tables: slices.Clone(tables)}))
+	require.NoError(t, ValidateQuerySet(&business.QuerySet{Name: "x", Tables: tables,
+		Openings: []business.QuerySetOpening{{Table: "file"}}}))
 }

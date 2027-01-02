@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"time"
 
@@ -60,6 +61,11 @@ const AuthorizedX509SignerKind = "x509-signing-certificate"
 // own route gate are decided by one value, not by two that could drift apart.
 const OperatorPayloadSignGrant = "operator-payload:sign"
 
+// OpenRiskyTableGrant is the permission to open a risky osquery table for a query set. In
+// AuthorizedWebAuthnCredential.Grants it lets the credential sign such an opening, and
+// nothing else: neither of the two grants stands in for the other.
+const OpenRiskyTableGrant = "rbac:open-risky-table"
+
 // AuthorizedWebAuthnCredential is a CA-signed roster entry (Issue #3697) naming one
 // registered WebAuthn credential's COSE public key, keyed by credential ID, so a
 // steward verifying a WebAuthn-signed operator payload can resolve the signer's public
@@ -73,9 +79,9 @@ const OperatorPayloadSignGrant = "operator-payload:sign"
 // against a manifest it has chain-verified for itself:
 //
 //   - Grants lists the permission IDs the owning account holds that are meaningful to a
-//     verifying steward. An entry without OperatorPayloadSignGrant is present for
-//     completeness (a steward may resolve a key for another purpose later) but
-//     authorizes no execution.
+//     verifying steward: OperatorPayloadSignGrant, OpenRiskyTableGrant or both. Only
+//     OperatorPayloadSignGrant authorizes execution (a script, an action, a terminal or a
+//     run), and only OpenRiskyTableGrant authorizes the opening of a risky osquery table.
 //   - TenantID is the owning account's tenant path, and RootScope is true only for an
 //     unscoped platform-administrator account (TenantID == "" by explicit grant). A
 //     steward accepts an entry only when RootScope is set or its own tenant is the
@@ -243,30 +249,52 @@ func signRevocationManifest(certMgr *cert.Manager, manifest *RevocationManifest)
 // credentials of a disabled account are still enumerable here and must be excluded
 // explicitly rather than assumed gone.
 func accountHoldsOperatorPayloadSigning(acct *account) bool {
-	if acct == nil || acct.Disabled {
+	return acct != nil && !acct.Disabled &&
+		(acct.RootScope || slices.Contains(acct.Permissions, OperatorPayloadSignGrant))
+}
+
+// accountOpensTables reports whether acct may open a risky osquery table for any tenant at
+// all. Only a person opens one: an account that may hold a software authenticator is an
+// agent account and does not, in any tenant and at root scope, whatever permissions it
+// has. Any other account is decided as accountHoldsOperatorPayloadSigning decides.
+func accountOpensTables(acct *account) bool {
+	return acct != nil && !acct.Disabled && !acct.AllowSoftwareAuthenticator &&
+		(acct.RootScope || slices.Contains(acct.Permissions, OpenRiskyTableGrant))
+}
+
+// rosterGrants returns the grants of acct that a steward verifies.
+func rosterGrants(acct *account) []string {
+	var grants []string
+	if accountHoldsOperatorPayloadSigning(acct) {
+		grants = append(grants, OperatorPayloadSignGrant)
+	}
+	if accountOpensTables(acct) {
+		grants = append(grants, OpenRiskyTableGrant)
+	}
+	return grants
+}
+
+// accountHoldsTableOpening reports whether acct may open a risky osquery table for a query
+// set of tenantID right now (accountOpensTables). As in accountHoldsWorkflowPublish, a
+// root-scope account may do so in any tenant and every other account inside its own
+// tenant's subtree.
+func (s *Server) accountHoldsTableOpening(ctx context.Context, acct *account, tenantID string) bool {
+	if tenantID == "" || !accountOpensTables(acct) {
 		return false
 	}
-	if acct.RootScope {
-		return true
-	}
-	for _, permission := range acct.Permissions {
-		if permission == OperatorPayloadSignGrant {
-			return true
-		}
-	}
-	return false
+	return acct.RootScope || s.tenantSubtreeContains(ctx, acct.TenantID, tenantID)
 }
 
 // buildAuthorizedWebAuthnCredentials flattens the WebAuthn credentials of every account
-// that actually holds operator-payload signing authority into CA-signed manifest entries
-// keyed by credential ID (Issue #3697), so a steward can resolve a WebAuthn credential's
-// public key from a source it independently trusts instead of an unsigned, live
-// controller claim.
+// that holds at least one grant a steward verifies (rosterGrants) into CA-signed manifest
+// entries keyed by credential ID (Issue #3697), so a steward can resolve a WebAuthn
+// credential's public key from a source it independently trusts instead of an unsigned,
+// live controller claim.
 //
 // The roster is an allow-list, so it is built from the accounts' authority, not from the
-// mere existence of a passkey: accountHoldsOperatorPayloadSigning excludes disabled and
-// zero-privilege accounts, and each surviving entry carries the owning account's tenant
-// and granted permission so the steward can re-check both against a manifest it verified
+// mere existence of a passkey: rosterGrants gives disabled and zero-privilege accounts
+// nothing, and each surviving entry carries the owning account's tenant and exactly the
+// grants it holds, so the steward can re-check both against a manifest it verified
 // itself. Enumeration is still fleet-wide — a manifest cannot be tenant-scoped without
 // making Version incomparable across callers, and the endpoint is closed to
 // tenant-scoped callers for that reason (handleGetRevocationManifest) — but a fleet-wide
@@ -277,40 +305,55 @@ func accountHoldsOperatorPayloadSigning(acct *account) bool {
 // yields an empty roster, not an error — a manifest with no WebAuthn credentials is a
 // valid, signable state.
 func (s *Server) buildAuthorizedWebAuthnCredentials(ctx context.Context) ([]AuthorizedWebAuthnCredential, error) {
-	accounts, err := s.accountsHoldingOperatorPayloadSigning(ctx)
+	accounts, err := s.accountsThat(ctx, func(acct *account) bool { return len(rosterGrants(acct)) > 0 })
 	if err != nil {
 		return nil, err
 	}
 
 	var entries []AuthorizedWebAuthnCredential
 	coveredByTenant := map[string][]string{}
-	for _, listed := range accounts {
-		// A software credential the policy no longer permits is absent from the roster
-		// (Issue #6143); the stored credential is untouched.
-		acct, _ := s.permittedAccountView(ctx, listed)
-		covered := s.signedCoveredTenantIDs(ctx, acct, coveredByTenant)
-		for _, credential := range acct.Credentials {
-			entries = append(entries, AuthorizedWebAuthnCredential{
-				Kind:             AuthorizedWebAuthnCredentialKind,
-				CredentialID:     credential.ID,
-				PublicKey:        credential.PublicKey,
-				TenantID:         acct.TenantID,
-				RootScope:        acct.RootScope,
-				Grants:           []string{OperatorPayloadSignGrant},
-				CoveredTenantIDs: covered,
-			})
-		}
+	for _, acct := range accounts {
+		entries = append(entries, s.webAuthnRosterEntries(ctx, acct, coveredByTenant)...)
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return bytes.Compare(entries[i].CredentialID, entries[j].CredentialID) < 0
-	})
+	sortWebAuthnRoster(entries)
 	return entries, nil
 }
 
-// accountsHoldingOperatorPayloadSigning lists every account whose own authority allows it to
-// sign an operator payload (accountHoldsOperatorPayloadSigning), the population both roster
-// builders enumerate. A nil secretStore (e.g. some test servers) yields none, not an error.
-func (s *Server) accountsHoldingOperatorPayloadSigning(ctx context.Context) ([]*account, error) {
+// webAuthnRosterEntries returns the roster entry of each passkey of stored, and none for an
+// account without a grant that a steward verifies or for nil. coveredByTenant is the cache
+// of signedCoveredTenantIDs for one roster.
+func (s *Server) webAuthnRosterEntries(ctx context.Context, stored *account, coveredByTenant map[string][]string) []AuthorizedWebAuthnCredential {
+	grants := rosterGrants(stored)
+	if len(grants) == 0 {
+		return nil
+	}
+	// A software credential the policy no longer permits is absent from the roster
+	// (Issue #6143); the stored credential is untouched.
+	acct, _ := s.permittedAccountView(ctx, stored)
+	covered := s.signedCoveredTenantIDs(ctx, acct, coveredByTenant)
+	var entries []AuthorizedWebAuthnCredential
+	for _, credential := range acct.Credentials {
+		entries = append(entries, AuthorizedWebAuthnCredential{
+			Kind:             AuthorizedWebAuthnCredentialKind,
+			CredentialID:     credential.ID,
+			PublicKey:        credential.PublicKey,
+			TenantID:         acct.TenantID,
+			RootScope:        acct.RootScope,
+			Grants:           grants,
+			CoveredTenantIDs: covered,
+		})
+	}
+	return entries
+}
+
+// sortWebAuthnRoster sorts a roster by credential ID, the order in which it is signed.
+func sortWebAuthnRoster(entries []AuthorizedWebAuthnCredential) {
+	slices.SortFunc(entries, func(a, b AuthorizedWebAuthnCredential) int { return bytes.Compare(a.CredentialID, b.CredentialID) })
+}
+
+// accountsThat lists every account that holds reports true for; both roster builders
+// enumerate with it. A nil secretStore (e.g. some test servers) yields none, not an error.
+func (s *Server) accountsThat(ctx context.Context, holds func(*account) bool) ([]*account, error) {
 	if s.secretStore == nil {
 		return nil, nil
 	}
@@ -330,7 +373,7 @@ func (s *Server) accountsHoldingOperatorPayloadSigning(ctx context.Context) ([]*
 		if err != nil || acct == nil {
 			continue
 		}
-		if !accountHoldsOperatorPayloadSigning(acct) {
+		if !holds(acct) {
 			continue
 		}
 		accounts = append(accounts, acct)
@@ -356,7 +399,7 @@ func (s *Server) buildAuthorizedX509Signers(ctx context.Context) ([]AuthorizedX5
 	if s.certManager == nil {
 		return nil, nil
 	}
-	accounts, err := s.accountsHoldingOperatorPayloadSigning(ctx)
+	accounts, err := s.accountsThat(ctx, accountHoldsOperatorPayloadSigning)
 	if err != nil {
 		return nil, err
 	}

@@ -131,7 +131,7 @@ func TestLiveQueryClusterWiring(t *testing.T) {
 	// The stream is registered on node B some time after the client opened it:
 	// until then node B says that the steward is not connected.
 	require.Eventually(t, func() bool {
-		answer, err := compositeA.osqueryHandler.QuerySteward(ctx, stewardID, query, nil)
+		answer, err := compositeA.osqueryHandler.QuerySteward(ctx, stewardID, query, nil, nil)
 		if err != nil {
 			return false
 		}

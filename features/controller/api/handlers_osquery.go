@@ -33,9 +33,10 @@ import (
 // Defined here to keep the api package self-contained and to allow test doubles.
 // It takes a checked query only: the controller checks the query for the platform of
 // each steward before any fan-out, and the steward checks the SQL again before it runs
-// it. The queries of one request share one budget for the rows of their answers.
+// it. openings has one for each risky table of the query, which the steward verifies. The
+// queries of one request share one budget for the rows of their answers.
 type stewardOsqueryDispatcher interface {
-	QuerySteward(ctx context.Context, stewardID string, query *osquerymodule.CheckedQuery, budget *stewardosquery.Budget) (*stewardosquery.Answer, error)
+	QuerySteward(ctx context.Context, stewardID string, query *osquerymodule.CheckedQuery, openings *stewardosquery.Openings, budget *stewardosquery.Budget) (*stewardosquery.Answer, error)
 }
 
 // maxLiveOsqueryQuestions bounds the requests that ask stewards at the same time on
@@ -92,7 +93,7 @@ func (s *Server) askStewards(ctx context.Context, stewards []fleet.StewardResult
 			var answer *stewardosquery.Answer
 			err := checks[idx].Err
 			if err == nil {
-				answer, err = s.osqueryDispatcher.QuerySteward(ctx, sr.ID, checks[idx].Query, budget)
+				answer, err = s.osqueryDispatcher.QuerySteward(ctx, sr.ID, checks[idx].Query, checks[idx].Openings, budget)
 			}
 			done(idx, answer, err)
 		}(i, sr)
@@ -403,7 +404,7 @@ func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (answ
 	slices.SortFunc(allowed, func(a, b fleet.StewardResult) int {
 		return cmp.Or(cmp.Compare(a.Hostname, b.Hostname), cmp.Compare(a.ID, b.ID))
 	})
-	prepared, err := s.prepareQuestion(q, kind, allowed, grants)
+	prepared, err := s.prepareQuestion(ctx, q, kind, allowed, grants)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -414,7 +415,7 @@ func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (answ
 		}
 	}()
 
-	if err := s.auditFleetQuestion(ctx, q, source, prepared.query, slices.Concat(refused, prepared.refused)); err != nil {
+	if err := s.auditFleetQuestion(ctx, q, source, prepared, slices.Concat(refused, prepared.refused)); err != nil {
 		s.logger.Error("Question refused: the audit record could not be stored",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, nil, errQuestionNotAudited
@@ -498,8 +499,9 @@ func partQuestion(kind stewardosquery.FactKind, devices []fleet.StewardResult) *
 // prepareQuestion does what must be done for a question before its audit record: the
 // source of each of its parts is there, a place for live and one for stored questions is
 // taken as the parts need them, for a raw query always a live one and one of those for raw queries, and
-// the query of each device to ask is checked. On an error it holds no place.
-func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
+// the query of each device to ask is checked and has the signed roster for its opened
+// tables. On an error it holds no place.
+func (s *Server) prepareQuestion(ctx context.Context, q fleetQuestion, kind stewardosquery.FactKind,
 	devices []fleet.StewardResult, grants map[string]stewardosquery.Grant) (*preparedQuestion, error) {
 	prepared := partQuestion(kind, devices)
 	if prepared.asks && s.osqueryDispatcher == nil || prepared.reads && s.controllerService == nil {
@@ -518,6 +520,9 @@ func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 	prepared, err = checkQuestion(q, prepared, devices, grants)
 	if err != nil {
 		return nil, err
+	}
+	if err := s.proveOpenings(ctx, q.asker.openers, prepared.checks); err != nil {
+		return nil, fmt.Errorf("failed to sign the roster for the opened tables: %w", err)
 	}
 	prepared.release, kept = release, true
 	return prepared, nil
@@ -629,13 +634,13 @@ func checkKindQuestion(question stewardosquery.Question, devices []fleet.Steward
 }
 
 // checkRawQuestion checks a raw query for each device, with the tables that the asker may
-// read raw in the tenant of that device. Without a device it checks with the tables of
+// read raw in the tenant of that device, and the openings of the risky ones. Without a device it checks with the tables of
 // the asker's own tenant. A device for which the query could not be checked is not refused:
 // its check has the error. The error of checkRawQuestion is that of CheckRaw.
 func checkRawQuestion(q fleetQuestion, devices []fleet.StewardResult, grants map[string]stewardosquery.Grant) (*preparedQuestion, error) {
 	tables := make(map[string]stewardosquery.RawTableList, len(grants))
 	for tenantID, grant := range grants {
-		tables[tenantID] = stewardosquery.NewRawTableList(grant.RawTables)
+		tables[tenantID] = stewardosquery.NewRawTableList(grant.RawTables, grant.Openings)
 	}
 	targets := make([]stewardosquery.RawTarget, 0, max(1, len(devices)))
 	for _, device := range devices {
@@ -711,15 +716,36 @@ func questionDetails(q fleetQuestion, source stewardosquery.FactSource, raw *osq
 	return "fact_kind", details
 }
 
+// openedByTenant returns, for each tenant of the devices to ask, the risky tables that the
+// question reads there and the query set that each was opened for.
+func (p *preparedQuestion) openedByTenant() map[string][]map[string]string {
+	opened := map[string][]map[string]string{}
+	for i, check := range p.checks {
+		if check.Openings == nil {
+			continue
+		}
+		tenantID := p.devices[i].TenantID
+		for _, o := range check.Openings.Tables {
+			known := slices.ContainsFunc(opened[tenantID], func(t map[string]string) bool { return t["table"] == o.GetTable() })
+			if !known {
+				opened[tenantID] = append(opened[tenantID], map[string]string{"table": o.GetTable(), "query_set_id": o.GetQuerySetId()})
+			}
+		}
+	}
+	return opened
+}
+
 // auditFleetQuestion stores the records of a question: in the tenant of the asker, and in
-// each other tenant that has a device in it. Together the records of a tenant name all its
+// each other tenant that has a device in it. The record of a tenant names the risky tables
+// that were opened for its devices. Together the records of a tenant name all its
 // devices, those in refused apart. It stops at the first record that is not stored.
 func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, source stewardosquery.FactSource,
-	raw *osquerymodule.CheckedQuery, refused []stewardosquery.DeviceAnswer) error {
+	prepared *preparedQuestion, refused []stewardosquery.DeviceAnswer) error {
 	if s.auditManager == nil {
 		return errors.New("no audit manager")
 	}
-	resource, asked := questionDetails(q, source, raw)
+	resource, asked := questionDetails(q, source, prepared.query)
+	opened := prepared.openedByTenant()
 	auditCtx, cancel := detachedAuditContext(ctx) // one time limit for all records
 	defer cancel()
 	for _, targets := range questionTargetsByTenant(q, refused) {
@@ -733,6 +759,9 @@ func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, source
 			Severity(business.AuditSeverityHigh).
 			Details(asked).
 			Details(targets.details())
+		if tables := opened[targets.tenantID]; len(tables) > 0 {
+			event.Detail("opened_tables", tables)
+		}
 		if q.unknownIDs > 0 && targets.tenantID == q.asker.tenantID {
 			event.Detail("unknown_ids", q.unknownIDs)
 		}
@@ -961,7 +990,11 @@ func (s *Server) serveFleetQuestion(w http.ResponseWriter, r *http.Request, targ
 		return
 	}
 	q.actorType = principalAuditUserType(principal)
-	q.asker, ok = s.queryAskerFor(w, r)
+	var openers *openerAccounts
+	if q.raw != nil {
+		openers = s.newOpenerAccounts()
+	}
+	q.asker, ok = s.queryAskerFor(w, r, openers)
 	if !ok || !s.admitQuestion(w, r, q.asker) {
 		return
 	}
@@ -982,39 +1015,45 @@ func (s *Server) serveFleetQuestion(w http.ResponseWriter, r *http.Request, targ
 	s.writeSuccessResponse(w, answer)
 }
 
+// fleetQueryRefusals are the answers to the errors that always have the same one.
+var fleetQueryRefusals = []struct {
+	of            error
+	status        int
+	message, code string
+}{
+	// Only a raw query ends with the first of them.
+	{osquerymodule.ErrCheckFailed, http.StatusServiceUnavailable, "The query could not be checked, try again", "QUERY_NOT_CHECKED"},
+	{errRawNotAllowed, http.StatusForbidden, "Your roles do not allow raw queries for these devices", "RAW_NOT_ALLOWED"},
+	{errQuestionKindNotAllowed, http.StatusForbidden, "Your roles do not allow this kind of question for these devices", "KIND_NOT_ALLOWED"},
+	{errOwnRawQueriesRunning, http.StatusServiceUnavailable, fmt.Sprintf(
+		"You already have %d raw queries running on this controller, the most for one account; wait until one of them has ended, then try again",
+		stewardosquery.MaxRawPlacesOfAccount), "QUERY_BUSY"},
+	{errQuestionBusy, http.StatusServiceUnavailable, "Too many questions are running on this controller, try again in a few seconds", "QUERY_BUSY"},
+	{errQuestionNotAudited, http.StatusServiceUnavailable, "The question could not be recorded, so nothing was asked", "AUDIT_UNAVAILABLE"},
+	{errOpeningRosterTooLong, http.StatusInternalServerError,
+		"The signed roster for the opened tables is longer than a device accepts, so nothing was asked; tell the administrator of the controller",
+		"OPENING_ROSTER_TOO_LONG"},
+	{errQuestionUnavailable, http.StatusServiceUnavailable, "This kind of question is not available on this controller", "SERVICE_UNAVAILABLE"},
+}
+
 func (s *Server) writeFleetQueryError(w http.ResponseWriter, err error) {
 	var unaskable *stewardosquery.UnaskableValueError
-	switch {
-	case errors.As(err, &unaskable):
+	if errors.As(err, &unaskable) {
 		s.writeErrorResponse(w, http.StatusBadRequest, unaskable.Error(), "INVALID_QUESTION")
-	case errors.Is(err, osquerymodule.ErrQueryRefused):
-		s.writeErrorResponse(w, http.StatusBadRequest, logging.SanitizeLogValue(err.Error()), "QUERY_REFUSED")
-	case errors.Is(err, osquerymodule.ErrCheckFailed): // only a raw query ends here
-		s.writeErrorResponse(w, http.StatusServiceUnavailable,
-			"The query could not be checked, try again", "QUERY_NOT_CHECKED")
-	case errors.Is(err, errRawNotAllowed):
-		s.writeErrorResponse(w, http.StatusForbidden,
-			"Your roles do not allow raw queries for these devices", "RAW_NOT_ALLOWED")
-	case errors.Is(err, errQuestionKindNotAllowed):
-		s.writeErrorResponse(w, http.StatusForbidden,
-			"Your roles do not allow this kind of question for these devices", "KIND_NOT_ALLOWED")
-	case errors.Is(err, errOwnRawQueriesRunning):
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, fmt.Sprintf(
-			"You already have %d raw queries running on this controller, the most for one account; wait until one of them has ended, then try again",
-			stewardosquery.MaxRawPlacesOfAccount), "QUERY_BUSY")
-	case errors.Is(err, errQuestionBusy):
-		s.writeErrorResponse(w, http.StatusServiceUnavailable,
-			"Too many questions are running on this controller, try again in a few seconds", "QUERY_BUSY")
-	case errors.Is(err, errQuestionNotAudited):
-		s.writeErrorResponse(w, http.StatusServiceUnavailable,
-			"The question could not be recorded, so nothing was asked", "AUDIT_UNAVAILABLE")
-	case errors.Is(err, errQuestionUnavailable):
-		s.writeErrorResponse(w, http.StatusServiceUnavailable,
-			"This kind of question is not available on this controller", "SERVICE_UNAVAILABLE")
-	default:
-		s.logger.Error("Question about the fleet failed", "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to answer the question", "INTERNAL_ERROR")
+		return
 	}
+	if errors.Is(err, osquerymodule.ErrQueryRefused) {
+		s.writeErrorResponse(w, http.StatusBadRequest, logging.SanitizeLogValue(err.Error()), "QUERY_REFUSED")
+		return
+	}
+	for _, refusal := range fleetQueryRefusals {
+		if errors.Is(err, refusal.of) {
+			s.writeErrorResponse(w, refusal.status, refusal.message, refusal.code)
+			return
+		}
+	}
+	s.logger.Error("Question about the fleet failed", "error", logging.SanitizeLogValue(err.Error()))
+	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to answer the question", "INTERNAL_ERROR")
 }
 
 // decodeQuestionBody reads the body, one JSON object with known fields, into req. On
@@ -1199,7 +1238,7 @@ func checkRunQuestion(run stewardosquery.RunQuestion) (stewardosquery.Question, 
 
 // runAsker returns the asker that the run is: the workflow in its tenant, with the query
 // set as it is now and AgentQueryLimit. A run may use a set that a role of its tenant could
-// name (usableQuerySet).
+// name (usableQuerySet). A run asks no raw question, so no opening counts for it.
 func (s *Server) runAsker(ctx context.Context, run stewardosquery.RunQuestion) (*queryAsker, error) {
 	if s.rbacManager == nil || s.rbacManager.GetRBACStore() == nil {
 		return nil, stewardosquery.ErrQuestionUnavailable
@@ -1207,7 +1246,7 @@ func (s *Server) runAsker(ctx context.Context, run stewardosquery.RunQuestion) (
 	if err := s.runTenantActive(ctx, run.TenantID); err != nil {
 		return nil, err
 	}
-	set, err := s.usableQuerySet(ctx, s.rbacManager.GetRBACStore(), run.QuerySetID, run.TenantID)
+	set, err := s.usableQuerySet(ctx, askedSets{RBACStore: s.rbacManager.GetRBACStore()}, run.QuerySetID, run.TenantID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the query set of the run: %w", err)
 	}
@@ -1322,7 +1361,7 @@ type fleetQueryKind struct {
 // handleFleetQueryKinds handles GET /api/v1/query/kinds: the fact kinds that the
 // caller may ask of the devices of its own tenant now, and the tables of its raw queries.
 func (s *Server) handleFleetQueryKinds(w http.ResponseWriter, r *http.Request) {
-	asker, ok := s.queryAskerFor(w, r)
+	asker, ok := s.queryAskerFor(w, r, s.newOpenerAccounts())
 	if !ok {
 		return
 	}
@@ -1335,7 +1374,7 @@ func (s *Server) handleFleetQueryKinds(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := fleetQueryKinds{Kinds: []fleetQueryKind{}, Operators: stewardosquery.Operators(),
-		Raw: len(grant.RawTables) > 0, RawTables: stewardosquery.RawTables(grant.RawTables)}
+		Raw: len(grant.RawTables) > 0, RawTables: stewardosquery.RawTables(grant.RawTables, grant.Openings)}
 	for _, info := range queryFactKindInfos() {
 		if !slices.Contains(grant.FactKinds, info.Name) {
 			continue

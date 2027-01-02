@@ -68,6 +68,8 @@ func authChannelAuditName(channel AuthChannel) string {
 // operator-payload:sign and workflow:publish must stay members:
 // accountHoldsOperatorPayloadSigning and accountHoldsWorkflowPublish answer true for
 // any root-scope account, and agree with hasPermission only because of these two entries.
+// rbac:open-risky-table must stay out: a person opens a risky osquery table, and
+// accountOpensTables refuses every agent account.
 var rootAgentPermissions = map[string]bool{
 	"webauthn:assert-presence": true,
 	"webauthn:elevate":         true,

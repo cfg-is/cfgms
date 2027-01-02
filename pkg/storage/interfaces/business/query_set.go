@@ -5,7 +5,9 @@ package business
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -79,6 +81,9 @@ type QuerySet struct {
 	FactKinds   []string
 	Tables      []string
 	AllowRaw    bool
+	// Openings lets the set read risky tables. A table of the review's risky group is
+	// usable only when it is in Tables and has an opening here.
+	Openings []QuerySetOpening
 	// Version is 1 for a new set and rises by one with each change.
 	Version   int64
 	CreatedAt time.Time
@@ -100,4 +105,77 @@ func QuerySetWriteRefusal(ctx context.Context, store RBACStore, set *QuerySet) e
 	default:
 		return err
 	}
+}
+
+// QuerySetOpening is the signed decision of a person to let a set read one risky osquery
+// table. The person signs operatorpayload.TableOpeningEnvelope with a passkey; the other
+// fields are the parts of that signature. The steward verifies it before a query reads
+// the table.
+type QuerySetOpening struct {
+	Table string `json:"table"`
+	// OpenedBy is the account ID of the person.
+	OpenedBy string    `json:"opened_by"`
+	OpenedAt time.Time `json:"opened_at"`
+	Nonce    string    `json:"nonce"`
+	// ExpiresAt is the end of the signing ceremony, not of the opening.
+	ExpiresAt         time.Time `json:"expires_at"`
+	CredentialID      []byte    `json:"credential_id"`
+	AuthenticatorData []byte    `json:"authenticator_data"`
+	ClientDataJSON    []byte    `json:"client_data_json"`
+	Signature         []byte    `json:"signature"`
+}
+
+// Opening returns the opening of the table, or nil.
+func (s *QuerySet) Opening(table string) *QuerySetOpening {
+	for i := range s.Openings {
+		if s.Openings[i].Table == table {
+			return &s.Openings[i]
+		}
+	}
+	return nil
+}
+
+// storedOpenings is the form of the openings column of a stored query set.
+type storedOpenings struct {
+	// SetVersion is the version of the set that the openings were written with.
+	SetVersion int64             `json:"set_version"`
+	Openings   []QuerySetOpening `json:"openings"`
+}
+
+// noStoredOpenings is the default of the openings column.
+const noStoredOpenings = "[]"
+
+// EncodeQuerySetOpenings returns the value of the openings column for set. It holds the
+// version of the set: a controller of an earlier version does not know the column, so its
+// update raises the version of the row and leaves the column as it was.
+func EncodeQuerySetOpenings(set *QuerySet) ([]byte, error) {
+	if len(set.Openings) == 0 {
+		return []byte(noStoredOpenings), nil
+	}
+	data, err := json.Marshal(storedOpenings{SetVersion: set.Version, Openings: set.Openings})
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize openings: %w", err)
+	}
+	return data, nil
+}
+
+// DecodeQuerySetOpenings reads the openings column of a set with the version. Openings that
+// were written with another version of the set do not count: the set was changed by a
+// controller that did not decide about them. Any other value that EncodeQuerySetOpenings
+// does not write is an error.
+func DecodeQuerySetOpenings(data []byte, version int64) ([]QuerySetOpening, error) {
+	if string(data) == noStoredOpenings {
+		return nil, nil
+	}
+	var stored storedOpenings
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return nil, fmt.Errorf("failed to deserialize openings: %w", err)
+	}
+	if stored.SetVersion < 1 || len(stored.Openings) == 0 {
+		return nil, errors.New("failed to deserialize openings: no version of the set or no opening")
+	}
+	if stored.SetVersion != version {
+		return nil, nil
+	}
+	return stored.Openings, nil
 }

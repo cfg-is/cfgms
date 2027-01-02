@@ -30,6 +30,7 @@ import (
 	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	cfgcert "github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // ---------------------------------------------------------------------------
@@ -320,7 +321,7 @@ func startBudgetQuery(ctx context.Context, t *testing.T, h *osquery.OsqueryHandl
 	q := testQuery(t)
 	done := make(chan queryResult, 1)
 	go func() {
-		a, err := h.QuerySteward(ctx, stewardID, q, budget)
+		a, err := h.QuerySteward(ctx, stewardID, q, nil, budget)
 		done <- queryResult{a, err}
 	}()
 	return done
@@ -357,10 +358,10 @@ func TestQuerySteward_SendsTheCheckedQueryAndReturnsTheRows(t *testing.T) {
 
 func TestQuerySteward_WithoutStreamOrQuery(t *testing.T) {
 	h := osquery.NewOsqueryHandler(nil)
-	_, err := h.QuerySteward(context.Background(), "nobody", testQuery(t), nil)
+	_, err := h.QuerySteward(context.Background(), "nobody", testQuery(t), nil, nil)
 	assert.ErrorIs(t, err, osquery.ErrStewardNotConnected)
 	for _, q := range []*osquerymodule.CheckedQuery{nil, {}} {
-		_, err = h.QuerySteward(context.Background(), "nobody", q, nil)
+		_, err = h.QuerySteward(context.Background(), "nobody", q, nil, nil)
 		assert.ErrorContains(t, err, "no checked query")
 	}
 }
@@ -465,7 +466,7 @@ func TestQuerySteward_StewardDisconnects(t *testing.T) {
 	nextRequest(t, stream)
 	stop()
 	assert.ErrorIs(t, wait(t, done).err, osquery.ErrStewardDisconnected)
-	_, err := h.QuerySteward(context.Background(), "steward-1", testQuery(t), nil)
+	_, err := h.QuerySteward(context.Background(), "steward-1", testQuery(t), nil, nil)
 	assert.ErrorIs(t, err, osquery.ErrStewardNotConnected)
 }
 
@@ -522,7 +523,7 @@ func TestHandleGRPC_EndsWithItsContext(t *testing.T) {
 		t.Fatal("the call goes on after the end of its context")
 	}
 	assert.ErrorIs(t, wait(t, done).err, osquery.ErrStewardDisconnected)
-	_, err := h.QuerySteward(context.Background(), "steward-1", testQuery(t), nil)
+	_, err := h.QuerySteward(context.Background(), "steward-1", testQuery(t), nil, nil)
 	assert.ErrorIs(t, err, osquery.ErrStewardNotConnected)
 }
 
@@ -531,7 +532,7 @@ func TestQuerySteward_SendFailure(t *testing.T) {
 	stream := newLoopbackStream(newMTLSContext(t, newTestCA(t), "steward-1"))
 	stream.sendErr = fmt.Errorf("simulated transport failure")
 	defer runStream(t, h, stream)()
-	_, err := h.QuerySteward(context.Background(), "steward-1", testQuery(t), nil)
+	_, err := h.QuerySteward(context.Background(), "steward-1", testQuery(t), nil, nil)
 	assert.ErrorIs(t, err, osquery.ErrStewardDisconnected)
 	assert.NotContains(t, err.Error(), stream.sendErr.Error(), "the text of the transport stays on the controller")
 }
@@ -717,4 +718,49 @@ func TestRowBytes(t *testing.T) {
 	require.NoError(t, err)
 	got := osquery.RowBytes([]string{"a", "name", "none"}, []string{row["a"], row["name"], row["none"]})
 	assert.Equal(t, int64(len(data)+2), got, "with the comma after the row and one after its last value")
+}
+
+func TestQuerySteward_RiskyTablesNeedOpenings(t *testing.T) {
+	h := osquery.NewOsqueryHandler(nil)
+	stream, stop := startStewardStream(t, h, "steward-1")
+	defer stop()
+	q, err := osquerymodule.CheckQuery("linux", []string{"file", "uptime"}, "SELECT 1 FROM file, uptime", "file")
+	require.NoError(t, err)
+
+	for _, openings := range []*osquery.Openings{nil, {}, {Tables: []*transportpb.OsqueryTableOpening{{Table: "hash"}}}} {
+		_, err = h.QuerySteward(context.Background(), "steward-1", q, openings, nil)
+		assert.ErrorIs(t, err, osquery.ErrTableNotOpened)
+	}
+	assert.Empty(t, stream.sent, "nothing is sent")
+
+	expires := time.Date(2026, 3, 1, 10, 0, 0, 0, time.FixedZone("x", 3600))
+	tables := osquery.NewRawTableList([]string{"file", "hash", "uptime"}, []osquery.GrantedOpening{
+		{QuerySetID: "set-1", TenantID: "root/a", QuerySetOpening: business.QuerySetOpening{Table: "file", Nonce: "n",
+			ExpiresAt: expires, CredentialID: []byte{1}, AuthenticatorData: []byte{2}, ClientDataJSON: []byte{3}, Signature: []byte{4}}},
+		{QuerySetID: "set-1", TenantID: "root/a", QuerySetOpening: business.QuerySetOpening{Table: "hash"}},
+	})
+	checks, _, err := osquery.CheckRaw("SELECT 1 FROM file, uptime", []osquery.RawTarget{{Platform: "linux", Tables: tables}})
+	require.NoError(t, err)
+	require.NotNil(t, checks[0].Openings)
+	openings := checks[0].Openings.WithManifest("manifest")
+	done := make(chan queryResult, 1)
+	go func() {
+		a, err := h.QuerySteward(context.Background(), "steward-1", q, openings, nil)
+		done <- queryResult{a, err}
+	}()
+	req := nextRequest(t, stream)
+	assert.Equal(t, "manifest", req.GetSignerManifest())
+	require.Len(t, req.GetOpenings(), 1)
+	got := req.GetOpenings()[0]
+	assert.Equal(t, "file", got.GetTable())
+	assert.Equal(t, "set-1", got.GetQuerySetId())
+	assert.Equal(t, "root/a", got.GetTenantId())
+	assert.Equal(t, "n", got.GetNonce())
+	assert.Equal(t, "2026-03-01T09:00:00Z", got.GetExpiresAt())
+	assert.Equal(t, []byte{1}, got.GetCredentialId())
+	assert.Equal(t, []byte{2}, got.GetAuthenticatorData())
+	assert.Equal(t, []byte{3}, got.GetClientDataJson())
+	assert.Equal(t, []byte{4}, got.GetSignature())
+	stream.incoming <- complete(req, "a")
+	require.NoError(t, wait(t, done).err)
 }

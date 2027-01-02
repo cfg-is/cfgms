@@ -120,6 +120,7 @@ type operatorPayloadSignWire struct {
 	AccountID string                   `json:"account_id"`
 	Envelope  operatorpayload.Envelope `json:"envelope"`
 	Hash      [32]byte                 `json:"hash"`
+	Version   int64                    `json:"version,omitempty"`
 }
 
 func (p *webAuthnPendingSession) toWire() webAuthnPendingWire {
@@ -340,7 +341,7 @@ func (s *Server) putPayloadSignSession(ctx context.Context, sessID string, sess 
 	if s.webAuthnClusterMode() {
 		return s.putClusterCeremony(ctx, ceremonyPrefixPayloadSign, sessID, operatorPayloadSignWire{
 			Data: sess.data, Expires: sess.expires, AccountID: sess.accountID,
-			Envelope: sess.envelope, Hash: sess.hash}, webAuthnSessionTTL)
+			Envelope: sess.envelope, Hash: sess.hash, Version: sess.version}, webAuthnSessionTTL)
 	}
 	s.operatorPayloadSignSessions.Store(sessID, sess)
 	return ceremonyOK
@@ -354,7 +355,7 @@ func (s *Server) takePayloadSignSession(ctx context.Context, sessID string) (*op
 			return nil, out
 		}
 		return &operatorPayloadSignSession{data: w.Data, expires: w.Expires, accountID: w.AccountID,
-			envelope: w.Envelope, hash: w.Hash}, ceremonyOK
+			envelope: w.Envelope, hash: w.Hash, version: w.Version}, ceremonyOK
 	}
 	raw, ok := s.operatorPayloadSignSessions.LoadAndDelete(sessID)
 	if !ok {

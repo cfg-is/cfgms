@@ -61,9 +61,34 @@ const workflowPublishAuditAction = "workflow.publish"
 // software authenticator that did not verify (Issue #6144).
 const workflowPublishAuditActionFailure = "workflow.publish.failure"
 
-// workflowPublishSessionKey keys a publish ceremony apart from a payload-sign ceremony
-// of the same web session, so neither can consume or replace the other.
-func workflowPublishSessionKey(sessID string) string { return "workflow-publish:" + sessID }
+// passkeyCeremony is what a begin and finish passkey ceremony over a web session has as
+// its own: the key of its pending state, the audit action of a failed assertion and its
+// texts. The publication of a workflow version and the opening of a risky osquery table
+// for a query set are two of them.
+type passkeyCeremony struct {
+	// name starts the log messages.
+	name string
+	// keyPrefix keys the pending state apart from that of every other ceremony of the
+	// same web session, so none can consume or replace another.
+	keyPrefix     string
+	failureAction string
+	needsSession  string
+	noSession     string
+	noSessionCode string
+	expired       string
+}
+
+func (c passkeyCeremony) sessionKey(sessID string) string { return c.keyPrefix + sessID }
+
+var workflowPublishCeremony = passkeyCeremony{
+	name:          "Workflow publish",
+	keyPrefix:     "workflow-publish:",
+	failureAction: workflowPublishAuditActionFailure,
+	needsSession:  "Publishing requires a cookie-authenticated web session",
+	noSession:     "No active publish session — call begin first",
+	noSessionCode: "NO_ACTIVE_PUBLISH_SESSION",
+	expired:       "Publish session expired — restart with begin",
+}
 
 // WorkflowPublishBeginResponse is the JSON response from publish/begin.
 type WorkflowPublishBeginResponse struct {
@@ -282,9 +307,9 @@ func (s *Server) publicationSignerByID(ctx context.Context, accountID string) (w
 	return publicationSigner{s: s, acct: permitted, held: acct, undecided: err}, nil
 }
 
-// ceremonyAccount loads the calling account for a publish ceremony call. It writes the
+// ceremonyAccount loads the calling account for a call of ceremony c. It writes the
 // response and returns false when the request cannot proceed.
-func (s *Server) ceremonyAccount(w http.ResponseWriter, r *http.Request) (*Principal, string, *account, bool) {
+func (s *Server) ceremonyAccount(w http.ResponseWriter, r *http.Request, c passkeyCeremony) (*Principal, string, *account, bool) {
 	principal, _ := r.Context().Value(principalContextKey).(*Principal)
 	if principal == nil {
 		s.writeErrorResponse(w, http.StatusUnauthorized, "Authentication required", "AUTHENTICATION_REQUIRED")
@@ -292,13 +317,12 @@ func (s *Server) ceremonyAccount(w http.ResponseWriter, r *http.Request) (*Princ
 	}
 	sessID, _ := r.Context().Value(webSessionIDContextKey).(string)
 	if sessID == "" {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"Publishing requires a cookie-authenticated web session", "SESSION_REQUIRED")
+		s.writeErrorResponse(w, http.StatusBadRequest, c.needsSession, "SESSION_REQUIRED")
 		return nil, "", nil, false
 	}
 	acct, err := s.getAccountByID(r.Context(), principal.ID)
 	if err != nil {
-		s.logger.Error("Workflow publish: failed to load account",
+		s.logger.Error(c.name+": failed to load account",
 			"principal_id", logging.SanitizeLogValue(principal.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to load account", "STORE_ERROR")
@@ -318,7 +342,7 @@ func (s *Server) handleWorkflowPublishBegin(w http.ResponseWriter, r *http.Reque
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "WebAuthn not configured", "WEBAUTHN_NOT_CONFIGURED")
 		return
 	}
-	principal, sessID, acct, ok := s.ceremonyAccount(w, r)
+	principal, sessID, acct, ok := s.ceremonyAccount(w, r, workflowPublishCeremony)
 	if !ok {
 		return
 	}
@@ -358,7 +382,7 @@ func (s *Server) handleWorkflowPublishBegin(w http.ResponseWriter, r *http.Reque
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to begin publish ceremony", "WEBAUTHN_BEGIN_ERROR")
 		return
 	}
-	if out := s.putPayloadSignSession(r.Context(), workflowPublishSessionKey(sessID), &operatorPayloadSignSession{
+	if out := s.putPayloadSignSession(r.Context(), workflowPublishCeremony.sessionKey(sessID), &operatorPayloadSignSession{
 		data:      *sessionData,
 		expires:   time.Now().Add(webAuthnSessionTTL),
 		accountID: principal.ID,
@@ -514,31 +538,29 @@ func (s *Server) newPublishChallenge(w http.ResponseWriter, tenantID string, vw 
 	return envelope, contentHash, hash, true
 }
 
-// takePublishSession consumes the publish ceremony session of sessID. The session is
-// single use: it is consumed whatever the outcome. It writes the response and returns
-// false when there is no live session issued to principalID.
-func (s *Server) takePublishSession(w http.ResponseWriter, r *http.Request, sessID, principalID string) (*operatorPayloadSignSession, bool) {
-	pending, out := s.takePayloadSignSession(r.Context(), workflowPublishSessionKey(sessID))
+// takeCeremonySession consumes the pending state of ceremony c of sessID. It is single
+// use: it is consumed whatever the outcome. It writes the response and returns false
+// when there is no live state issued to principalID.
+func (s *Server) takeCeremonySession(w http.ResponseWriter, r *http.Request, c passkeyCeremony, sessID, principalID string) (*operatorPayloadSignSession, bool) {
+	pending, out := s.takePayloadSignSession(r.Context(), c.sessionKey(sessID))
 	if out == ceremonyUnavailable {
 		s.writeCeremonyUnavailable(w)
 		return nil, false
 	}
 	if out != ceremonyOK || (pending.accountID != "" && pending.accountID != principalID) {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"No active publish session — call begin first", "NO_ACTIVE_PUBLISH_SESSION")
+		s.writeErrorResponse(w, http.StatusBadRequest, c.noSession, c.noSessionCode)
 		return nil, false
 	}
 	if time.Now().After(pending.expires) {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"Publish session expired — restart with begin", "SESSION_EXPIRED")
+		s.writeErrorResponse(w, http.StatusBadRequest, c.expired, "SESSION_EXPIRED")
 		return nil, false
 	}
 	return pending, true
 }
 
-// publishThrottled reports whether failed attempts on the web session or client IP have
+// finishThrottled reports whether failed attempts on the web session or client IP have
 // tripped the sign throttle, writing the response when they have.
-func (s *Server) publishThrottled(w http.ResponseWriter, sessID, ipKey string) bool {
+func (s *Server) finishThrottled(w http.ResponseWriter, sessID, ipKey string) bool {
 	blocked, _ := s.checkSignThrottle(signSessionThrottleKey(sessID))
 	if !blocked && ipKey != "" {
 		blocked, _ = s.checkSignThrottle(signIPThrottleKey(ipKey))
@@ -583,18 +605,18 @@ func (s *Server) rebuildPublishChallenge(ctx context.Context, w http.ResponseWri
 	return envelope, contentHash, bindings, true
 }
 
-// publishAssertion is a verified publish assertion and the credential that made it.
-type publishAssertion struct {
+// ceremonyAssertion is a verified assertion and the credential that made it.
+type ceremonyAssertion struct {
 	proof      *OperatorWebAuthnProof
 	credential *WebAuthnCredential
 	newCount   uint32
 }
 
-// verifyPublishAssertion reads the assertion from the request body and verifies it over
+// verifyCeremonyAssertion reads the assertion from the request body and verifies it over
 // envelope under acct's registered credential, refusing a non-advancing sign count. It
 // writes the response (counting a throttle failure through fail where the attempt is a
 // failed verification) and returns false when the assertion does not verify.
-func (s *Server) verifyPublishAssertion(w http.ResponseWriter, r *http.Request, acct *account, principalID string, envelope operatorpayload.Envelope, fail func(int, string, string)) (*publishAssertion, bool) {
+func (s *Server) verifyCeremonyAssertion(w http.ResponseWriter, r *http.Request, c passkeyCeremony, acct *account, principalID string, envelope operatorpayload.Envelope, fail func(int, string, string)) (*ceremonyAssertion, bool) {
 	body, err := readAllAndClose(r)
 	if err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Failed to read request body", "INVALID_BODY")
@@ -617,22 +639,22 @@ func (s *Server) verifyPublishAssertion(w http.ResponseWriter, r *http.Request, 
 	permitted, _ := s.permittedAccountView(r.Context(), acct)
 	credential, err := s.VerifyAssertion(permitted, envelope, proof)
 	if err != nil {
-		s.logger.Warn("Workflow publish finish: assertion verification failed",
+		s.logger.Warn(c.name+" finish: assertion verification failed",
 			"principal_id", logging.SanitizeLogValue(principalID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		s.auditSoftwareAuthenticatorFailure(r.Context(), acct, proof.CredentialID, workflowPublishAuditActionFailure)
+		s.auditSoftwareAuthenticatorFailure(r.Context(), acct, proof.CredentialID, c.failureAction)
 		fail(http.StatusBadRequest, "WebAuthn verification failed", "WEBAUTHN_VERIFY_ERROR")
 		return nil, false
 	}
 	newCount := parsed.Response.AuthenticatorData.Counter
 	if !signCountAdvances(credential.SignCount, newCount) {
-		s.logger.Warn("Workflow publish finish: sign count not advancing — potential authenticator clone",
+		s.logger.Warn(c.name+" finish: sign count not advancing — potential authenticator clone",
 			"principal_id", logging.SanitizeLogValue(principalID))
-		s.auditSoftwareAuthenticatorFailure(r.Context(), acct, proof.CredentialID, workflowPublishAuditActionFailure)
+		s.auditSoftwareAuthenticatorFailure(r.Context(), acct, proof.CredentialID, c.failureAction)
 		fail(http.StatusBadRequest, "WebAuthn verification failed", "WEBAUTHN_VERIFY_ERROR")
 		return nil, false
 	}
-	return &publishAssertion{proof: proof, credential: credential, newCount: newCount}, true
+	return &ceremonyAssertion{proof: proof, credential: credential, newCount: newCount}, true
 }
 
 // storePublication stores published over target's version and audits it. An unaudited
@@ -664,16 +686,16 @@ func (s *Server) handleWorkflowPublishFinish(w http.ResponseWriter, r *http.Requ
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "WebAuthn not configured", "WEBAUTHN_NOT_CONFIGURED")
 		return
 	}
-	principal, sessID, acct, ok := s.ceremonyAccount(w, r)
+	principal, sessID, acct, ok := s.ceremonyAccount(w, r, workflowPublishCeremony)
 	if !ok {
 		return
 	}
-	pending, ok := s.takePublishSession(w, r, sessID, principal.ID)
+	pending, ok := s.takeCeremonySession(w, r, workflowPublishCeremony, sessID, principal.ID)
 	if !ok {
 		return
 	}
 	ipKey := s.clientIPKey(r)
-	if s.publishThrottled(w, sessID, ipKey) {
+	if s.finishThrottled(w, sessID, ipKey) {
 		return
 	}
 	fail := func(status int, msg, code string) {
@@ -690,7 +712,7 @@ func (s *Server) handleWorkflowPublishFinish(w http.ResponseWriter, r *http.Requ
 	if !ok {
 		return
 	}
-	verified, ok := s.verifyPublishAssertion(w, r, acct, principal.ID, envelope, fail)
+	verified, ok := s.verifyCeremonyAssertion(w, r, workflowPublishCeremony, acct, principal.ID, envelope, fail)
 	if !ok {
 		return
 	}

@@ -64,7 +64,7 @@ func askingAccount(t *testing.T, server *Server, name, tenantID string, roleIDs 
 
 func ask(server *Server, p *Principal) (*queryAsker, *httptest.ResponseRecorder) {
 	rec := httptest.NewRecorder()
-	asker, ok := server.queryAskerFor(rec, withPrincipal(httptest.NewRequest(http.MethodPost, "/", nil), p))
+	asker, ok := server.queryAskerFor(rec, withPrincipal(httptest.NewRequest(http.MethodPost, "/", nil), p), server.newOpenerAccounts())
 	if !ok {
 		return nil, rec
 	}
@@ -218,7 +218,7 @@ func TestQueryAsker_RefusedChannels(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	_, ok := server.queryAskerFor(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+	_, ok := server.queryAskerFor(rec, httptest.NewRequest(http.MethodPost, "/", nil), nil)
 	assert.False(t, ok)
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 }

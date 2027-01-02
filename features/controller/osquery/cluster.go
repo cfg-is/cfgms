@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -53,13 +54,17 @@ var peerErrors = []struct{ delivery, query error }{
 
 // askPeer returns the answer of a steward through the node that holds its stream.
 // An answer in the name of another steward is refused.
-func (h *OsqueryHandler) askPeer(ctx context.Context, stewardID string, q *osquerymodule.CheckedQuery) (*transportpb.OsqueryQueryResponse, error) {
+func (h *OsqueryHandler) askPeer(ctx context.Context, stewardID string, q *osquerymodule.CheckedQuery, openings *Openings) (*transportpb.OsqueryQueryResponse, error) {
 	if h.forwarder == nil {
 		return nil, ErrStewardNotConnected
 	}
-	resp, err := h.forwarder.ForwardLiveQuery(ctx, &deliverypb.RunLiveQueryRequest{
+	req := &deliverypb.RunLiveQueryRequest{
 		StewardId: stewardID, Platform: q.Platform(), Sql: q.SQL(), Tables: q.Tables(),
-	})
+	}
+	if openings != nil {
+		req.Openings, req.SignerManifest = openings.Tables, openings.SignerManifest
+	}
+	resp, err := h.forwarder.ForwardLiveQuery(ctx, req)
 	if err != nil {
 		for _, known := range peerErrors {
 			if errors.Is(err, known.delivery) {
@@ -106,7 +111,7 @@ const (
 // as one request for each device with the same query, which is checked once.
 type peerChecks struct {
 	// check is osquerymodule.CheckQuery. Only tests change it.
-	check func(platform string, tables []string, sql string) (*osquerymodule.CheckedQuery, error)
+	check queryCheckFunc
 
 	mu   sync.Mutex
 	kept *cache.Cache
@@ -125,8 +130,9 @@ func newPeerChecks() *peerChecks {
 	})}
 }
 
-// of returns the outcome of the check of req. Requests with the same platform, tables
-// and SQL that come during the check wait for it until their ctx ends. A query and a
+// of returns the outcome of the check of req, with the tables of its openings as opened.
+// Whether an opening is genuine is for the steward to say. Requests with the same platform,
+// tables, opened tables and SQL that come during the check wait for it until their ctx ends. A query and a
 // refusal are kept. Any other error is shared by those that wait, and the next request
 // is checked again.
 func (c *peerChecks) of(ctx context.Context, req *deliverypb.RunLiveQueryRequest) (*osquerymodule.CheckedQuery, error) {
@@ -166,7 +172,7 @@ func (c *peerChecks) run(key string, check *peerCheck, req *deliverypb.RunLiveQu
 		}
 		close(check.done)
 	}()
-	check.query, check.err = c.check(req.GetPlatform(), req.GetTables(), req.GetSql())
+	check.query, check.err = c.check(req.GetPlatform(), req.GetTables(), req.GetSql(), openedNames(req.GetOpenings())...)
 }
 
 // drop removes check, and not a newer one under its key.
@@ -182,7 +188,9 @@ func (c *peerChecks) drop(key string, check *peerCheck) {
 // part keeps two different queries apart.
 func peerCheckKey(req *deliverypb.RunLiveQueryRequest) string {
 	hash := sha256.New()
-	for _, part := range append([]string{req.GetPlatform(), req.GetSql()}, req.GetTables()...) {
+	// The number of the tables parts them from the opened ones.
+	parts := append([]string{req.GetPlatform(), req.GetSql(), strconv.Itoa(len(req.GetTables()))}, req.GetTables()...)
+	for _, part := range append(parts, openedNames(req.GetOpenings())...) {
 		_, _ = fmt.Fprintf(hash, "%d:%s", len(part), part) // a hash takes every write
 	}
 	return string(hash.Sum(nil))
@@ -205,10 +213,26 @@ func (h *OsqueryHandler) peerCheckError(ctx context.Context, stewardID string, e
 	return answer
 }
 
+// checkPeerQuery checks the query of another node and its openings.
+func (h *OsqueryHandler) checkPeerQuery(ctx context.Context, req *deliverypb.RunLiveQueryRequest) (*osquerymodule.CheckedQuery, *Openings, error) {
+	openings, err := peerOpenings(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	q, err := h.peerChecks.of(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkOpened(q, openings); err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", osquerymodule.ErrQueryRefused, err)
+	}
+	return q, openings, nil
+}
+
 // RunLocalLiveQuery implements internaldelivery.LiveQueryRunner: it runs the query
 // of another node over the stream this node holds, and never asks a further node.
 // It applies this node's lockdown check and checks the query again before it sends
-// it. It ends the wait for the steward before the deadline of ctx (peerReplyTime). The
+// it. It bounds the openings of the query and passes them on, and verifies no signature. It ends the wait for the steward before the deadline of ctx (peerReplyTime). The
 // answer is returned as the steward sent it: the asking node checks it.
 func (h *OsqueryHandler) RunLocalLiveQuery(ctx context.Context, req *deliverypb.RunLiveQueryRequest) (*transportpb.OsqueryQueryResponse, error) {
 	stewardID := req.GetStewardId()
@@ -219,14 +243,14 @@ func (h *OsqueryHandler) RunLocalLiveQuery(ctx context.Context, req *deliverypb.
 	if s == nil {
 		return nil, controlplaneInterfaces.ErrStewardNotConnected
 	}
-	q, err := h.peerChecks.of(ctx, req)
+	q, openings, err := h.checkPeerQuery(ctx, req)
 	if err != nil {
 		return nil, h.peerCheckError(ctx, stewardID, err)
 	}
 	ctx, cancel := context.WithTimeoutCause(ctx, h.peerAnswerLimit(ctx), ErrNoAnswerInTime)
 	defer cancel()
 
-	resp, err := h.exchange(ctx, s, stewardID, q)
+	resp, err := h.exchange(ctx, s, stewardID, q, openings)
 	switch {
 	case errors.Is(err, ErrStewardDisconnected):
 		return nil, internaldelivery.ErrStewardDisconnected

@@ -108,9 +108,21 @@ var needsQuotes = wordSet(`set`)
 // (a GOOS value), in the order of the schema. There are none where the table is not
 // safe or does not exist.
 func QueryColumns(platform, table string) []string {
+	return columnsWhere(VerdictSafe, platform, table)
+}
+
+// OpenedColumns is QueryColumns for a table where it is risky: a query may name these
+// columns when the table was opened for its caller.
+func OpenedColumns(platform, table string) []string {
+	return columnsWhere(VerdictRisky, platform, table)
+}
+
+// columnsWhere returns the columns of QueryColumns when the table has the verdict on the
+// platform.
+func columnsWhere(verdict Verdict, platform, table string) []string {
 	tables, err := pinnedSchema()
 	review, _ := reviewFor(platform, table)
-	if err != nil || review.Verdict != VerdictSafe || !slices.Contains(tables[table].Platforms, platform) {
+	if err != nil || review.Verdict != verdict || !slices.Contains(tables[table].Platforms, platform) {
 		return nil
 	}
 	banned := namesOf(map[string]schemaTable{table: tables[table]}, platform).banned

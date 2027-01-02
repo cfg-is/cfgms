@@ -571,7 +571,10 @@ function ContactsSection({ tenantId }: { tenantId: string }) {
     <section className="sa-panel" aria-labelledby="sa-contacts-title" data-testid="contacts-panel">
       <div className="sa-phead">
         <h2 id="sa-contacts-title">Emergency contacts</h2>
-        <span className="sa-sub">Who is emailed when root uses break-glass on this tenant.</span>
+        <span className="sa-sub">
+          Who is emailed when root uses break-glass on this tenant. Saving asks for your passkey, and the addresses on
+          the list before are told that it changed.
+        </span>
       </div>
       <div className="sa-pbody sa-contacts">
         {loading ? (

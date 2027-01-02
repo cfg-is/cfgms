@@ -16,7 +16,8 @@ type RoleReach struct {
 	TenantID string
 	// System marks a system role: it reaches as far as the account's own tenant.
 	System bool
-	// Set is the query set of the role as it is stored, nil when it does not exist.
+	// Set is the query set of the role as it is stored, nil when it does not exist. Of its
+	// openings it has only those that a steward accepts now.
 	Set *business.QuerySet
 	// QueryLimit is the number of questions a minute.
 	QueryLimit int32
@@ -32,14 +33,18 @@ type Grant struct {
 	// Tables are the tables of all the sets.
 	Tables []string
 	// RawTables are the tables a raw query may read: those of the sets that allow raw
-	// queries. Without one, no raw query is allowed.
+	// queries. Without one, no raw query is allowed. A table that is risky on every
+	// platform is in it only with an opening.
 	RawTables []string
+	// Openings has, for each table of RawTables that was opened, the opening for one of
+	// those sets. The tenant of that set is the tenant of the devices or above it.
+	Openings []GrantedOpening
 }
 
 // OwnSet is the own query set that an account names, apart from its roles.
 type OwnSet struct {
 	// Set is the set as it is stored, nil when it does not exist or the account may
-	// not have it.
+	// not have it. Of its openings it has only those that a steward accepts now.
 	Set *business.QuerySet
 }
 
@@ -110,9 +115,34 @@ func (r Reach) For(deviceTenant string, covers Covers) (Grant, error) {
 	}
 	var grant Grant
 	for _, set := range countingSets(r.own, reaching) {
+		if set, err = openingsInTenant(set, deviceTenant, covers); err != nil {
+			return Grant{}, err
+		}
 		grant.add(set)
 	}
-	return Grant{sortedSet(grant.FactKinds), sortedSet(grant.Tables), sortedSet(grant.RawTables)}, nil
+	return Grant{
+		FactKinds: sortedSet(grant.FactKinds), Tables: sortedSet(grant.Tables), RawTables: sortedSet(grant.RawTables),
+		Openings: oneForEachTable(grant.Openings),
+	}, nil
+}
+
+// openingsInTenant returns set without its openings when the tenant that owns it is not
+// above deviceTenant. A steward cannot know whether it is, so it is decided here before an
+// opening is sent.
+func openingsInTenant(set *business.QuerySet, deviceTenant string, covers Covers) (*business.QuerySet, error) {
+	if len(set.Openings) == 0 {
+		return set, nil
+	}
+	covered, err := covers(set.TenantID, deviceTenant)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check the tenant of a query set: %w", err)
+	}
+	if covered {
+		return set, nil
+	}
+	unopened := *set
+	unopened.Openings = nil
+	return Effective(&unopened), nil
 }
 
 // reaching returns the roles of the account that reach the devices of deviceTenant.
@@ -145,5 +175,6 @@ func (g *Grant) add(set *business.QuerySet) {
 	g.Tables = append(g.Tables, set.Tables...)
 	if set.AllowRaw {
 		g.RawTables = append(g.RawTables, set.Tables...)
+		g.Openings = append(g.Openings, openingsOf(set)...)
 	}
 }

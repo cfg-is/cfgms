@@ -601,10 +601,29 @@ func TestStorageMigrator_QuerySetConflicts(t *testing.T) {
 	set := func(id, name, table string, version int64) *business.QuerySet {
 		return &business.QuerySet{ID: id, TenantID: "tenant-a", Name: name, Tables: []string{table}, Version: version}
 	}
+	opened := func(change func(*business.QuerySetOpening)) *business.QuerySet {
+		s := set("s1", "desk", "uptime", 1)
+		opening := seedOpening()
+		change(&opening)
+		s.Openings = []business.QuerySetOpening{opening}
+		return s
+	}
+	same := func(*business.QuerySetOpening) {}
 	for name, tc := range map[string]struct {
 		source, held *business.QuerySet
 		says         string
 	}{
+		"opening missing":      {opened(same), set("s1", "desk", "uptime", 1), "holds another content"},
+		"opening added":        {set("s1", "desk", "uptime", 1), opened(same), "holds another content"},
+		"opening table":        {opened(same), opened(func(o *business.QuerySetOpening) { o.Table = "x" }), "holds another content"},
+		"opening person":       {opened(same), opened(func(o *business.QuerySetOpening) { o.OpenedBy = "x" }), "holds another content"},
+		"opening time":         {opened(same), opened(func(o *business.QuerySetOpening) { o.OpenedAt = o.OpenedAt.Add(1) }), "holds another content"},
+		"opening nonce":        {opened(same), opened(func(o *business.QuerySetOpening) { o.Nonce = "x" }), "holds another content"},
+		"opening expiry":       {opened(same), opened(func(o *business.QuerySetOpening) { o.ExpiresAt = o.ExpiresAt.Add(1) }), "holds another content"},
+		"opening credential":   {opened(same), opened(func(o *business.QuerySetOpening) { o.CredentialID = []byte{9} }), "holds another content"},
+		"opening auth data":    {opened(same), opened(func(o *business.QuerySetOpening) { o.AuthenticatorData = []byte{9} }), "holds another content"},
+		"opening client data":  {opened(same), opened(func(o *business.QuerySetOpening) { o.ClientDataJSON = []byte{9} }), "holds another content"},
+		"opening signature":    {opened(same), opened(func(o *business.QuerySetOpening) { o.Signature = []byte{9} }), "holds another content"},
 		"other content":        {set("s1", "desk", "uptime", 1), set("s1", "desk", "processes", 1), "holds another content"},
 		"other content, older": {set("s1", "desk", "uptime", 1), set("s1", "desk", "processes", 2), "holds another content"},
 		"name taken":           {set("s1", "desk", "uptime", 1), set("s2", "Desk", "uptime", 1), "name is taken"},

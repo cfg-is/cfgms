@@ -1962,7 +1962,13 @@ func (s *Server) accountInCallerSubtree(r *http.Request, acct *account) bool {
 // accountReadableBy is accountReadable's decision with no response written, for a read
 // that shows an account's name beside another record.
 func (s *Server) accountReadableBy(r *http.Request, acct *account, route string) bool {
-	return !s.tenantReadScope(r, route).Skips(s.accountPrincipalTenant(r.Context(), acct)) && s.accountInCallerSubtree(r, acct)
+	return s.accountReadableIn(r, acct, s.tenantReadScope(r, route))
+}
+
+// accountReadableIn is accountReadableBy with the read scope of r, for a read that shows
+// more than one account.
+func (s *Server) accountReadableIn(r *http.Request, acct *account, read *tenantReadScope) bool {
+	return !read.Skips(s.accountPrincipalTenant(r.Context(), acct)) && s.accountInCallerSubtree(r, acct)
 }
 
 // mayReadAccountsNow reports whether principal passes the gate of GET

@@ -1545,9 +1545,16 @@ type OsqueryQueryRequest struct {
 	Sql string `protobuf:"bytes,5,opt,name=sql,proto3" json:"sql,omitempty"`
 	// tables names the tables this query may read. The steward allows a table
 	// only when it is named here and its own compiled list allows it.
-	Tables        []string `protobuf:"bytes,6,rep,name=tables,proto3" json:"tables,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Tables []string `protobuf:"bytes,6,rep,name=tables,proto3" json:"tables,omitempty"`
+	// openings holds, for each risky table of the query, the signed decision of the
+	// person who opened it for the query set of the caller. The steward verifies it
+	// and refuses a risky table without one.
+	Openings []*OsqueryTableOpening `protobuf:"bytes,7,rep,name=openings,proto3" json:"openings,omitempty"`
+	// signer_manifest is the signed roster of the credentials that may open a table
+	// (the JSON of a signed revocation manifest). It is set when openings is not empty.
+	SignerManifest string `protobuf:"bytes,8,opt,name=signer_manifest,json=signerManifest,proto3" json:"signer_manifest,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *OsqueryQueryRequest) Reset() {
@@ -1608,6 +1615,132 @@ func (x *OsqueryQueryRequest) GetTables() []string {
 	return nil
 }
 
+func (x *OsqueryQueryRequest) GetOpenings() []*OsqueryTableOpening {
+	if x != nil {
+		return x.Openings
+	}
+	return nil
+}
+
+func (x *OsqueryQueryRequest) GetSignerManifest() string {
+	if x != nil {
+		return x.SignerManifest
+	}
+	return ""
+}
+
+// OsqueryTableOpening is one passkey signature that lets one query set read one
+// risky table. The person signs the first three fields, the nonce and the expiry.
+type OsqueryTableOpening struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Table      string                 `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
+	QuerySetId string                 `protobuf:"bytes,2,opt,name=query_set_id,json=querySetId,proto3" json:"query_set_id,omitempty"`
+	// tenant_id is the tenant that owns the query set.
+	TenantId string `protobuf:"bytes,3,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	Nonce    string `protobuf:"bytes,4,opt,name=nonce,proto3" json:"nonce,omitempty"`
+	// expires_at is the end of the signing ceremony in RFC 3339, not of the opening.
+	ExpiresAt         string `protobuf:"bytes,5,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	CredentialId      []byte `protobuf:"bytes,6,opt,name=credential_id,json=credentialId,proto3" json:"credential_id,omitempty"`
+	AuthenticatorData []byte `protobuf:"bytes,7,opt,name=authenticator_data,json=authenticatorData,proto3" json:"authenticator_data,omitempty"`
+	ClientDataJson    []byte `protobuf:"bytes,8,opt,name=client_data_json,json=clientDataJson,proto3" json:"client_data_json,omitempty"`
+	Signature         []byte `protobuf:"bytes,9,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *OsqueryTableOpening) Reset() {
+	*x = OsqueryTableOpening{}
+	mi := &file_transport_data_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OsqueryTableOpening) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OsqueryTableOpening) ProtoMessage() {}
+
+func (x *OsqueryTableOpening) ProtoReflect() protoreflect.Message {
+	mi := &file_transport_data_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OsqueryTableOpening.ProtoReflect.Descriptor instead.
+func (*OsqueryTableOpening) Descriptor() ([]byte, []int) {
+	return file_transport_data_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *OsqueryTableOpening) GetTable() string {
+	if x != nil {
+		return x.Table
+	}
+	return ""
+}
+
+func (x *OsqueryTableOpening) GetQuerySetId() string {
+	if x != nil {
+		return x.QuerySetId
+	}
+	return ""
+}
+
+func (x *OsqueryTableOpening) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
+func (x *OsqueryTableOpening) GetNonce() string {
+	if x != nil {
+		return x.Nonce
+	}
+	return ""
+}
+
+func (x *OsqueryTableOpening) GetExpiresAt() string {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return ""
+}
+
+func (x *OsqueryTableOpening) GetCredentialId() []byte {
+	if x != nil {
+		return x.CredentialId
+	}
+	return nil
+}
+
+func (x *OsqueryTableOpening) GetAuthenticatorData() []byte {
+	if x != nil {
+		return x.AuthenticatorData
+	}
+	return nil
+}
+
+func (x *OsqueryTableOpening) GetClientDataJson() []byte {
+	if x != nil {
+		return x.ClientDataJson
+	}
+	return nil
+}
+
+func (x *OsqueryTableOpening) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
 // OsqueryQueryResponse is the steward's answer to one OsqueryQueryRequest.
 type OsqueryQueryResponse struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
@@ -1629,7 +1762,7 @@ type OsqueryQueryResponse struct {
 
 func (x *OsqueryQueryResponse) Reset() {
 	*x = OsqueryQueryResponse{}
-	mi := &file_transport_data_proto_msgTypes[18]
+	mi := &file_transport_data_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1641,7 +1774,7 @@ func (x *OsqueryQueryResponse) String() string {
 func (*OsqueryQueryResponse) ProtoMessage() {}
 
 func (x *OsqueryQueryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_transport_data_proto_msgTypes[18]
+	mi := &file_transport_data_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1654,7 +1787,7 @@ func (x *OsqueryQueryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OsqueryQueryResponse.ProtoReflect.Descriptor instead.
 func (*OsqueryQueryResponse) Descriptor() ([]byte, []int) {
-	return file_transport_data_proto_rawDescGZIP(), []int{18}
+	return file_transport_data_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *OsqueryQueryResponse) GetStewardId() string {
@@ -1712,7 +1845,7 @@ type HostTotals struct {
 
 func (x *HostTotals) Reset() {
 	*x = HostTotals{}
-	mi := &file_transport_data_proto_msgTypes[19]
+	mi := &file_transport_data_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1724,7 +1857,7 @@ func (x *HostTotals) String() string {
 func (*HostTotals) ProtoMessage() {}
 
 func (x *HostTotals) ProtoReflect() protoreflect.Message {
-	mi := &file_transport_data_proto_msgTypes[19]
+	mi := &file_transport_data_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1737,7 +1870,7 @@ func (x *HostTotals) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostTotals.ProtoReflect.Descriptor instead.
 func (*HostTotals) Descriptor() ([]byte, []int) {
-	return file_transport_data_proto_rawDescGZIP(), []int{19}
+	return file_transport_data_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *HostTotals) GetCpuPercent() float64 {
@@ -1939,15 +2072,29 @@ const file_transport_data_proto_rawDesc = "" +
 	"\tprocesses\x18\x02 \x03(\v2 .cfgms.transport.ProcessSnapshotR\tprocesses\x12<\n" +
 	"\bservices\x18\x03 \x03(\v2 .cfgms.transport.ServiceSnapshotR\bservices\x128\n" +
 	"\ttimestamp\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12/\n" +
-	"\x04host\x18\x05 \x01(\v2\x1b.cfgms.transport.HostTotalsR\x04host\"\x9d\x01\n" +
+	"\x04host\x18\x05 \x01(\v2\x1b.cfgms.transport.HostTotalsR\x04host\"\x88\x02\n" +
 	"\x13OsqueryQueryRequest\x12\x1d\n" +
 	"\n" +
 	"steward_id\x18\x01 \x01(\tR\tstewardId\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x04 \x01(\tR\trequestId\x12\x10\n" +
 	"\x03sql\x18\x05 \x01(\tR\x03sql\x12\x16\n" +
-	"\x06tables\x18\x06 \x03(\tR\x06tablesJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04R\n" +
-	"catalog_idR\x06params\"\xe4\x01\n" +
+	"\x06tables\x18\x06 \x03(\tR\x06tables\x12@\n" +
+	"\bopenings\x18\a \x03(\v2$.cfgms.transport.OsqueryTableOpeningR\bopenings\x12'\n" +
+	"\x0fsigner_manifest\x18\b \x01(\tR\x0esignerManifestJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04R\n" +
+	"catalog_idR\x06params\"\xbb\x02\n" +
+	"\x13OsqueryTableOpening\x12\x14\n" +
+	"\x05table\x18\x01 \x01(\tR\x05table\x12 \n" +
+	"\fquery_set_id\x18\x02 \x01(\tR\n" +
+	"querySetId\x12\x1b\n" +
+	"\ttenant_id\x18\x03 \x01(\tR\btenantId\x12\x14\n" +
+	"\x05nonce\x18\x04 \x01(\tR\x05nonce\x12\x1d\n" +
+	"\n" +
+	"expires_at\x18\x05 \x01(\tR\texpiresAt\x12#\n" +
+	"\rcredential_id\x18\x06 \x01(\fR\fcredentialId\x12-\n" +
+	"\x12authenticator_data\x18\a \x01(\fR\x11authenticatorData\x12(\n" +
+	"\x10client_data_json\x18\b \x01(\fR\x0eclientDataJson\x12\x1c\n" +
+	"\tsignature\x18\t \x01(\fR\tsignature\"\xe4\x01\n" +
 	"\x14OsqueryQueryResponse\x12\x1d\n" +
 	"\n" +
 	"steward_id\x18\x01 \x01(\tR\tstewardId\x12\x1d\n" +
@@ -2005,7 +2152,7 @@ func file_transport_data_proto_rawDescGZIP() []byte {
 }
 
 var file_transport_data_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_transport_data_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
+var file_transport_data_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
 var file_transport_data_proto_goTypes = []any{
 	(TransferType)(0),                // 0: cfgms.transport.TransferType
 	(TaskMessageType)(0),             // 1: cfgms.transport.TaskMessageType
@@ -2028,35 +2175,37 @@ var file_transport_data_proto_goTypes = []any{
 	(*ServiceSnapshot)(nil),          // 18: cfgms.transport.ServiceSnapshot
 	(*TelemetrySnapshot)(nil),        // 19: cfgms.transport.TelemetrySnapshot
 	(*OsqueryQueryRequest)(nil),      // 20: cfgms.transport.OsqueryQueryRequest
-	(*OsqueryQueryResponse)(nil),     // 21: cfgms.transport.OsqueryQueryResponse
-	(*HostTotals)(nil),               // 22: cfgms.transport.HostTotals
-	nil,                              // 23: cfgms.transport.ModuleBundleHeader.BinaryDigestsEntry
-	nil,                              // 24: cfgms.transport.BulkChunk.MetadataEntry
-	nil,                              // 25: cfgms.transport.LogEntry.FieldsEntry
-	(*timestamppb.Timestamp)(nil),    // 26: google.protobuf.Timestamp
-	(Severity)(0),                    // 27: cfgms.transport.Severity
+	(*OsqueryTableOpening)(nil),      // 21: cfgms.transport.OsqueryTableOpening
+	(*OsqueryQueryResponse)(nil),     // 22: cfgms.transport.OsqueryQueryResponse
+	(*HostTotals)(nil),               // 23: cfgms.transport.HostTotals
+	nil,                              // 24: cfgms.transport.ModuleBundleHeader.BinaryDigestsEntry
+	nil,                              // 25: cfgms.transport.BulkChunk.MetadataEntry
+	nil,                              // 26: cfgms.transport.LogEntry.FieldsEntry
+	(*timestamppb.Timestamp)(nil),    // 27: google.protobuf.Timestamp
+	(Severity)(0),                    // 28: cfgms.transport.Severity
 }
 var file_transport_data_proto_depIdxs = []int32{
 	6,  // 0: cfgms.transport.ModuleBundleHeader.signatures:type_name -> cfgms.transport.ModuleBundleSignature
-	23, // 1: cfgms.transport.ModuleBundleHeader.binary_digests:type_name -> cfgms.transport.ModuleBundleHeader.BinaryDigestsEntry
+	24, // 1: cfgms.transport.ModuleBundleHeader.binary_digests:type_name -> cfgms.transport.ModuleBundleHeader.BinaryDigestsEntry
 	7,  // 2: cfgms.transport.ModuleBundleChunk.header:type_name -> cfgms.transport.ModuleBundleHeader
 	0,  // 3: cfgms.transport.BulkChunk.transfer_type:type_name -> cfgms.transport.TransferType
-	24, // 4: cfgms.transport.BulkChunk.metadata:type_name -> cfgms.transport.BulkChunk.MetadataEntry
+	25, // 4: cfgms.transport.BulkChunk.metadata:type_name -> cfgms.transport.BulkChunk.MetadataEntry
 	1,  // 5: cfgms.transport.TaskMessage.type:type_name -> cfgms.transport.TaskMessageType
-	26, // 6: cfgms.transport.TaskMessage.timestamp:type_name -> google.protobuf.Timestamp
-	27, // 7: cfgms.transport.LogEntry.level:type_name -> cfgms.transport.Severity
-	26, // 8: cfgms.transport.LogEntry.timestamp:type_name -> google.protobuf.Timestamp
-	25, // 9: cfgms.transport.LogEntry.fields:type_name -> cfgms.transport.LogEntry.FieldsEntry
+	27, // 6: cfgms.transport.TaskMessage.timestamp:type_name -> google.protobuf.Timestamp
+	28, // 7: cfgms.transport.LogEntry.level:type_name -> cfgms.transport.Severity
+	27, // 8: cfgms.transport.LogEntry.timestamp:type_name -> google.protobuf.Timestamp
+	26, // 9: cfgms.transport.LogEntry.fields:type_name -> cfgms.transport.LogEntry.FieldsEntry
 	17, // 10: cfgms.transport.TelemetrySnapshot.processes:type_name -> cfgms.transport.ProcessSnapshot
 	18, // 11: cfgms.transport.TelemetrySnapshot.services:type_name -> cfgms.transport.ServiceSnapshot
-	26, // 12: cfgms.transport.TelemetrySnapshot.timestamp:type_name -> google.protobuf.Timestamp
-	22, // 13: cfgms.transport.TelemetrySnapshot.host:type_name -> cfgms.transport.HostTotals
-	2,  // 14: cfgms.transport.OsqueryQueryResponse.outcome:type_name -> cfgms.transport.OsqueryOutcome
-	15, // [15:15] is the sub-list for method output_type
-	15, // [15:15] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	27, // 12: cfgms.transport.TelemetrySnapshot.timestamp:type_name -> google.protobuf.Timestamp
+	23, // 13: cfgms.transport.TelemetrySnapshot.host:type_name -> cfgms.transport.HostTotals
+	21, // 14: cfgms.transport.OsqueryQueryRequest.openings:type_name -> cfgms.transport.OsqueryTableOpening
+	2,  // 15: cfgms.transport.OsqueryQueryResponse.outcome:type_name -> cfgms.transport.OsqueryOutcome
+	16, // [16:16] is the sub-list for method output_type
+	16, // [16:16] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_transport_data_proto_init() }
@@ -2071,7 +2220,7 @@ func file_transport_data_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_transport_data_proto_rawDesc), len(file_transport_data_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   23,
+			NumMessages:   24,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

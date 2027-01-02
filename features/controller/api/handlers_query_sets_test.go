@@ -377,6 +377,7 @@ func TestQuerySetAPI_CatalogListsKindsAndTables(t *testing.T) {
 			"platforms": []any{"linux"},
 			"reason":    "without a condition it can ask the directory server of a joined device for every account",
 		}},
+		"closed_on": []any{},
 	})
 }
 

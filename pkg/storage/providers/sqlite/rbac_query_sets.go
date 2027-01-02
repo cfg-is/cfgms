@@ -14,18 +14,14 @@ import (
 )
 
 const selectQuerySetSQL = `SELECT id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version,
-	created_at, updated_at FROM rbac_query_sets`
+	created_at, updated_at, openings FROM rbac_query_sets`
 
 // StoreQuerySet implements business.RBACStore.
 func (s *SQLiteRBACStore) StoreQuerySet(ctx context.Context, set *business.QuerySet) error {
 	if set == nil || set.Version < 1 {
 		return fmt.Errorf("query set needs a version of at least 1")
 	}
-	kinds, err := marshalJSONSlice(set.FactKinds)
-	if err != nil {
-		return err
-	}
-	tables, err := marshalJSONSlice(set.Tables)
+	kinds, tables, openings, err := marshalQuerySetLists(set)
 	if err != nil {
 		return err
 	}
@@ -33,19 +29,21 @@ func (s *SQLiteRBACStore) StoreQuerySet(ctx context.Context, set *business.Query
 	if set.Version == 1 {
 		res, err = s.db.ExecContext(ctx, `
 			INSERT INTO rbac_query_sets
-				(id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version, created_at, updated_at)
-			SELECT ?,?,?,?,?,?,?,1,?,?
+				(id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version, created_at, updated_at,
+				 openings)
+			SELECT ?,?,?,?,?,?,?,1,?,?,?
 			WHERE (SELECT COUNT(*) FROM rbac_query_sets WHERE tenant_id = ?) < ?
 			ON CONFLICT(id) DO NOTHING`,
 			set.ID, set.TenantID, set.Name, set.Description, kinds, tables, boolToInt(set.AllowRaw),
-			set.CreatedAt.UnixNano(), set.UpdatedAt.UnixNano(), set.TenantID, business.MaxQuerySetsPerTenant)
+			set.CreatedAt.UnixNano(), set.UpdatedAt.UnixNano(), openings, set.TenantID, business.MaxQuerySetsPerTenant)
 	} else {
 		res, err = s.db.ExecContext(ctx, `
 			UPDATE rbac_query_sets
-			SET name = ?, description = ?, fact_kinds = ?, table_names = ?, allow_raw = ?, version = ?, updated_at = ?
+			SET name = ?, description = ?, fact_kinds = ?, table_names = ?, allow_raw = ?, version = ?, updated_at = ?,
+				openings = ?
 			WHERE id = ? AND tenant_id = ? AND version < ?`,
 			set.Name, set.Description, kinds, tables, boolToInt(set.AllowRaw), set.Version, set.UpdatedAt.UnixNano(),
-			set.ID, set.TenantID, set.Version)
+			openings, set.ID, set.TenantID, set.Version)
 	}
 	if isUniqueConstraintError(err) {
 		// The ID is handled by ON CONFLICT, so this is the name index.
@@ -62,6 +60,18 @@ func (s *SQLiteRBACStore) StoreQuerySet(ctx context.Context, set *business.Query
 		return business.QuerySetWriteRefusal(ctx, s, set)
 	}
 	return nil
+}
+
+// marshalQuerySetLists returns the JSON columns of the lists of set.
+func marshalQuerySetLists(set *business.QuerySet) (kinds, tables, openings string, err error) {
+	if kinds, err = marshalJSONSlice(set.FactKinds); err != nil {
+		return "", "", "", err
+	}
+	if tables, err = marshalJSONSlice(set.Tables); err != nil {
+		return "", "", "", err
+	}
+	encoded, err := business.EncodeQuerySetOpenings(set)
+	return kinds, tables, string(encoded), err
 }
 
 // GetQuerySet implements business.RBACStore.
@@ -113,11 +123,11 @@ func (s *SQLiteRBACStore) DeleteQuerySet(ctx context.Context, id string) error {
 
 func scanQuerySet(row interface{ Scan(...any) error }) (*business.QuerySet, error) {
 	set := &business.QuerySet{}
-	var kinds, tables string
+	var kinds, tables, openings string
 	var allowRaw int
 	var created, updated int64
 	err := row.Scan(&set.ID, &set.TenantID, &set.Name, &set.Description, &kinds, &tables, &allowRaw,
-		&set.Version, &created, &updated)
+		&set.Version, &created, &updated, &openings)
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +135,9 @@ func scanQuerySet(row interface{ Scan(...any) error }) (*business.QuerySet, erro
 		return nil, err
 	}
 	if set.Tables, err = unmarshalJSONSlice(tables); err != nil {
+		return nil, err
+	}
+	if set.Openings, err = business.DecodeQuerySetOpenings([]byte(openings), set.Version); err != nil {
 		return nil, err
 	}
 	set.AllowRaw = allowRaw != 0

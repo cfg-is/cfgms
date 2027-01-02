@@ -812,6 +812,10 @@ func TestMiddlewareRequirePermissionChar_TenantIsolation(t *testing.T) {
 			c := middlewarerequirepermissionCharPerm("tenant", action)
 			c.principal = scoped("tenant:" + action)
 			c.vars = map[string]string{"id": "root"}
+			if action == "update" {
+				// The tenant update is the route under tenant:update that takes no tap.
+				c.method, c.route, c.target = http.MethodPut, "/api/v1/tenants/{id}", "/api/v1/tenants/root"
+			}
 
 			middlewarerequirepermissionCharRequireReject(t,
 				middlewarerequirepermissionCharServe(srv, c), http.StatusNotFound, "TENANT_NOT_FOUND")

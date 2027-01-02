@@ -305,12 +305,12 @@ func TestCluster_NeitherNodeHasTheSteward(t *testing.T) {
 	c := newCluster(t)
 	ctx := clusterContext(t)
 
-	_, err := c.a.handler.QuerySteward(ctx, "steward-1", testQuery(t), nil)
+	_, err := c.a.handler.QuerySteward(ctx, "steward-1", testQuery(t), nil, nil)
 	require.ErrorIs(t, err, osquery.ErrStewardNotConnected, "without a route")
 
 	// The route is out of date: node b has no stream of the steward.
 	require.NoError(t, c.routes.RecordConnection(ctx, "steward-1", "node-b"))
-	_, err = c.a.handler.QuerySteward(ctx, "steward-1", testQuery(t), nil)
+	_, err = c.a.handler.QuerySteward(ctx, "steward-1", testQuery(t), nil, nil)
 	require.ErrorIs(t, err, osquery.ErrStewardNotConnected)
 }
 
@@ -361,7 +361,7 @@ func TestCluster_LockdownOfTheHoldingNode(t *testing.T) {
 	c.b.handler.WithLockdown(fleet.NewLockdown(store, logging.NewNoopLogger()))
 	steward := c.connect(t, c.b, "node-b")
 
-	_, err := c.a.handler.QuerySteward(clusterContext(t), "steward-1", testQuery(t), nil)
+	_, err := c.a.handler.QuerySteward(clusterContext(t), "steward-1", testQuery(t), nil, nil)
 	require.ErrorIs(t, err, controlplaneInterfaces.ErrStewardLockedDown)
 	assert.Empty(t, steward.requests)
 
@@ -380,7 +380,7 @@ func TestCluster_AnAnswerInTheNameOfAnotherStewardIsRefused(t *testing.T) {
 			}, nil
 		}))
 
-	answer, err := h.QuerySteward(clusterContext(t), "steward-1", testQuery(t), nil)
+	answer, err := h.QuerySteward(clusterContext(t), "steward-1", testQuery(t), nil, nil)
 
 	assert.Nil(t, answer)
 	require.ErrorIs(t, err, osquery.ErrMalformedAnswer)
@@ -398,7 +398,7 @@ func TestCluster_APeerThatIsDown(t *testing.T) {
 	c.connect(t, c.b, "node-b")
 	c.stopB()
 
-	_, err := c.a.handler.QuerySteward(clusterContext(t), "steward-1", testQuery(t), nil)
+	_, err := c.a.handler.QuerySteward(clusterContext(t), "steward-1", testQuery(t), nil, nil)
 
 	require.ErrorIs(t, err, osquery.ErrPeerUnreachable)
 	assert.NotErrorIs(t, err, osquery.ErrStewardNotConnected)
@@ -416,7 +416,7 @@ func TestCluster_NoPlaceForAQueryOnAnotherNode(t *testing.T) {
 			return nil, internaldelivery.ErrTooManyLiveQueries
 		}))
 
-	_, err := h.QuerySteward(clusterContext(t), "steward-1", testQuery(t), nil)
+	_, err := h.QuerySteward(clusterContext(t), "steward-1", testQuery(t), nil, nil)
 
 	require.ErrorIs(t, err, osquery.ErrTooManyForwarded)
 	var device osquery.DeviceAnswer
@@ -490,15 +490,15 @@ func TestCluster_ACheckThatFailedIsMadeAgain(t *testing.T) {
 	c.b.handler.SetLogger(logger)
 	steward := c.connect(t, c.b, "node-b")
 	checks := 0
-	c.b.handler.SetPeerCheck(func(platform string, tables []string, sql string) (*osquerymodule.CheckedQuery, error) {
+	c.b.handler.SetPeerCheck(func(platform string, tables []string, sql string, opened ...string) (*osquerymodule.CheckedQuery, error) {
 		if checks++; checks <= 2 {
 			return nil, osquerymodule.ErrCheckFailed
 		}
-		return osquerymodule.CheckQuery(platform, tables, sql)
+		return osquerymodule.CheckQuery(platform, tables, sql, opened...)
 	})
 
 	for range 2 {
-		_, err := c.a.handler.QuerySteward(clusterContext(t), "steward-1", testQuery(t), nil)
+		_, err := c.a.handler.QuerySteward(clusterContext(t), "steward-1", testQuery(t), nil, nil)
 		require.ErrorIs(t, err, osquerymodule.ErrCheckFailed)
 		require.NotErrorIs(t, err, osquerymodule.ErrQueryRefused)
 	}
@@ -525,7 +525,7 @@ func TestCluster_ARequestDoesNotWaitLongerThanItsTimeForACheck(t *testing.T) {
 	c := newCluster(t)
 	c.connect(t, c.b, "node-b")
 	entered, release := make(chan struct{}), make(chan struct{})
-	c.b.handler.SetPeerCheck(func(string, []string, string) (*osquerymodule.CheckedQuery, error) {
+	c.b.handler.SetPeerCheck(func(string, []string, string, ...string) (*osquerymodule.CheckedQuery, error) {
 		close(entered)
 		<-release
 		return nil, osquerymodule.ErrCheckFailed

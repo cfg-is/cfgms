@@ -1655,7 +1655,8 @@ version without the revision, such as `10.0.26200`. The revision is in the colum
 `raw` is `true` when a query set of the caller that allows raw queries has at least one table
 to read in its own tenant. A raw query also needs the permission `osquery:execute`.
 `raw_tables` are the tables of those sets, and `[]` when `raw` is `false`. `platforms` are
-those on which the table is safe; the query check refuses it on the others. `columns` are
+those on which the caller can read the table: where it is safe, and where it is risky and was
+[opened](#query-sets) for a set of the caller. The query check refuses it on the others. `columns` are
 those that a query may name on at least one of these platforms.
 
 #### POST /api/v1/query
@@ -1819,7 +1820,9 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
   asked and no audit record is stored. When it passes for some devices, those for which it
   does not pass have the outcome `refused` with the reason, and those for which this node could not
   check it are `failed`. When it passes for no device and this node could not make one of the
-  checks, the answer is 503 `QUERY_NOT_CHECKED`: try again. When no device matched, or the platform of none is known,
+  checks, the answer is 503 `QUERY_NOT_CHECKED`: try again. When the signed
+  roster for the opened tables of the query is over the 1 MiB that a device takes, the answer is 500
+  `OPENING_ROSTER_TOO_LONG` and nothing is asked; the roster holds the revoked certificates of the fleet. When no device matched, or the platform of none is known,
   the check must pass on one of Linux, macOS and Windows.
 
 The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
@@ -2700,6 +2703,7 @@ A set does not change who holds `osquery:execute`.
 | `POST /api/v1/rbac/query-sets` | `rbac:create-query-set` | Strong and a presence tap |
 | `PUT /api/v1/rbac/query-sets/{id}` | `rbac:update-query-set` | Strong and a presence tap |
 | `DELETE /api/v1/rbac/query-sets/{id}` | `rbac:delete-query-set` | Strong and a presence tap |
+| `POST /api/v1/rbac/query-sets/{id}/tables/{table}/open/begin` and `/finish` | `rbac:open-risky-table` | Strong; the passkey assertion of the ceremony is the tap |
 
 **Assurance:** the three writes (`POST`, `PUT` and `DELETE`) take a Strong session and a presence
 tap: a fresh `X-Presence-Token` for each request. The reads take no tap.
@@ -2726,14 +2730,66 @@ and carries the `version` it was made from; a different stored version is
 `409 VERSION_CONFLICT`. An unknown body field is refused. A save is refused with
 `400 INVALID_QUERY_SET` for a shipped name or one that differs from it only in letter case,
 spaces, `_`, `.` or `-`, an unknown fact kind, a table that is not
-reviewed or is safe on no platform (risky or closed), or a fact kind whose tables are not all in the set. A read
-shows what the set grants now: a table that is risky or closed on every platform, and each
-fact kind that needs it, are left out. The
-[osquery page](../architecture/modules/osquery.md#safe-table-review) describes closed, risky
-and safe tables.
+reviewed or is closed, a risky table that has no opening in the set, or a fact kind whose
+tables are not all in the set. A read shows what the set grants now: a table that is closed,
+a table that is risky on every platform and has no opening, and each fact kind that needs one
+of them, are left out.
+The [osquery page](../architecture/modules/osquery.md#safe-table-review) describes closed,
+risky and safe tables.
 
-The catalogue of `/query-sets/kinds` also has `risky_tables`: `name` and `risks`
-(`platforms` and `reason`). A query over a risky table is refused on those platforms.
+An update keeps the opening of each table that stays in `tables`, and removes the opening of
+each table that is left out, also for a table that is safe on some platform. An update makes
+no opening, and a create holds no table that is risky on every platform. A body with `openings`
+is refused.
+
+**Opening a risky table** lets one custom set read one table of the risky group. A person
+with `rbac:open-risky-table` for the tenant of the set signs it with a passkey, over a web
+session. Only a person opens a table: an agent account, which is an account with
+`allow_software_authenticator`, cannot, in any tenant and whatever permissions it has. An opening
+serves [raw queries](#post-apiv1queryraw) only, so it has an effect only in a set with `allow_raw`.
+
+An opening counts for every holder of the set, and not only for those who have it today. It counts
+for a person or an agent account that gets the set later, and it takes effect when `allow_raw` is
+turned on later. It counts in the tenant of the set and in every tenant below it: the administrators
+there may give the set to their own roles and accounts. Nobody is asked again when that happens.
+
+- `POST .../tables/{table}/open/begin` takes `{"version": N}`, the version of the set the
+  person looked at. It returns `assertion` (the WebAuthn options), `envelope` (what the
+  assertion signs), `table`, `risks` (`platforms` and `reason`), `closed_on` and `query_set`
+  (`id`, `tenant_id`, `name`, `version`, `allow_raw`). A client shows `risks`, `closed_on` and
+  `allow_raw` before the person signs: `reason` is the text of the table review. `table` is written in lower case. A
+  table that was not reviewed, is closed or is safe on every platform that has it is
+  `400 INVALID_QUERY_SET`; another version is `409 VERSION_CONFLICT`; a table with a usable
+  opening is `409 TABLE_ALREADY_OPEN`; an account without the permission, and every agent
+  account, is `403`; an account without a passkey is `409 NO_CREDENTIALS`.
+- `POST .../tables/{table}/open/finish` takes the assertion as its body and returns the set.
+  The ceremony can be finished once. The permission is checked again (`403`), and then the version:
+  a set that was changed after begin, in any part, is `409 VERSION_CONFLICT`, also when another
+  person finished at the same time. At the same version, a path that names another set or another
+  table than begin did is `409 TABLE_OPENING_CHANGED`. The
+  table is then in `tables`, the opening replaces an unusable one, and the version rises by one.
+
+A read shows `openings`, when the set has any: `table`, `opened_by` (account ID),
+`opened_by_name` (when the account exists), `opened_at`, `usable` and `reason`. `opened_by` and
+`opened_by_name` are absent when the caller may not read the account of the person: when it is not
+in the caller's tenant or a tenant below it, as that of a root administrator, and for a root caller
+when it is in a client tenant that the caller has no
+tenant crossing (see [Tenant Scope](#tenant-scope)) into. They are also absent for a deleted account,
+unless the caller needs no crossing at all. `usable` is
+`false`, with a reason, when the account of the person is deleted or disabled or does not hold
+the permission for the tenant of the set, when it is an agent account now, or when the passkey is
+not registered. To a reader to whom the
+person is hidden the reason is only `the person who opened the table may no longer open it`. The
+controller does not send such an opening, and a steward
+refuses it. The table stays in `tables`, so that it can be sent back in an update. A set of a
+tenant above the caller's shows `table` and `usable` only.
+
+To close a table, leave it out of `tables` in an update. The controller then no longer sends the
+opening, but [the signature itself stays valid](../architecture/modules/osquery.md#what-the-signature-does-not-stop)
+for a thief who can use the controller's signing key.
+
+The catalogue of `/query-sets/kinds` has `risky_tables`: `name`, `risks` (`platforms` and
+`reason`) and `closed_on`, the platforms on which the table is closed.
 
 **Tenant scope:** as for roles. A set outside the caller's subtree that the list does not show is
 `404 QUERY_SET_NOT_FOUND`, and a client tenant's set needs a tenant crossing from a root
@@ -2752,8 +2808,8 @@ A create that names a tenant that does not exist is `400 INVALID_QUERY_SET`; a c
 scope does not hold the named ID gets the scope refusal instead.
 
 **People only:** a script relay run and every other automation caller is refused with
-`403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set or changes the set
-of a role or of an account, whatever its permission list says.
+`403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set, opens a table, or
+changes the set of a role or of an account, whatever its permission list says.
 
 **Audit:** `query_set.create`, `query_set.update`, `query_set.delete`,
 `role.query_set_change` and `subject.query_set_change` are stored before the change, with the result `success`. When the
@@ -2761,7 +2817,10 @@ store then refuses the change (for example `409 QUERY_SET_NAME_TAKEN`), a second
 the same action follows with the result `failure`: a `failure` record after a `success` record
 of the same change means that nothing was changed. The first record stays as it was stored.
 A set's record lists its fact kinds and tables, and for an update also
-what was added and removed and the previous `allow_raw`. The record of a role or an account
+what was added and removed and the previous `allow_raw`. The record of an update and that of a
+delete have `openings_removed`, the opened tables whose opening goes. The record of an
+opening, `query_set.open_table`, also has the table, the reasons and platforms of its risk and the
+credential ID. The record of a role or an account
 holds the previous set, the new set and the justification. When
 the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
 changes.
@@ -3746,6 +3805,8 @@ Replace the tenant's administrator contact list.
 **Authentication:** Required  
 **Required permission:** `tenant:update`
 
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="tenant:update"` in the challenge. The token is bound to the exact request. `PUT /api/v1/tenants/{id}`, the other route under `tenant:update`, takes no tap. An API key is refused with `403`.
+
 **Request body:** `{"contacts": ["ops@example.com", "sec@example.com"]}`
 
 **Validation:**
@@ -3760,11 +3821,15 @@ Replace the tenant's administrator contact list.
 **Errors:**
 
 - `400 INVALID_CONTACTS`: an entry or the list failed validation. `400 INVALID_REQUEST`: the body is not JSON or lacks `contacts`.
+- `401` step-up challenge with `presence="required"`: no presence token, or one that does not match the request; the contacts are unchanged.
 - `401` tenant-crossing challenge: the caller is root-scoped and holds no active crossing on the tenant; the contacts are unchanged.
 - `403 ROOT_SCOPED_CANNOT_EDIT_CONTACTS`: the caller is root-scoped. This applies even with an active crossing, because the list is where the MSP is told about root's own access. Only the MSP edits it.
 - `404 TENANT_NOT_FOUND`: the tenant does not exist or is outside the caller's subtree. A client-tenant admin therefore cannot write its parent MSP's contacts.
+- `500 UPDATE_FAILED`: the stored list could not be read or the new one could not be written; nothing is changed.
 
 Every change is audited as `tenant.admin_contacts_updated` (tenant-scoped, high severity) with the number of addresses; the addresses themselves are not written to the audit detail.
+
+**Notice of a change.** When the stored list differs from the list before, the controller sends one mail through the controller-wide sender to the addresses of the list before. It names the tenant, the account that made the change (username) and the time, says that the list of administrator contacts was changed, and points to the console and the audit view. It does not name the addresses of the new list. The send is bounded at 20 seconds and runs after the response; a mail problem does not fail, delay or undo the change. The outcome is recorded as `tenant.admin_contacts_change_notified` (tenant-scoped, high severity) with `outcome` set to `sent`, `partial`, `failed`, `not_configured` or `no_contacts` (the list before was empty, so no mail is sent), and `sender` set to `platform` or `none`. The record holds no address. A request that leaves the list unchanged sends no mail and writes no such record.
 
 The reserved key cannot be set through the generic tenant endpoints: `POST /api/v1/tenants` and `PUT /api/v1/tenants/{id}` return `400 RESERVED_METADATA_KEY` when `metadata` contains `cfgms.admin_contacts`, and `PUT /api/v1/tenants/{id}` preserves the stored contacts when `metadata` is omitted or replaced.
 

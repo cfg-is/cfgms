@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"runtime"
@@ -43,6 +44,8 @@ const (
 	osqueryRequestTime = 9 * time.Second
 	// maxLoggedTables bounds the table names of one log line.
 	maxLoggedTables = 8
+	// maxShownTable bounds a table name in the text of a refusal, in characters.
+	maxShownTable = 64
 	// osqueryStreamStable is how long a stream must live to count as good: the
 	// back-off starts again after it.
 	osqueryStreamStable = 30 * time.Second
@@ -62,8 +65,11 @@ type osqueryStreamConfig struct {
 	clientSource func() transportpb.StewardTransportClient
 	stewardID    string
 	run          osqueryRunFunc
-	logger       logging.Logger
-	onPanic      func(component string)
+	// verifyOpening checks that a person opened a risky table. signerManifest is the
+	// signed roster of the request. Without it every opening is refused.
+	verifyOpening func(o *transportpb.OsqueryTableOpening, signerManifest string) error
+	logger        logging.Logger
+	onPanic       func(component string)
 	// onClean is called after a query that did not panic.
 	onClean func()
 	// cleanUp, when set, runs once before the first stream is opened.
@@ -195,7 +201,7 @@ type osqueryAnswers struct {
 func (a *osqueryAnswers) handle(ctx context.Context, req *transportpb.OsqueryQueryRequest) {
 	received := time.Now()
 	if resp := a.s.admit(req, received); resp != nil {
-		a.answer(req, resp, 0, received, nil)
+		a.answer(req, resp, osqueryRun{}, received, nil)
 		return
 	}
 	a.queries.Add(1)
@@ -203,17 +209,24 @@ func (a *osqueryAnswers) handle(ctx context.Context, req *transportpb.OsqueryQue
 		defer a.queries.Done()
 		ctx, cancel := context.WithDeadlineCause(ctx, received.Add(a.s.requestTime), osquerymodule.ErrTimeLimit)
 		defer cancel()
-		resp, rows := a.s.query(ctx, req)
+		resp, ran := a.s.query(ctx, req)
 		// The next query may start when this answer has its turn to be sent. So a
 		// controller that does not read cannot make answers pile up: one is being
 		// sent, one waits for its turn, and every other request is busy.
-		a.answer(req, resp, rows, received, func() { a.s.running.Store(false) })
+		a.answer(req, resp, ran, received, func() { a.s.running.Store(false) })
 	}()
+}
+
+// osqueryRun is what the log says about a query beside its answer.
+type osqueryRun struct {
+	rows int
+	// opened are the tables of the verified openings.
+	opened []string
 }
 
 // answer sends resp as the answer to req and logs the query without its text and
 // its rows. atTurn, when set, runs when no other answer is being sent.
-func (a *osqueryAnswers) answer(req *transportpb.OsqueryQueryRequest, resp *transportpb.OsqueryQueryResponse, rows int, received time.Time, atTurn func()) {
+func (a *osqueryAnswers) answer(req *transportpb.OsqueryQueryRequest, resp *transportpb.OsqueryQueryResponse, ran osqueryRun, received time.Time, atTurn func()) {
 	resp.StewardId = a.s.stewardID
 	resp.RequestId = req.GetRequestId()
 	tables := req.GetTables()
@@ -221,8 +234,10 @@ func (a *osqueryAnswers) answer(req *transportpb.OsqueryQueryRequest, resp *tran
 		"request_id", loggedRequestID(req),
 		"tables", logging.SanitizeLogValue(strings.Join(tables[:min(len(tables), maxLoggedTables)], ",")),
 		"table_count", len(tables),
+		"opened", logging.SanitizeLogValue(strings.Join(ran.opened, ",")),
+		"opened_count", len(ran.opened),
 		"outcome", resp.GetOutcome().String(),
-		"rows", rows,
+		"rows", ran.rows,
 		"duration_ms", time.Since(received).Milliseconds())
 	a.sendMu.Lock()
 	defer a.sendMu.Unlock()
@@ -264,17 +279,71 @@ func osqueryRefusal(outcome transportpb.OsqueryOutcome, reason string) *transpor
 	return &transportpb.OsqueryQueryResponse{Outcome: outcome, Reason: reason}
 }
 
-// query checks and runs one query. It returns the answer and its number of rows. A
-// panic becomes a failed answer.
-func (s *osqueryStream) query(ctx context.Context, req *transportpb.OsqueryQueryRequest) (resp *transportpb.OsqueryQueryResponse, rows int) {
-	err := recoverToError(s.logger, componentOsqueryStream, s.onPanic, func() error {
-		q, err := osquerymodule.CheckQuery(runtime.GOOS, req.GetTables(), req.GetSql())
+// openedTables verifies the openings of req and returns their tables. One opening that
+// does not verify refuses the whole query. When a signature or the roster does not
+// count, the controller learns only the table: the cause goes to the local log.
+func (s *osqueryStream) openedTables(req *transportpb.OsqueryQueryRequest) ([]string, error) {
+	openings := req.GetOpenings()
+	if len(openings) > osquerymodule.MaxTableOpenings {
+		return nil, fmt.Errorf("%w: a query can have at most %d table openings", osquerymodule.ErrQueryRefused, osquerymodule.MaxTableOpenings)
+	}
+	var opened []string
+	for _, o := range openings {
+		if problem := openingProblem(o.GetTable(), req.GetTables(), opened); problem != "" {
+			return nil, fmt.Errorf("%w: the table %s %s", osquerymodule.ErrQueryRefused, shownTable(o.GetTable()), problem)
+		}
+		err := errors.New("this steward has no verifier for table openings")
+		if s.verifyOpening != nil {
+			err = s.verifyOpening(o, req.GetSignerManifest())
+		}
+		if err != nil {
+			s.logger.Warn("The opening of a table was refused",
+				"request_id", loggedRequestID(req),
+				"table", logging.SanitizeLogValue(shownTable(o.GetTable())),
+				"error", logging.SanitizeLogValue(err.Error()))
+			return nil, fmt.Errorf("%w: the opening of the table %s is not valid on this device", osquerymodule.ErrQueryRefused, shownTable(o.GetTable()))
+		}
+		opened = append(opened, o.GetTable())
+	}
+	return opened, nil
+}
+
+// openingProblem says why an opening of table cannot count, whoever signed it, or returns
+// "". tables are those of the request, opened those of its openings before this one.
+func openingProblem(table string, tables, opened []string) string {
+	review, reviewed := osquerymodule.ReviewOf(runtime.GOOS, table)
+	switch {
+	case slices.Contains(opened, table):
+		return "has more than one opening"
+	case !slices.Contains(tables, table):
+		return "has an opening, but is not in your set of tables"
+	case !reviewed || review.Verdict == osquerymodule.VerdictClosed:
+		return "cannot be opened on this device"
+	}
+	return ""
+}
+
+// shownTable returns a table name of a request for a refusal. It cuts whole characters,
+// because an answer with half of one cannot be sent.
+func shownTable(table string) string {
+	runes := []rune(logging.SanitizeLogValue(strings.ToValidUTF8(table[:min(len(table), 4*maxShownTable)], "")))
+	return string(runes[:min(len(runes), maxShownTable)])
+}
+
+// query checks and runs one query. It returns the answer and what the log says about
+// it. A panic becomes a failed answer.
+func (s *osqueryStream) query(ctx context.Context, req *transportpb.OsqueryQueryRequest) (resp *transportpb.OsqueryQueryResponse, ran osqueryRun) {
+	err := recoverToError(s.logger, componentOsqueryStream, s.onPanic, func() (err error) {
+		if ran.opened, err = s.openedTables(req); err != nil {
+			return err
+		}
+		q, err := osquerymodule.CheckQuery(runtime.GOOS, req.GetTables(), req.GetSql(), ran.opened...)
 		if err != nil {
 			return err
 		}
 		res, err := s.run(ctx, q)
 		if err == nil {
-			resp, rows, err = osqueryAnswer(res)
+			resp, ran.rows, err = osqueryAnswer(res)
 		}
 		if err != nil {
 			// The errors of the runner hold neither the query nor what osquery printed.
@@ -290,9 +359,10 @@ func (s *osqueryStream) query(ctx context.Context, req *transportpb.OsqueryQuery
 		s.onClean()
 	}
 	if err != nil {
-		return osqueryFailure(err), 0
+		ran.rows = 0
+		return osqueryFailure(err), ran
 	}
-	return resp, rows
+	return resp, ran
 }
 
 // osqueryAnswer turns a result into an answer that is small enough to be sent, and
@@ -312,8 +382,8 @@ func osqueryAnswer(res *osquerymodule.Result) (*transportpb.OsqueryQueryResponse
 
 // osqueryFailures says what the controller is told for each error of a run. The
 // text of such an error stays on the device, because it can hold local paths. A
-// refusal of the query check is not one of them: osqueryFailure sends its text,
-// which names tables and words of the query.
+// refusal of the query check or of an opening is not one of them: osqueryFailure sends
+// its text, which names tables and words of the query.
 // The first match counts: a stopped query says more than a folder that could not
 // be removed after it.
 var osqueryFailures = []struct {
@@ -377,14 +447,27 @@ func (c *TransportClient) startOsqueryStream() {
 		run = osquerymodule.NewLocatedRunner(c.osqueryInstallation).Run
 	}
 	c.osqueryStream = startOsqueryStream(osqueryStreamConfig{
-		clientSource: provider.TransportClient,
-		stewardID:    c.stewardID,
-		run:          run,
-		logger:       c.logger,
-		onPanic:      c.recordComponentPanic,
-		onClean:      func() { c.healthReasonRegistry().ClearIfCode(componentOsqueryStream, healthReasonCodePanic) },
-		cleanUp:      func() error { return osquerymodule.RemoveLeftRuns(c.osqueryWorkFolder()) },
+		clientSource:  provider.TransportClient,
+		stewardID:     c.stewardID,
+		run:           run,
+		verifyOpening: c.verifyTableOpening,
+		logger:        c.logger,
+		onPanic:       c.recordComponentPanic,
+		onClean:       func() { c.healthReasonRegistry().ClearIfCode(componentOsqueryStream, healthReasonCodePanic) },
+		cleanUp:       func() error { return osquerymodule.RemoveLeftRuns(c.osqueryWorkFolder()) },
 	})
+}
+
+// verifyTableOpening has the command handler verify the opening of a risky table. The
+// handler is read at each call, because a new connection brings a new one.
+func (c *TransportClient) verifyTableOpening(o *transportpb.OsqueryTableOpening, signerManifest string) error {
+	c.mu.RLock()
+	handler := c.commandHandler
+	c.mu.RUnlock()
+	if handler == nil {
+		return errors.New("this steward has no command handler")
+	}
+	return handler.VerifyTableOpening(o, signerManifest)
 }
 
 // cancelOsqueryStream ends the live query stream for good and kills a running query.

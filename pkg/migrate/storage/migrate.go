@@ -21,6 +21,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1021,7 +1022,16 @@ func importRBACQuerySet(ctx context.Context, mgr *interfaces.StorageManager, rec
 // compared: a run that stopped between the two writes of an import left version 1.
 func sameQuerySet(a, b *business.QuerySet) bool {
 	return a.TenantID == b.TenantID && a.Name == b.Name && a.Description == b.Description && a.AllowRaw == b.AllowRaw &&
-		slices.Equal(a.FactKinds, b.FactKinds) && slices.Equal(a.Tables, b.Tables)
+		slices.Equal(a.FactKinds, b.FactKinds) && slices.Equal(a.Tables, b.Tables) &&
+		slices.EqualFunc(a.Openings, b.Openings, sameQuerySetOpening)
+}
+
+// sameQuerySetOpening compares every field of two openings.
+func sameQuerySetOpening(a, b business.QuerySetOpening) bool {
+	return a.Table == b.Table && a.OpenedBy == b.OpenedBy && a.OpenedAt.Equal(b.OpenedAt) && a.Nonce == b.Nonce &&
+		a.ExpiresAt.Equal(b.ExpiresAt) && bytes.Equal(a.CredentialID, b.CredentialID) &&
+		bytes.Equal(a.AuthenticatorData, b.AuthenticatorData) && bytes.Equal(a.ClientDataJSON, b.ClientDataJSON) &&
+		bytes.Equal(a.Signature, b.Signature)
 }
 
 func importTenant(ctx context.Context, mgr *interfaces.StorageManager, rec migrate.Record) error {

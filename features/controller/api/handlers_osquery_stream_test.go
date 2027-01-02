@@ -134,7 +134,7 @@ func (s *osqueryStreams) connectFunc(t *testing.T, stewardID string,
 	require.Eventually(t, func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
-		_, err := s.handler.QuerySteward(ctx, stewardID, q, nil)
+		_, err := s.handler.QuerySteward(ctx, stewardID, q, nil, nil)
 		return !errors.Is(err, stewardosquery.ErrStewardNotConnected)
 	}, 30*time.Second, 10*time.Millisecond, "the controller must have the stream of %s", stewardID)
 }

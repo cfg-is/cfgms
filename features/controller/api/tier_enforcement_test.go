@@ -69,6 +69,8 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/rbac/query-sets", "rbac:create-query-set"},
 	{"PUT", "/api/v1/rbac/query-sets/test-id", "rbac:update-query-set"},
 	{"DELETE", "/api/v1/rbac/query-sets/test-id", "rbac:delete-query-set"},
+	{"POST", "/api/v1/rbac/query-sets/test-id/tables/file/open/begin", "rbac:open-risky-table"},
+	{"POST", "/api/v1/rbac/query-sets/test-id/tables/file/open/finish", "rbac:open-risky-table"},
 	{"POST", "/api/v1/rbac/subjects/test-id/roles", "rbac:assign-role"},                // Issue #3128: subject role binding
 	{"DELETE", "/api/v1/rbac/subjects/test-id/roles/test-role-id", "rbac:revoke-role"}, // Issue #3128: subject role binding
 	{"POST", "/api/v1/api-keys", "api-key:create"},

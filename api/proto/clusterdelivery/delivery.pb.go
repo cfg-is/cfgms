@@ -388,8 +388,13 @@ type RunLiveQueryRequest struct {
 	// operator_origin and operator_principal are those of DeliverCommandRequest.
 	OperatorOrigin    bool   `protobuf:"varint,5,opt,name=operator_origin,json=operatorOrigin,proto3" json:"operator_origin,omitempty"`
 	OperatorPrincipal string `protobuf:"bytes,6,opt,name=operator_principal,json=operatorPrincipal,proto3" json:"operator_principal,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// openings and signer_manifest are those of OsqueryQueryRequest. The receiving node
+	// bounds them, takes their tables as opened for its own check and passes them on. It
+	// does not verify a signature: the steward does.
+	Openings       []*transport.OsqueryTableOpening `protobuf:"bytes,7,rep,name=openings,proto3" json:"openings,omitempty"`
+	SignerManifest string                           `protobuf:"bytes,8,opt,name=signer_manifest,json=signerManifest,proto3" json:"signer_manifest,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RunLiveQueryRequest) Reset() {
@@ -460,6 +465,20 @@ func (x *RunLiveQueryRequest) GetOperatorOrigin() bool {
 func (x *RunLiveQueryRequest) GetOperatorPrincipal() string {
 	if x != nil {
 		return x.OperatorPrincipal
+	}
+	return ""
+}
+
+func (x *RunLiveQueryRequest) GetOpenings() []*transport.OsqueryTableOpening {
+	if x != nil {
+		return x.Openings
+	}
+	return nil
+}
+
+func (x *RunLiveQueryRequest) GetSignerManifest() string {
+	if x != nil {
+		return x.SignerManifest
 	}
 	return ""
 }
@@ -545,7 +564,7 @@ const file_clusterdelivery_delivery_proto_rawDesc = "" +
 	"\x1aReportCommandEventsRequest\x12A\n" +
 	"\x06events\x18\x01 \x03(\v2).cfgms.clusterdelivery.CommandEventReportR\x06events\"9\n" +
 	"\x1bReportCommandEventsResponse\x12\x1a\n" +
-	"\bresolved\x18\x01 \x03(\bR\bresolved\"\xd2\x01\n" +
+	"\bresolved\x18\x01 \x03(\bR\bresolved\"\xbd\x02\n" +
 	"\x13RunLiveQueryRequest\x12\x1d\n" +
 	"\n" +
 	"steward_id\x18\x01 \x01(\tR\tstewardId\x12\x1a\n" +
@@ -553,7 +572,9 @@ const file_clusterdelivery_delivery_proto_rawDesc = "" +
 	"\x03sql\x18\x03 \x01(\tR\x03sql\x12\x16\n" +
 	"\x06tables\x18\x04 \x03(\tR\x06tables\x12'\n" +
 	"\x0foperator_origin\x18\x05 \x01(\bR\x0eoperatorOrigin\x12-\n" +
-	"\x12operator_principal\x18\x06 \x01(\tR\x11operatorPrincipal\"z\n" +
+	"\x12operator_principal\x18\x06 \x01(\tR\x11operatorPrincipal\x12@\n" +
+	"\bopenings\x18\a \x03(\v2$.cfgms.transport.OsqueryTableOpeningR\bopenings\x12'\n" +
+	"\x0fsigner_manifest\x18\b \x01(\tR\x0esignerManifest\"z\n" +
 	"\x14RunLiveQueryResponse\x12#\n" +
 	"\rnot_connected\x18\x01 \x01(\bR\fnotConnected\x12=\n" +
 	"\x06answer\x18\x02 \x01(\v2%.cfgms.transport.OsqueryQueryResponseR\x06answer*w\n" +
@@ -590,24 +611,26 @@ var file_clusterdelivery_delivery_proto_goTypes = []any{
 	(*RunLiveQueryRequest)(nil),            // 6: cfgms.clusterdelivery.RunLiveQueryRequest
 	(*RunLiveQueryResponse)(nil),           // 7: cfgms.clusterdelivery.RunLiveQueryResponse
 	(*transport.Command)(nil),              // 8: cfgms.transport.Command
-	(*transport.OsqueryQueryResponse)(nil), // 9: cfgms.transport.OsqueryQueryResponse
+	(*transport.OsqueryTableOpening)(nil),  // 9: cfgms.transport.OsqueryTableOpening
+	(*transport.OsqueryQueryResponse)(nil), // 10: cfgms.transport.OsqueryQueryResponse
 }
 var file_clusterdelivery_delivery_proto_depIdxs = []int32{
-	8, // 0: cfgms.clusterdelivery.DeliverCommandRequest.command:type_name -> cfgms.transport.Command
-	0, // 1: cfgms.clusterdelivery.CommandEventReport.event_type:type_name -> cfgms.clusterdelivery.CommandEventType
-	3, // 2: cfgms.clusterdelivery.ReportCommandEventsRequest.events:type_name -> cfgms.clusterdelivery.CommandEventReport
-	9, // 3: cfgms.clusterdelivery.RunLiveQueryResponse.answer:type_name -> cfgms.transport.OsqueryQueryResponse
-	1, // 4: cfgms.clusterdelivery.DeliveryService.DeliverCommand:input_type -> cfgms.clusterdelivery.DeliverCommandRequest
-	4, // 5: cfgms.clusterdelivery.DeliveryService.ReportCommandEvents:input_type -> cfgms.clusterdelivery.ReportCommandEventsRequest
-	6, // 6: cfgms.clusterdelivery.DeliveryService.RunLiveQuery:input_type -> cfgms.clusterdelivery.RunLiveQueryRequest
-	2, // 7: cfgms.clusterdelivery.DeliveryService.DeliverCommand:output_type -> cfgms.clusterdelivery.DeliverCommandResponse
-	5, // 8: cfgms.clusterdelivery.DeliveryService.ReportCommandEvents:output_type -> cfgms.clusterdelivery.ReportCommandEventsResponse
-	7, // 9: cfgms.clusterdelivery.DeliveryService.RunLiveQuery:output_type -> cfgms.clusterdelivery.RunLiveQueryResponse
-	7, // [7:10] is the sub-list for method output_type
-	4, // [4:7] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	8,  // 0: cfgms.clusterdelivery.DeliverCommandRequest.command:type_name -> cfgms.transport.Command
+	0,  // 1: cfgms.clusterdelivery.CommandEventReport.event_type:type_name -> cfgms.clusterdelivery.CommandEventType
+	3,  // 2: cfgms.clusterdelivery.ReportCommandEventsRequest.events:type_name -> cfgms.clusterdelivery.CommandEventReport
+	9,  // 3: cfgms.clusterdelivery.RunLiveQueryRequest.openings:type_name -> cfgms.transport.OsqueryTableOpening
+	10, // 4: cfgms.clusterdelivery.RunLiveQueryResponse.answer:type_name -> cfgms.transport.OsqueryQueryResponse
+	1,  // 5: cfgms.clusterdelivery.DeliveryService.DeliverCommand:input_type -> cfgms.clusterdelivery.DeliverCommandRequest
+	4,  // 6: cfgms.clusterdelivery.DeliveryService.ReportCommandEvents:input_type -> cfgms.clusterdelivery.ReportCommandEventsRequest
+	6,  // 7: cfgms.clusterdelivery.DeliveryService.RunLiveQuery:input_type -> cfgms.clusterdelivery.RunLiveQueryRequest
+	2,  // 8: cfgms.clusterdelivery.DeliveryService.DeliverCommand:output_type -> cfgms.clusterdelivery.DeliverCommandResponse
+	5,  // 9: cfgms.clusterdelivery.DeliveryService.ReportCommandEvents:output_type -> cfgms.clusterdelivery.ReportCommandEventsResponse
+	7,  // 10: cfgms.clusterdelivery.DeliveryService.RunLiveQuery:output_type -> cfgms.clusterdelivery.RunLiveQueryResponse
+	8,  // [8:11] is the sub-list for method output_type
+	5,  // [5:8] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_clusterdelivery_delivery_proto_init() }

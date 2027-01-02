@@ -39,6 +39,11 @@ func registerRBACRoutes(s *Server, api *mux.Router) {
 	rbac.Handle("/query-sets/{id}", s.requirePermission("rbac", "update-query-set")(http.HandlerFunc(s.handleUpdateQuerySet))).Methods("PUT")
 	rbac.Handle("/query-sets/{id}", s.requirePermission("rbac", "delete-query-set")(http.HandlerFunc(s.handleDeleteQuerySet))).Methods("DELETE")
 
+	// Opening a risky osquery table for a query set: a passkey ceremony, whose assertion
+	// is the presence tap.
+	rbac.Handle("/query-sets/{id}/tables/{table}/open/begin", s.requirePermission("rbac", "open-risky-table")(http.HandlerFunc(s.handleOpenTableBegin))).Methods("POST")
+	rbac.Handle("/query-sets/{id}/tables/{table}/open/finish", s.requirePermission("rbac", "open-risky-table")(http.HandlerFunc(s.handleOpenTableFinish))).Methods("POST")
+
 	// The own query set of an account. A change takes the permission, and so the
 	// presence tap, of a change of the set of a role: who may decide what a role can
 	// ask may decide it for an account.

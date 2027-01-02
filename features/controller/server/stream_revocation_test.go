@@ -254,7 +254,7 @@ func TestStreamRevocation_LiveQueryStreamEnds(t *testing.T) {
 	asked := make(chan error, 1)
 	go func() {
 		for {
-			_, err := env.osquery.QuerySteward(ctx, "steward-test", q, nil)
+			_, err := env.osquery.QuerySteward(ctx, "steward-test", q, nil, nil)
 			if !errors.Is(err, stewardosquery.ErrStewardNotConnected) {
 				asked <- err
 				return
@@ -269,7 +269,7 @@ func TestStreamRevocation_LiveQueryStreamEnds(t *testing.T) {
 	_, err = stream.Recv() // the client never closes the stream
 	assert.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
 	assert.ErrorIs(t, <-asked, stewardosquery.ErrStewardDisconnected)
-	_, err = env.osquery.QuerySteward(ctx, "steward-test", q, nil)
+	_, err = env.osquery.QuerySteward(ctx, "steward-test", q, nil, nil)
 	assert.ErrorIs(t, err, stewardosquery.ErrStewardNotConnected)
 }
 

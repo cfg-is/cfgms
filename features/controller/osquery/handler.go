@@ -286,19 +286,23 @@ func (h *OsqueryHandler) receive(stewardID string, s *stewardStream) error {
 	}
 }
 
-// QuerySteward runs q on a connected steward and returns its answer. The answer
+// QuerySteward runs q on a connected steward and returns its answer. openings has one
+// for each risky table of q: without it nothing is sent (ErrTableNotOpened). The answer
 // must come within answerTimeout. A query that gave no rows because the steward
 // refused it, failed, was busy or has no osquery is an error. A steward whose
 // stream another node of the cluster holds is asked through that node.
 //
 // The queries of one question share its budget. Rows that no longer fit are left out,
 // and the answer is partial. A nil budget is one of its own for this query.
-func (h *OsqueryHandler) QuerySteward(ctx context.Context, stewardID string, q *osquerymodule.CheckedQuery, budget *Budget) (*Answer, error) {
+func (h *OsqueryHandler) QuerySteward(ctx context.Context, stewardID string, q *osquerymodule.CheckedQuery, openings *Openings, budget *Budget) (*Answer, error) {
 	if err := controlplaneInterfaces.CheckControllerRequest(ctx, h.lockdown, stewardID); err != nil {
 		return nil, err
 	}
 	if q == nil || q.SQL() == "" {
 		return nil, errors.New("osquery: no checked query")
+	}
+	if err := checkOpened(q, openings); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeoutCause(ctx, h.answerTimeout, ErrNoAnswerInTime)
 	defer cancel()
@@ -306,9 +310,9 @@ func (h *OsqueryHandler) QuerySteward(ctx context.Context, stewardID string, q *
 	var resp *transportpb.OsqueryQueryResponse
 	var err error
 	if s := h.stream(stewardID); s != nil {
-		resp, err = h.exchange(ctx, s, stewardID, q)
+		resp, err = h.exchange(ctx, s, stewardID, q, openings)
 	} else {
-		resp, err = h.askPeer(ctx, stewardID, q)
+		resp, err = h.askPeer(ctx, stewardID, q, openings)
 	}
 	if err != nil {
 		return nil, err
@@ -323,12 +327,13 @@ func (h *OsqueryHandler) stream(stewardID string) *stewardStream {
 	return h.streams[stewardID]
 }
 
-// exchange sends q over s and returns the steward's answer. ctx bounds it.
-func (h *OsqueryHandler) exchange(ctx context.Context, s *stewardStream, stewardID string, q *osquerymodule.CheckedQuery) (*transportpb.OsqueryQueryResponse, error) {
+// exchange sends q with its openings over s and returns the steward's answer. ctx bounds it.
+func (h *OsqueryHandler) exchange(ctx context.Context, s *stewardStream, stewardID string, q *osquerymodule.CheckedQuery, openings *Openings) (*transportpb.OsqueryQueryResponse, error) {
 	id := rand.Text()
 	answer := s.expect(id)
 	defer s.take(id)
 	req := &transportpb.OsqueryQueryRequest{StewardId: stewardID, RequestId: id, Sql: q.SQL(), Tables: q.Tables()}
+	openings.addTo(req)
 	if err := s.send(ctx, h.logger, req); err != nil {
 		return nil, err
 	}

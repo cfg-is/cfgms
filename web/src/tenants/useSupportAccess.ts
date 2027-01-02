@@ -6,10 +6,11 @@
  *
  * Endpoints covered:
  *   GET /api/v1/tenants/{id}/admin-contacts  → fetchAdminContacts / useAdminContacts
- *   PUT /api/v1/tenants/{id}/admin-contacts  → saveAdminContacts (step-up gated)
+ *   PUT /api/v1/tenants/{id}/admin-contacts  → saveAdminContacts (presence tap)
  *
  * Grant list, issue and revoke live in useTenantCrossings.ts. A refused PUT keeps
- * the server's message (INVALID_CONTACTS names the offending address); a cancelled
+ * the server's message (INVALID_CONTACTS names the offending address). apiFetch and
+ * StepUpModal answer the presence challenge of the PUT and send it again; a cancelled
  * step-up ceremony comes back as the original 401, which the page words itself.
  */
 import { useCallback, useEffect, useState } from 'react'

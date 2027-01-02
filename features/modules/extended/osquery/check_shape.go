@@ -9,6 +9,9 @@ const (
 	// maxTables is the number of table instances a query may read. A table
 	// that is joined with itself counts each time.
 	maxTables = 4
+	// MaxTableOpenings is the number of openings of risky tables that one query can
+	// need: it reads no more tables than that.
+	MaxTableOpenings = maxTables
 	// maxNesting bounds nested brackets.
 	maxNesting = 30
 	// maxWords bounds the words and values of a query.

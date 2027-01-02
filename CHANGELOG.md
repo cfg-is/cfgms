@@ -93,6 +93,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at a time and refuses one more with 503 `QUERY_BUSY`. A device whose certificate is revoked
   loses its query stream, and a device in report-only mode has none. The path was run with the real
   osquery on Linux, and live fact kinds also on a Windows Server host; macOS is built and unit-tested only.
+- A steward reads a risky osquery table for a live query only with an opening (Epic #6542): the
+  passkey signature of a person over the table, the query set and the tenant of the set, which the
+  steward verifies itself against a list of passkeys that the controller signs. Whoever cannot use the
+  controller's signing key cannot open a table; a thief who runs the controller or has that key can.
+  Closed tables are refused in every case. In the query check, a query over `file`, `hash`,
+  `extended_attributes`, `yara_file`, `mdls`, `plist` or `signature` takes only one plain text
+  without `~` and `{` after `LIKE` and `GLOB`; `pid` in `process_envs` follows the rules of `pid` in
+  `processes`; and a query over `yara_file`, `yara_process`, `magic` or a `device_` table has no
+  other table and names no file in a folder `dev` or `proc`, except a disk in the `device_` tables. The Windows table
+  `programs` is risky and was closed.
+- Opening a risky table for a query set (Epic #6542). A person who holds the new permission
+  `rbac:open-risky-table` for the tenant of a custom set can let that set read one risky osquery
+  table, such as `file`, with a passkey tap: `POST
+  /api/v1/rbac/query-sets/{id}/tables/{table}/open/begin` and `/finish`. Before the tap the person
+  sees the reason text of the table. Raw queries of the holders of the set then read the table on the
+  devices of that tenant and the tenants below it. The opening stops counting when the account of the
+  person is disabled or loses the permission or the passkey. Opening a table is audited
+  (`query_set.open_table`), and the record of a question names the opened tables that it read.
+  Automation and agent accounts cannot open a table. An update of a controller cluster must be complete before tables are
+  opened: a controller of an earlier version refuses a query over an opened table, and its change of a
+  query set closes the tables of the set.
 - Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
   whether it allows raw queries: with such a set a person and an agent account alike may write
   one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
@@ -490,6 +511,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now must run only in tenants both grants reach; a refusal that comes from the asking run's own
   trigger or grants is the caller's: it is audited, never stored on the trigger run now, and never
   stops it.
+- A change of a tenant's administrator contacts (`PUT /api/v1/tenants/{id}/admin-contacts`) needs
+  a fresh presence tap (Epic #6542). The addresses that were on the list before get one mail that
+  says who changed the list and when, sent with the email settings of the controller, and the
+  outcome is recorded as `tenant.admin_contacts_change_notified`. `PUT /api/v1/tenants/{id}` takes
+  no tap.
 - **Breaking:** one way in: a library script is put on the execution queue only for a step of a
   workflow run (Epic #6900). `POST /api/v1/runs/script`, `POST /api/v1/automation/runs/{run_id}/scripts`
   and `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry` are removed: run a library

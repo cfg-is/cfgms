@@ -396,6 +396,7 @@ func seedOSSManager(t *testing.T, mgr *interfaces.StorageManager) {
 		require.NoError(t, rbac.StoreQuerySet(ctx, &business.QuerySet{
 			ID: "query-set-seed-1", TenantID: "tenant-seed-1", Name: "seed-set",
 			FactKinds: []string{"processes"}, Tables: []string{"processes"}, Version: version,
+			Openings:  []business.QuerySetOpening{seedOpening()},
 			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 		}))
 	}
@@ -414,4 +415,14 @@ func seedOSSManager(t *testing.T, mgr *interfaces.StorageManager) {
 		AssignedBy: "test-seeder",
 	}))
 
+}
+
+// seedOpening is a fixed opening with every field set.
+func seedOpening() business.QuerySetOpening {
+	at := time.Date(2026, time.March, 4, 5, 6, 7, 8, time.UTC)
+	return business.QuerySetOpening{
+		Table: "shell_history", OpenedBy: "account-seed-1", OpenedAt: at, Nonce: "nonce-seed-1",
+		ExpiresAt:    at.Add(5 * time.Minute),
+		CredentialID: []byte{1, 2}, AuthenticatorData: []byte{3}, ClientDataJSON: []byte("{}"), Signature: []byte{4},
+	}
 }

@@ -34,7 +34,7 @@ func TestTableReview_Verdicts(t *testing.T) {
 		"file":          osquerymodule.VerdictRisky,
 		"registry":      osquerymodule.VerdictRisky,
 		"curl":          osquerymodule.VerdictClosed,
-		"programs":      osquerymodule.VerdictClosed,
+		"programs":      osquerymodule.VerdictRisky,
 		"authenticode":  osquerymodule.VerdictClosed,
 	} {
 		review, ok := tableReview(name)
@@ -69,5 +69,7 @@ func TestRiskyTables_Catalog(t *testing.T) {
 	}
 	assert.Equal(t, osquerymodule.RiskyTables(), names)
 	assert.Equal(t, []string{"darwin", "linux"}, catalog["file"].Risks[0].Platforms)
+	assert.Equal(t, []string{"windows"}, catalog["file"].ClosedOn)
+	assert.Empty(t, catalog["startup_items"].ClosedOn)
 	assert.Equal(t, []string{"windows"}, catalog["startup_items"].Risks[0].Platforms)
 }

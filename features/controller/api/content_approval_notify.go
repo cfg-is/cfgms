@@ -86,8 +86,8 @@ func (s *Server) sendPendingNotice(parent context.Context, ownerTenant, kind str
 		s.logger.Info("Content change notice handled",
 			"tenant_id", logging.SanitizeLogValue(ownerTenant),
 			"kind", kind,
-			"outcome", outcome,
-			"sender", string(source))
+			"outcome", logging.SanitizeLogValue(outcome),
+			"sender", logging.SanitizeLogValue(string(source)))
 	}()
 }
 

@@ -56,20 +56,20 @@ const (
 // the queries of other nodes.
 func (h *OsqueryHandler) CountPeerChecks() *atomic.Int32 {
 	var checks atomic.Int32
-	h.peerChecks.check = func(platform string, tables []string, sql string) (*osquerymodule.CheckedQuery, error) {
+	h.peerChecks.check = func(platform string, tables []string, sql string, opened ...string) (*osquerymodule.CheckedQuery, error) {
 		checks.Add(1)
-		return osquerymodule.CheckQuery(platform, tables, sql)
+		return osquerymodule.CheckQuery(platform, tables, sql, opened...)
 	}
 	return &checks
 }
 
 // SetPeerCheck replaces the check of the queries of other nodes.
-func (h *OsqueryHandler) SetPeerCheck(check func(platform string, tables []string, sql string) (*osquerymodule.CheckedQuery, error)) {
+func (h *OsqueryHandler) SetPeerCheck(check func(platform string, tables []string, sql string, opened ...string) (*osquerymodule.CheckedQuery, error)) {
 	h.peerChecks.check = check
 }
 
 // CheckRawWith is CheckRaw with another check of one query, for at least one target.
-func CheckRawWith(check func(platform string, tables []string, sql string) (*osquerymodule.CheckedQuery, error),
+func CheckRawWith(check func(platform string, tables []string, sql string, opened ...string) (*osquerymodule.CheckedQuery, error),
 	sql string, targets []RawTarget) ([]QueryCheck, *osquerymodule.CheckedQuery, error) {
 	checker := rawChecker{sql: sql, checkQuery: check, done: map[rawPair]QueryCheck{}}
 	return checker.checkTargets(targets)

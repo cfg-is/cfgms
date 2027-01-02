@@ -133,6 +133,12 @@ message RunLiveQueryRequest {
   // operator_origin and operator_principal are those of DeliverCommandRequest.
   bool operator_origin = 5;
   string operator_principal = 6;
+
+  // openings and signer_manifest are those of OsqueryQueryRequest. The receiving node
+  // bounds them, takes their tables as opened for its own check and passes them on. It
+  // does not verify a signature: the steward does.
+  repeated cfgms.transport.OsqueryTableOpening openings = 7;
+  string signer_manifest = 8;
 }
 
 // RunLiveQueryResponse is the steward's answer, or says that the receiving node

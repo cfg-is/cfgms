@@ -21,7 +21,7 @@ import (
 // row-level write policies require.
 
 const selectQuerySetSQL = `SELECT id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version,
-	created_at, updated_at FROM rbac_query_sets`
+	created_at, updated_at, openings FROM rbac_query_sets`
 
 // createQuerySetSQL inserts a set unless its ID is used or its tenant ($2) holds
 // $11 sets. The count is that of the rows the tenant may read, which are its own.
@@ -29,9 +29,10 @@ const selectQuerySetSQL = `SELECT id, tenant_id, name, description, fact_kinds, 
 // between the count and the insert.
 const createQuerySetSQL = `
 	INSERT INTO rbac_query_sets
-		(id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version, created_at, updated_at)
+		(id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version, created_at, updated_at,
+		 openings)
 	SELECT $1::text, $2::text, $3::text, $4::text, $5::jsonb, $6::jsonb, $7::boolean, $8::bigint,
-		$9::timestamptz, $10::timestamptz
+		$9::timestamptz, $10::timestamptz, $12::jsonb
 	WHERE (SELECT COUNT(*) FROM rbac_query_sets WHERE tenant_id = $2::text) < $11::bigint
 	ON CONFLICT (id) DO NOTHING`
 
@@ -61,7 +62,11 @@ func (s *DatabaseRBACStore) StoreQuerySet(ctx context.Context, set *business.Que
 	if err != nil {
 		return fmt.Errorf("failed to serialize tables: %w", err)
 	}
-	n, err := s.writeQuerySet(ctx, set, kinds, tables)
+	openings, err := business.EncodeQuerySetOpenings(set)
+	if err != nil {
+		return err
+	}
+	n, err := s.writeQuerySet(ctx, set, kinds, tables, openings)
 	if err != nil {
 		return querySetStoreError(err)
 	}
@@ -73,19 +78,20 @@ func (s *DatabaseRBACStore) StoreQuerySet(ctx context.Context, set *business.Que
 
 // writeQuerySet runs the create or the update of set, whose lists are given as
 // JSON, and returns the number of rows written.
-func (s *DatabaseRBACStore) writeQuerySet(ctx context.Context, set *business.QuerySet, kinds, tables []byte) (int64, error) {
+func (s *DatabaseRBACStore) writeQuerySet(ctx context.Context, set *business.QuerySet, kinds, tables, openings []byte) (int64, error) {
 	if set.Version == 1 {
 		lockTenant := func(tx *sql.Tx) error { return lockQuerySetCreate(ctx, tx, set.TenantID) }
 		return s.execAsTenantAfter(ctx, set.TenantID, lockTenant, createQuerySetSQL,
 			set.ID, set.TenantID, set.Name, set.Description, string(kinds), string(tables), set.AllowRaw,
-			set.Version, set.CreatedAt, set.UpdatedAt, business.MaxQuerySetsPerTenant)
+			set.Version, set.CreatedAt, set.UpdatedAt, business.MaxQuerySetsPerTenant, string(openings))
 	}
 	return s.execAsTenant(ctx, set.TenantID, `
 		UPDATE rbac_query_sets
 		SET name = $3, description = $4, fact_kinds = $5, table_names = $6, allow_raw = $7, version = $8,
-			updated_at = $9
+			updated_at = $9, openings = $10
 		WHERE id = $1 AND tenant_id = $2 AND version < $8`,
-		set.ID, set.TenantID, set.Name, set.Description, kinds, tables, set.AllowRaw, set.Version, set.UpdatedAt)
+		set.ID, set.TenantID, set.Name, set.Description, kinds, tables, set.AllowRaw, set.Version, set.UpdatedAt,
+		openings)
 }
 
 // querySetStoreError tells a taken name from every other failure of a write.
@@ -182,9 +188,9 @@ func (s *DatabaseRBACStore) DeleteQuerySet(ctx context.Context, id string) error
 
 func scanQuerySet(row interface{ Scan(...any) error }) (*business.QuerySet, error) {
 	set := &business.QuerySet{}
-	var kinds, tables []byte
+	var kinds, tables, openings []byte
 	err := row.Scan(&set.ID, &set.TenantID, &set.Name, &set.Description, &kinds, &tables, &set.AllowRaw,
-		&set.Version, &set.CreatedAt, &set.UpdatedAt)
+		&set.Version, &set.CreatedAt, &set.UpdatedAt, &openings)
 	if err != nil {
 		return nil, err
 	}
@@ -193,6 +199,9 @@ func scanQuerySet(row interface{ Scan(...any) error }) (*business.QuerySet, erro
 	}
 	if err := json.Unmarshal(tables, &set.Tables); err != nil {
 		return nil, fmt.Errorf("failed to deserialize tables: %w", err)
+	}
+	if set.Openings, err = business.DecodeQuerySetOpenings(openings, set.Version); err != nil {
+		return nil, err
 	}
 	return set, nil
 }
