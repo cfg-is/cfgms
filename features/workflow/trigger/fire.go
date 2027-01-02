@@ -303,8 +303,8 @@ type FireLoader interface {
 var ErrTriggerGone = errors.New("trigger no longer exists")
 
 // FireAuditor records one fire in the audit trail. stopped is true when the fire
-// stopped the trigger, as RecordTriggerFire applied it. ctx carries the event's tenant (EventTenant), if any, and does not
-// end with the caller's request.
+// stopped the trigger, as RecordTriggerFire applied it. ctx carries the event's tenant
+// (EventTenant), if any, and does not end with the caller's request.
 type FireAuditor interface {
 	AuditTriggerFire(ctx context.Context, trig *Trigger, rec FireRecord, stopped bool) error
 }

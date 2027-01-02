@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"slices"
 	"testing"
 	"time"
@@ -26,6 +27,21 @@ type setupRecord struct {
 	result  business.AuditResult
 	inScope interface{}
 	reason  interface{}
+}
+
+// assertNamesNoOtherClient checks that e, an entry under tenantID, holds the ID of no other
+// client tenant of the fixture, also not inside a list ("a,b") or a pair ("a=reason"). An
+// ID is matched whole, because one client's ID can begin another's.
+func assertNamesNoOtherClient(t *testing.T, tenantID string, e *business.AuditEntry) {
+	t.Helper()
+	raw, err := json.Marshal(e)
+	require.NoError(t, err)
+	for _, other := range []string{scClient1, scClient2, scClient3, scClient9, tsSite1} {
+		if other != tenantID {
+			whole := regexp.MustCompile(`(^|[^a-z0-9-])` + regexp.QuoteMeta(other) + `($|[^a-z0-9-])`)
+			assert.NotRegexp(t, whole, string(raw), "%s's entry of %s names another client", tenantID, e.Action)
+		}
+	}
 }
 
 // setupRecords is the set-up audit entries of trigger id under tenantID, oldest first. For
@@ -51,13 +67,7 @@ func (f *triggerSetupFixture) setupRecords(t *testing.T, tenantID, id, owner str
 		assert.Equal(t, id, e.Details["trigger_id"])
 		assert.Equal(t, tsMSPA, e.Details["trigger_tenant"])
 		assert.Equal(t, owner, e.Details["owner"])
-		raw, err := json.Marshal(e)
-		require.NoError(t, err)
-		for _, other := range []string{scClient1, scClient2, scClient3, scClient9, tsSite1} {
-			if other != tenantID {
-				assert.NotContains(t, string(raw), `"`+other+`"`, "%s's entry of %s names another client", tenantID, e.Action)
-			}
-		}
+		assertNamesNoOtherClient(t, tenantID, e)
 	}
 	return out
 }

@@ -5,7 +5,6 @@ package api
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"net/http"
 	"slices"
 	"testing"
@@ -61,13 +60,7 @@ func (f *triggerSetupFixture) fireCopies(t *testing.T, tenantID, id string) []fi
 		out = append(out, fireCopy{e.Result, e.Details["outcome"], e.Details["reason"], e.Details["stopped"], e.Details["schedule_stopped"], e.Details["run_now"]})
 		assert.Equal(t, id, e.Details["trigger_id"])
 		assert.Equal(t, tsMSPA, e.Details["trigger_tenant"])
-		raw, err := json.Marshal(e)
-		require.NoError(t, err)
-		for _, other := range []string{scClient1, scClient2, scClient3, scClient9, tsSite1} {
-			if other != tenantID {
-				assert.NotContains(t, string(raw), `"`+other+`"`, "%s's entry names another client", tenantID)
-			}
-		}
+		assertNamesNoOtherClient(t, tenantID, e)
 	}
 	return out
 }
