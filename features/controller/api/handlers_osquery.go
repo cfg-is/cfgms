@@ -18,7 +18,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	"github.com/cfgis/cfgms/features/controller/health"
@@ -298,8 +297,8 @@ type questionTarget struct {
 
 // Refusals of answerFleetQuestion, for errors.Is.
 var (
-	errQuestionKindNotAllowed = errors.New("your roles do not allow this kind of question for these devices")
-	errRawNotAllowed          = errors.New("your roles do not allow raw queries for these devices")
+	errQuestionKindNotAllowed = errors.New("your query sets do not allow this kind of question for these devices")
+	errRawNotAllowed          = errors.New("your query sets do not allow raw queries for these devices")
 	errQuestionUnavailable    = errors.New("the source of this kind of fact is not available on this controller")
 	errQuestionBusy           = errors.New("too many questions are running")
 	errOwnRawQueriesRunning   = errors.New("the account runs all the raw queries it may run at one time")
@@ -954,7 +953,7 @@ func (s *Server) handleFleetRawQuery(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveFleetQuestion answers the question of a request whose body is read. Each step
-// refuses before the next runs: the asker, its limit, the devices, what its roles allow,
+// refuses before the next runs: the asker, its limit, the devices, what its query sets allow,
 // the audit record. It fills in what q does not have yet.
 func (s *Server) serveFleetQuestion(w http.ResponseWriter, r *http.Request, target questionTarget, q fleetQuestion) {
 	principal, ok := s.askingPrincipal(w, r)
@@ -995,10 +994,10 @@ func (s *Server) writeFleetQueryError(w http.ResponseWriter, err error) {
 			"The query could not be checked, try again", "QUERY_NOT_CHECKED")
 	case errors.Is(err, errRawNotAllowed):
 		s.writeErrorResponse(w, http.StatusForbidden,
-			"Your roles do not allow raw queries for these devices", "RAW_NOT_ALLOWED")
+			"Your query sets do not allow raw queries for these devices", "RAW_NOT_ALLOWED")
 	case errors.Is(err, errQuestionKindNotAllowed):
 		s.writeErrorResponse(w, http.StatusForbidden,
-			"Your roles do not allow this kind of question for these devices", "KIND_NOT_ALLOWED")
+			"Your query sets do not allow this kind of question for these devices", "KIND_NOT_ALLOWED")
 	case errors.Is(err, errOwnRawQueriesRunning):
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, fmt.Sprintf(
 			"You already have %d raw queries running on this controller, the most for one account; wait until one of them has ended, then try again",
@@ -1200,7 +1199,7 @@ func checkRunQuestion(run stewardosquery.RunQuestion) (stewardosquery.Question, 
 
 // runAsker returns the asker that the run is: the workflow in its tenant, with the query
 // set as it is now and AgentQueryLimit. A run may use a set that a role of its tenant could
-// name (roleQuerySet).
+// name (usableQuerySet).
 func (s *Server) runAsker(ctx context.Context, run stewardosquery.RunQuestion) (*queryAsker, error) {
 	if s.rbacManager == nil || s.rbacManager.GetRBACStore() == nil {
 		return nil, stewardosquery.ErrQuestionUnavailable
@@ -1208,8 +1207,7 @@ func (s *Server) runAsker(ctx context.Context, run stewardosquery.RunQuestion) (
 	if err := s.runTenantActive(ctx, run.TenantID); err != nil {
 		return nil, err
 	}
-	set, err := s.roleQuerySet(ctx, s.rbacManager.GetRBACStore(),
-		&common.Role{TenantId: run.TenantID, QuerySetId: run.QuerySetID})
+	set, err := s.usableQuerySet(ctx, s.rbacManager.GetRBACStore(), run.QuerySetID, run.TenantID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the query set of the run: %w", err)
 	}
@@ -1218,7 +1216,7 @@ func (s *Server) runAsker(ctx context.Context, run stewardosquery.RunQuestion) (
 	}
 	reach := stewardosquery.NewReach(run.TenantID, []stewardosquery.RoleReach{
 		{TenantID: run.TenantID, Set: set, QueryLimit: business.AgentQueryLimit},
-	})
+	}, nil)
 	return &queryAsker{accountID: run.WorkflowID, tenantID: run.TenantID, reach: reach, workflow: true}, nil
 }
 

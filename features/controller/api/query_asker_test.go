@@ -317,7 +317,7 @@ func TestAdmitQuestion_NodesShareTheCountOfEachAccount(t *testing.T) {
 
 func TestAdmitQuestion_WithoutASharedCountAndWithAFullStore(t *testing.T) {
 	server := setupTestServer(t)
-	asker := &queryAsker{accountID: "qa-local", tenantID: asMSPA, reach: osquery.NewReach(asMSPA, []osquery.RoleReach{{TenantID: asMSPA, QueryLimit: 1}})}
+	asker := &queryAsker{accountID: "qa-local", tenantID: asMSPA, reach: osquery.NewReach(asMSPA, []osquery.RoleReach{{TenantID: asMSPA, QueryLimit: 1}}, nil)}
 	server.rateCounterStore = nil
 	admitted, _ := admit(server, asker)
 	require.True(t, admitted)

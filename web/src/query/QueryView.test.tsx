@@ -184,7 +184,7 @@ describe('QueryView answer', () => {
         device('f', 'failed', { reason: 'it broke' }),
         device('g', 'no_data'),
         device('h', 'not_available', { reason: 'no query for plan9' }),
-        device('i', 'refused', { reason: 'your roles do not allow this' }),
+        device('i', 'refused', { reason: 'your query sets do not allow this' }),
         device('j', 'exploded'),
       ],
       { summary: { unknown_ids: 2 } },
@@ -362,7 +362,7 @@ describe('QueryView refusals', () => {
   it.each([
     [400, 'INVALID_SELECTOR', 'Unknown selector key', 'Not asked.'],
     [400, 'INVALID_QUESTION', 'The column is not known', 'Not asked.'],
-    [403, 'KIND_NOT_ALLOWED', 'Your roles do not allow this kind of question', 'Not asked.'],
+    [403, 'KIND_NOT_ALLOWED', 'Your query sets do not allow this kind of question', 'Not asked.'],
     [403, 'CROSS_TENANT', 'The tenant is outside yours', 'Not asked.'],
     [503, 'QUERY_BUSY', 'Too many questions are running, try again in a few seconds', 'could not take'],
     [503, 'AUDIT_UNAVAILABLE', 'The question could not be recorded', 'could not take'],
@@ -511,7 +511,7 @@ describe('QueryView raw query', () => {
 
   it.each([
     [400, 'QUERY_REFUSED', 'query refused: table shadow is not allowed'],
-    [403, 'RAW_NOT_ALLOWED', 'Your roles do not allow raw queries for these devices'],
+    [403, 'RAW_NOT_ALLOWED', 'Your query sets do not allow raw queries for these devices'],
   ])('shows the message of %i %s beside the field and keeps the text', async (status, code, message) => {
     serve(() => refused(status, code, message), rawKinds())
     renderView()

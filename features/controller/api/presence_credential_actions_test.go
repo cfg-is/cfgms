@@ -46,6 +46,7 @@ var tappedRoutes = []presenceRouteCase{
 	{http.MethodPost, "/api/v1/rbac/roles", "/api/v1/rbac/roles", `{"name":"r"}`, "rbac:create-role"},
 	{http.MethodPut, "/api/v1/rbac/roles/{id}", "/api/v1/rbac/roles/r1", `{"name":"r"}`, "rbac:update-role"},
 	{http.MethodPost, "/api/v1/rbac/subjects/{id}/roles", "/api/v1/rbac/subjects/s1/roles", `{"role_id":"r1"}`, "rbac:assign-role"},
+	{http.MethodPut, "/api/v1/rbac/subjects/{id}/query-set", "/api/v1/rbac/subjects/s1/query-set", `{"query_set_id":"all"}`, "rbac:update-role"},
 	{http.MethodPut, "/api/v1/rbac/roles/{id}/query-set", "/api/v1/rbac/roles/r1/query-set", `{"query_set_id":"all"}`, "rbac:update-role"},
 	{http.MethodPut, "/api/v1/rbac/roles/{id}/query-limit", "/api/v1/rbac/roles/r1/query-limit", `{"query_limit":120}`, "rbac:update-role"},
 	{http.MethodPost, "/api/v1/rbac/query-sets", "/api/v1/rbac/query-sets", `{"name":"q"}`, "rbac:create-query-set"},

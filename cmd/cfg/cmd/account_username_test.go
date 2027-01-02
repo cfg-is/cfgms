@@ -48,6 +48,8 @@ var accountUsernameVerbs = []accountUsernameVerb{
 	{verb: "software-authenticator", after: []string{"--enabled=true"}, method: http.MethodPut, suffix: "/software-authenticator"},
 	{verb: "set-up", method: http.MethodGet, suffix: "/set-up"},
 	{verb: "revoke-set-up", after: []string{"--force"}, method: http.MethodPost, suffix: "/revoke-set-up"},
+	{verb: "show-query-set", method: http.MethodGet},
+	{verb: "set-query-set", after: []string{"--remove", "--justification", "on-call rotation change"}, method: http.MethodGet},
 }
 
 // countingServer records every request it receives and answers each with 404, so a
@@ -161,7 +163,7 @@ func TestAccountVerbs_UsernameTableCoversEveryVerb(t *testing.T) {
 	sort.Strings(want)
 	sort.Strings(got)
 	assert.Equal(t, want, got)
-	assert.Len(t, got, 12)
+	assert.Len(t, got, 14)
 }
 
 // TestCheckAccountUsername pins the shared rule at its edges; validateEnrollAccount and

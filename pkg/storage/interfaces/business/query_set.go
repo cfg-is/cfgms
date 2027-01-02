@@ -63,6 +63,9 @@ var (
 	// ErrRoleQuerySetChanged says that the role does not hold the query set the
 	// change was made from; nothing was written.
 	ErrRoleQuerySetChanged = errors.New("query set of the role was changed by someone else")
+	// ErrSubjectQuerySetChanged is ErrRoleQuerySetChanged for the own query set
+	// of a subject.
+	ErrSubjectQuerySetChanged = errors.New("query set of the subject was changed by someone else")
 )
 
 // QuerySet names the fact kinds and osquery tables a caller may ask for, and

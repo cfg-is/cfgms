@@ -4,7 +4,7 @@
 /*
  * Query sets page (Issue #6542) — the /query-sets route, built to
  * docs/design/mockups/query-sets.html. A query set names the fact kinds and
- * osquery tables a role may ask for, and whether it allows raw queries. Shipped
+ * osquery tables an account may ask for, and whether it allows raw queries. Shipped
  * sets and sets of a tenant above are read-only and can be copied.
  *
  * Security A9.1: names and descriptions render as JSX text, never as HTML.
@@ -217,7 +217,10 @@ export default function QuerySetsView() {
       <style>{styles}</style>
       <div className="htitle">
         <h1>Query sets</h1>
-        <p>A query set names what a role may ask the fleet for. Each role has one set.</p>
+        <p>
+          A query set names what an account may ask the fleet for. Each role has one set. An account can have a set of its
+          own, which counts alone in place of the sets of its roles.
+        </p>
       </div>
 
       <section className="panel" ref={list}>

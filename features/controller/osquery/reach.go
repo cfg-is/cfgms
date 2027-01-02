@@ -36,22 +36,57 @@ type Grant struct {
 	RawTables []string
 }
 
-// Reach is what the roles of an account let it ask. The zero value reaches nothing.
+// OwnSet is the own query set that an account names, apart from its roles.
+type OwnSet struct {
+	// Set is the set as it is stored, nil when it does not exist or the account may
+	// not have it.
+	Set *business.QuerySet
+}
+
+// Reach is what an account may ask, from its roles and its own set. The zero value
+// reaches nothing.
 type Reach struct {
 	accountTenant string
 	roles         []RoleReach
+	own           *OwnSet
 }
 
-// NewReach returns the reach of an account of accountTenant with the roles. Each set is
-// cut to what it grants now (Effective).
-func NewReach(accountTenant string, roles []RoleReach) Reach {
+// NewReach returns the reach of an account of accountTenant with the roles and its own
+// set, nil for none. Each set is cut to what it grants now (Effective).
+func NewReach(accountTenant string, roles []RoleReach, own *OwnSet) Reach {
 	reach := Reach{accountTenant: accountTenant, roles: slices.Clone(roles)}
 	for i, role := range reach.roles {
 		if role.Set != nil {
 			reach.roles[i].Set = Effective(role.Set)
 		}
 	}
+	if own != nil {
+		reach.own = &OwnSet{}
+		if own.Set != nil {
+			reach.own.Set = Effective(own.Set)
+		}
+	}
 	return reach
+}
+
+// countingSets is the rule of which query sets count in one tenant, from the roles of
+// the account that reach the tenant. Without an own set, the sets of those roles count.
+// With an own set, that set counts alone, in place of the sets of the roles, in a
+// tenant that at least one role reaches. It counts in no other tenant, and an own set
+// that is not usable grants nothing: the sets of the roles never stand in for it.
+func countingSets(own *OwnSet, reaching []RoleReach) []*business.QuerySet {
+	var sets []*business.QuerySet
+	switch {
+	case own == nil:
+		for _, role := range reaching {
+			if role.Set != nil {
+				sets = append(sets, role.Set)
+			}
+		}
+	case len(reaching) > 0 && own.Set != nil:
+		sets = append(sets, own.Set)
+	}
+	return sets
 }
 
 // QueryLimit returns the highest limit of the roles, 0 without a role. It does not
@@ -64,34 +99,45 @@ func (r Reach) QueryLimit() int32 {
 	return limit
 }
 
-// For returns what the account may ask of the devices of deviceTenant: the sets of the
-// roles that reach this tenant, added up. The tenant must be covered by the tenant of
-// the account and by that of the role. When covers fails, nothing is granted.
+// For returns what the account may ask of the devices of deviceTenant: the sets that
+// countingSets names for the roles that reach this tenant, added up. The tenant must be
+// covered by the tenant of the account and by that of the role. When covers fails,
+// nothing is granted.
 func (r Reach) For(deviceTenant string, covers Covers) (Grant, error) {
+	reaching, err := r.reaching(deviceTenant, covers)
+	if err != nil {
+		return Grant{}, err
+	}
 	var grant Grant
+	for _, set := range countingSets(r.own, reaching) {
+		grant.add(set)
+	}
+	return Grant{sortedSet(grant.FactKinds), sortedSet(grant.Tables), sortedSet(grant.RawTables)}, nil
+}
+
+// reaching returns the roles of the account that reach the devices of deviceTenant.
+func (r Reach) reaching(deviceTenant string, covers Covers) ([]RoleReach, error) {
 	inAccount, err := covers(r.accountTenant, deviceTenant)
 	if err != nil {
-		return Grant{}, fmt.Errorf("failed to check the tenant of the account: %w", err)
+		return nil, fmt.Errorf("failed to check the tenant of the account: %w", err)
 	}
 	if !inAccount {
-		return Grant{}, nil
+		return nil, nil
 	}
+	var reaching []RoleReach
 	for _, role := range r.roles {
-		if role.Set == nil {
-			continue
-		}
 		if !role.System {
 			reaches, err := covers(role.TenantID, deviceTenant)
 			if err != nil {
-				return Grant{}, fmt.Errorf("failed to check the tenant of a role: %w", err)
+				return nil, fmt.Errorf("failed to check the tenant of a role: %w", err)
 			}
 			if !reaches {
 				continue
 			}
 		}
-		grant.add(role.Set)
+		reaching = append(reaching, role)
 	}
-	return Grant{sortedSet(grant.FactKinds), sortedSet(grant.Tables), sortedSet(grant.RawTables)}, nil
+	return reaching, nil
 }
 
 func (g *Grant) add(set *business.QuerySet) {

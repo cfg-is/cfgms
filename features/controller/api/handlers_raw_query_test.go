@@ -267,7 +267,7 @@ func TestRawQuery_EachDeviceIsCheckedWithTheTablesOfItsTenant(t *testing.T) {
 		{TenantID: asMSPA, Set: rawSet("uptime"), QueryLimit: 1},
 		{TenantID: qaClient, Set: rawSet("users"), QueryLimit: 1},
 		{TenantID: asMSPB, Set: &business.QuerySet{Tables: []string{"uptime", "users"}}, QueryLimit: 1},
-	})}
+	}, nil)}
 	ask := func(sql string) (*stewardosquery.FleetAnswer, error) {
 		answer, release, err := server.answerFleetQuestion(context.Background(), fleetQuestion{
 			asker: asker, actorType: business.AuditUserTypeHuman, raw: &sql, started: time.Now(),
