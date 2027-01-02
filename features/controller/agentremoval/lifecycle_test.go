@@ -137,15 +137,15 @@ func TestRequest_RetiredAndTheCallerHungUp(t *testing.T) {
 	assert.Equal(t, cancelled, f.removal().State)
 }
 
-// retiringPlane retires the steward right after the command went out.
-type retiringPlane struct {
+// followedPlane runs act right after a command went out.
+type followedPlane struct {
 	agentremoval.Publisher
-	retire func()
+	act func()
 }
 
-func (p retiringPlane) PublishCommandWithID(ctx context.Context, commandID, id string, kind cpTypes.CommandType, params map[string]interface{}) error {
+func (p followedPlane) PublishCommandWithID(ctx context.Context, commandID, id string, kind cpTypes.CommandType, params map[string]interface{}) error {
 	err := p.Publisher.PublishCommandWithID(ctx, commandID, id, kind, params)
-	p.retire()
+	p.act()
 	return err
 }
 
@@ -154,12 +154,30 @@ func (p retiringPlane) PublishCommandWithID(ctx context.Context, commandID, id s
 func TestRequest_RetiredAfterTheSend(t *testing.T) {
 	f := newFixture(t)
 	f.ready()
-	f.service.Publisher = retiringPlane{f.publisher, func() { f.status(business.StewardStatusDeregistered) }}
+	f.service.Publisher = followedPlane{f.publisher, func() { f.status(business.StewardStatusDeregistered) }}
 	removal, err := f.service.Request(context.Background(), f.record(), agentremoval.Signature{Principal: "alice"})
 	require.NoError(t, err)
 	assert.Len(t, f.plane.all(), 1)
 	assert.Equal(t, failed, removal.State)
 	assert.Contains(t, removal.Reason, "not known")
+}
+
+// The device reports that the agent is gone and its identity moves to another device
+// before the answer: the record holds no removal any more, and the caller is told.
+func TestRequest_FinishedRemovalDroppedBeforeTheAnswer(t *testing.T) {
+	f := newFixture(t)
+	f.ready()
+	f.service.Publisher = followedPlane{f.publisher, func() {
+		ctx := context.Background()
+		_, err := f.service.Report(ctx, stewardID,
+			stewardremoval.Report{ExecutionID: f.removal().ID, Outcome: stewardremoval.OutcomeFinished})
+		require.NoError(t, err)
+		require.NoError(t, f.store.RebindStewardIdentity(ctx, stewardID, "device-new", []byte("new"), "file", ""))
+	}}
+	removal, err := f.service.Request(context.Background(), f.record(), agentremoval.Signature{Principal: "alice"})
+	require.ErrorIs(t, err, agentremoval.ErrConflict)
+	assert.Nil(t, removal)
+	assert.Nil(t, f.removal())
 }
 
 // A locked steward that did not answer the first command and is not connected for the

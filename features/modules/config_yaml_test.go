@@ -55,18 +55,21 @@ func FuzzMarshalConfigYAML_KeepsEveryText(f *testing.F) {
 		f.Add(text)
 	}
 	f.Fuzz(func(t *testing.T, text string) {
-		// A delivered configuration holds only valid UTF-8.
-		text = strings.ToValidUTF8(text, "")
-		requireConfigTextKept(t, text)
 		if text != "<<" && !startsWithSpace(text) {
 			requireYAMLOfMarshal(t, map[string]interface{}{text: text, "list": []interface{}{text}})
 		}
+		// A delivered configuration holds only valid UTF-8.
+		requireConfigTextKept(t, strings.ToValidUTF8(text, ""))
 	})
 }
 
 // A state that a module reads from its host can hold any bytes.
 func TestMarshalConfigYAML_KeepsTextThatIsNotUTF8(t *testing.T) {
-	requireConfigKept(t, map[string]interface{}{"content": "\xff\n\ttab"})
+	for _, text := range []string{"\xff\n\ttab", strings.Repeat("\xff\n\ttab", 50)} {
+		config := map[string]interface{}{"content": text, "list": []interface{}{text}}
+		requireConfigKept(t, config)
+		requireYAMLOfMarshal(t, config)
+	}
 }
 
 // requireYAMLOfMarshal checks that config is written as yaml.Marshal writes it.

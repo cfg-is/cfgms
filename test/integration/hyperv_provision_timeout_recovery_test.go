@@ -90,9 +90,11 @@ const (
 // the module issuing these commands, and every decision it makes about them, is
 // the real one.
 //
-// The host answers every command with its current VM inventory in the JSON shape
-// the module's Get-VM script emits (the module parses that answer only for its
-// VM read; the mutation commands ignore output, exactly as a real host's do),
+// The host answers the module's file check (Cfgms-StatDiskFile) with the one file it
+// has: the VM's disk, once New-VM has made it. It answers every other command with
+// its current VM inventory in the JSON shape the module's Get-VM script emits (the
+// module parses that answer only for its VM read; the mutation commands ignore
+// output, exactly as a real host's do),
 // accepts every mutation, and powers the VM on when it is told to. slowCommand /
 // slowFor make one named command genuinely slow — a real seed build against a
 // real host takes minutes, which is the whole point of AC (a). failCmd /
@@ -107,6 +109,7 @@ type scriptedHypervHost struct {
 	mu            sync.Mutex
 	calls         []string
 	created       bool
+	createdAt     time.Time
 	vmState       string
 	slowCmd       string
 	slowFor       time.Duration
@@ -117,7 +120,7 @@ type scriptedHypervHost struct {
 
 var _ hyperv.HostCommandTransport = (*scriptedHypervHost)(nil)
 
-func (h *scriptedHypervHost) ExecutePS(ctx context.Context, psCommand string, _ map[string]string) (string, error) {
+func (h *scriptedHypervHost) ExecutePS(ctx context.Context, psCommand string, args map[string]string) (string, error) {
 	h.mu.Lock()
 	h.calls = append(h.calls, psCommand)
 
@@ -135,7 +138,7 @@ func (h *scriptedHypervHost) ExecutePS(ctx context.Context, psCommand string, _ 
 	// space so it never collides with New-VMSwitch (unused by these VM-only
 	// tests, but matched precisely regardless).
 	if strings.Contains(psCommand, "New-VM -Name") {
-		h.created = true
+		h.created, h.createdAt = true, time.Now()
 	}
 	h.mu.Unlock()
 
@@ -156,6 +159,9 @@ func (h *scriptedHypervHost) ExecutePS(ctx context.Context, psCommand string, _ 
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if strings.Contains(psCommand, "Cfgms-StatDiskFile") {
+		return h.statFile(args["Path"]), nil
+	}
 	if !h.created {
 		return `{"found":false}`, nil
 	}
@@ -164,6 +170,16 @@ func (h *scriptedHypervHost) ExecutePS(ctx context.Context, psCommand string, _ 
 		`"ConfigurationLocation":"C:\\VMs",` +
 		`"SwitchName":"` + seedRepairSwitch + `","SwitchNames":["` + seedRepairSwitch + `"],` +
 		`"State":"` + h.vmState + `"}`, nil
+}
+
+// statFile answers the module's check for a file at path. Windows file times are in
+// 100 ns ticks since the year 1.
+func (h *scriptedHypervHost) statFile(path string) string {
+	if !h.created || path != seedRepairVHDPath {
+		return `{"exists":false}`
+	}
+	ticks := h.createdAt.UnixNano()/100 + 621355968000000000
+	return fmt.Sprintf(`{"exists":true,"created":"%d","content":"%d/4194304"}`, ticks, ticks)
 }
 
 // countCalls returns how many commands the host was asked to run that contain

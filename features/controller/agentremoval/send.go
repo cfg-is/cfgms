@@ -161,7 +161,8 @@ func (s *Service) Request(ctx context.Context, steward *business.StewardRecord, 
 
 // requested reads what a request made of the removal of steward. A steward that was
 // retired or banned meanwhile keeps no open removal: one whose command was sent is
-// returned as it ended, and otherwise the request is ErrRetired.
+// returned as it ended, and otherwise the request is ErrRetired. A record that holds no
+// removal any more is ErrConflict: a change of the device identity dropped a finished one.
 func (s *Service) requested(ctx context.Context, steward *business.StewardRecord) (*business.StewardRemoval, error) {
 	record, err := s.Store.GetSteward(ctx, steward.ID)
 	if err == nil && record.Removal.Open() && !record.Status.MayConnect() {
@@ -172,9 +173,9 @@ func (s *Service) requested(ctx context.Context, steward *business.StewardRecord
 	switch {
 	case err != nil:
 		return nil, fmt.Errorf("agentremoval: read the steward: %w", err)
-	case record.TenantID != steward.TenantID:
+	case record.TenantID != steward.TenantID, record.Removal == nil:
 		return nil, ErrConflict
-	case record.Removal != nil && record.Removal.State == business.StewardRemovalCancelled && !record.Status.MayConnect():
+	case record.Removal.State == business.StewardRemovalCancelled && !record.Status.MayConnect():
 		return nil, ErrRetired
 	}
 	return record.Removal, nil

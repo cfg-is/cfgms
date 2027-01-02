@@ -394,6 +394,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Hyper-V module (Issue #7756): the create of a VM stops with an error when a file that can hold
+  data is at a path that it needs (`vhd_path`, the temporary file of a raw cloud image, the seed
+  disk of a linux source), and leaves that file as it is. Before, a VM from a cloud image replaced
+  a file at `vhd_path` with no message. The error names the file and says what to do. A new try
+  still replaces the unfinished files of an earlier try of the same VM, except a disk from which the
+  VM was started. With `on_existing: recreate` the check comes before the VM is removed, and the
+  VM's disk at `vhd_path` is replaced when the provisioning record names it, now also for an ISO
+  source. A VM that an earlier build made has no disk in its record: a rebuild at the same
+  `vhd_path` is refused, so use another path, and remove a seed disk file that the earlier build
+  left. When a VM that this build made on this host is gone during its install, the create is
+  refused while the disk is there; before, the module waited with no error. The clean-up of the seed
+  disk still goes by its file name.
 - The configuration and reboot-window routes of a steward, the launcher rollout writes that name a
   steward and the rollback routes answer `500` when the recorded tenant of the steward cannot be
   read (Issue #7477). A write then stores, deletes and sends nothing.
@@ -560,6 +572,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registration approval hook and approval resumes. Set the list once per version with
   `cfg workflow permissions set` or the drawer's Permissions tab. A run suspended at an approval gate
   before this change resumes under the received rule.
+- A question about the fleet needs no presence tap (Epic #6542). `POST /api/v1/query` and
+  `POST /api/v1/query/raw`, and with them `cfg query` and the web page `/query`, need a strong
+  sign-in and `osquery:execute`. API keys and scripts are refused.
 - **Breaking:** `PUT /api/v1/scripts/{id}/privilege` takes only `param_platform_bindings` and refuses
   `required_api_scope` with `400` `INVALID_REQUEST`; `cfg script set-privilege` has no `--scope`.
 - A library script's declared parameters now reach the script as environment variables

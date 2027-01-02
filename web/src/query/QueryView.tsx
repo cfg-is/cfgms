@@ -302,7 +302,7 @@ function counts(answer: Answer): string {
 }
 
 function failureTitle(status: number): string {
-  if (status === 401) return 'Not asked. The passkey check or tenant crossing was cancelled.'
+  if (status === 401) return 'Not asked. The sign-in check or tenant crossing was cancelled.'
   if (status === 429) return 'Question limit reached.'
   if (status === 503) return 'The controller could not take the question.'
   if (status === 400 || status === 403) return 'Not asked.'
@@ -495,7 +495,7 @@ export default function QueryView() {
         <h1>Fleet query</h1>
         <p>
           Ask a question about the fleet. The controller answers from the facts it holds or asks the connected
-          devices, by the kind of fact and the platform of the device. Each question needs your passkey and is audited.
+          devices, by the kind of fact and the platform of the device. Each question is audited.
         </p>
       </div>
 
@@ -590,7 +590,7 @@ export default function QueryView() {
               {!rawMode && failure !== null && <FailureMessage failure={failure} />}
             </div>
             <div className="fq-runbar">
-              <span className="fq-hint">Questions only read. You confirm with your passkey.</span>
+              <span className="fq-hint">Questions only read.</span>
               <button type="submit" className="wf-btn" disabled={asking}>
                 {asking ? 'Asking…' : 'Ask'}
               </button>

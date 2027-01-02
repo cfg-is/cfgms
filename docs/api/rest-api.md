@@ -1497,7 +1497,7 @@ Response `202`: `{"data": <removal>}`
 | 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this removal |
 | 404 | `STEWARD_NOT_FOUND` | Steward unknown or outside the caller's tenant |
 | 409 | `STEWARD_RETIRED` | The steward's status admits no connection. When it was retired during the request and a command had gone out, the answer is `202` with the ended removal |
-| 409 | `REMOVAL_CONFLICT` | The stored removal kept changing, or the steward moved to another tenant during the request |
+| 409 | `REMOVAL_CONFLICT` | During the request the stored removal kept changing, the steward moved to another tenant, or a finished removal was dropped because the steward's identity moved to another device |
 | 409 | `REMOVAL_SIGNATURE_NONCE_USED` | The signature's nonce was used before |
 | 429 | `ACTION_BUDGET_EXCEEDED` | The action budget is used up |
 | 500 | `INTERNAL_ERROR` | The removal could not be recorded or read. It may be recorded: read the steward before the next request |
@@ -1702,11 +1702,7 @@ those that a query may name on at least one of these platforms.
 #### POST /api/v1/query
 
 **Required permission:** `osquery:execute`  
-**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
-request
-
-**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="osquery:execute"` in the challenge.
+**Assurance:** Strong session. No presence tap.
 
 ```json
 {"kind": "os", "filters": [{"column": "name", "op": "contains", "value": "server"}], "selector": "all"}
@@ -1832,11 +1828,7 @@ offline. For `custom_properties` it is the time the tags were last changed. `las
 #### POST /api/v1/query/raw
 
 **Required permission:** `osquery:execute`  
-**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
-request
-
-**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="osquery:execute"` in the challenge.
+**Assurance:** Strong session. No presence tap.
 
 ```json
 {"sql": "SELECT name, version FROM os_version", "selector": "all"}

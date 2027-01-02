@@ -5,6 +5,8 @@ package hyperv
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -450,99 +452,40 @@ func TestExistenceGating_RecreateOnlyWhenExplicit(t *testing.T) {
 }
 
 // TestApplySourceGated_RecreateCleansUpSeedMedia proves the seed-media idempotency
-// fix (Issue #2466) on the on_existing: recreate path. The recreate branch calls
-// DeleteProvision immediately after removeVM, so the torn-down VM leaves
-// sweepStaleSeedMedia's TTL safety net — a leftover seed VHDX / answer ISO from a
-// prior attempt would then never be collected, and a stale seed VHDX wedges the
-// rebuild at New-VHD with "The file exists. (0x80070050)". This asserts the recreate
-// cycle issues Cfgms-DeleteSeedMedia for BOTH the seed VHDX and the answer ISO,
-// ordered after the teardown (Remove-VM) and before the seed is rebuilt (New-VHD).
+// fix (Issue #2466) on the on_existing: recreate path: the seed disk and the answer
+// ISO of the old VM are removed after the teardown (Remove-VM) and before the seed
+// is rebuilt (New-VHD), which stops at an existing file. When vhd_path changes at
+// the same time, the files beside the OLD disk go: no later sweep looks there.
 func TestApplySourceGated_RecreateCleansUpSeedMedia(t *testing.T) {
-	transport := &testPSTransport{
-		output: existingSourceVMJSON("stw-01", "Running"),
+	c := diskCases()[0]
+	for name, newPath := range map[string]string{"same vhd_path": diskPath, "vhd_path changed": `D:\New\web-01.vhdx`} {
+		t.Run(name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+			iso := answerISOPath(diskVM, diskPath, "")
+			host.put(iso, "answer file")
+			require.NotEmpty(t, host.content(diskSeed))
+
+			var atRemove, atNewSeed []string
+			left := func() []string {
+				var files []string
+				for _, path := range []string{diskSeed, iso} {
+					if host.files[strings.ToLower(path)] != nil {
+						files = append(files, path)
+					}
+				}
+				return files
+			}
+			host.before[psRemoveVM] = func() { atRemove = left() }
+			host.before[psNewSeedVHD] = func() { atNewSeed = left() }
+			require.NoError(t, setDiskVM(m, c.config(map[string]interface{}{"on_existing": "recreate", "vhd_path": newPath})))
+			assert.Equal(t, []string{diskSeed, iso}, atRemove, "nothing goes before the VM does")
+			assert.Empty(t, atNewSeed, "the old seed media are gone before the new seed is made")
+			assert.Equal(t, 2, host.count(psNewSeedVHD))
+			assert.NotEmpty(t, host.content(seedVHDPath(diskVM, newPath, "")))
+		})
 	}
-	m := provisionModuleWithTransport(t, transport)
-
-	configMap := sourceVMConfigMap(2, "linux")
-	src := configMap["source"].(map[string]interface{})
-	src["on_existing"] = "recreate"
-
-	cfg := rawConfigState{m: configMap}
-	require.NoError(t, m.Set(context.Background(), "vm:stw-01", cfg))
-
-	transport.mu.Lock()
-	calls := transport.calls
-	transport.mu.Unlock()
-
-	// seed_dir is unset on the test module, so the seed media derives next to the
-	// VM's own VHD (seedVHDPath / answerISOPath, Issue #2044).
-	const vhdPath = `C:\ClusterStorage\CSV01\stw-01.vhdx`
-	seedDeleteIdx := deleteSeedMediaCallIndex(calls, seedVHDPath("stw-01", vhdPath, ""))
-	isoDeleteIdx := deleteSeedMediaCallIndex(calls, answerISOPath("stw-01", vhdPath, ""))
-	require.NotEqual(t, -1, seedDeleteIdx, "recreate must delete the leftover seed VHDX before rebuilding it")
-	require.NotEqual(t, -1, isoDeleteIdx, "recreate must delete the leftover answer ISO")
-
-	// Ordering: cleanup runs after the VM teardown (Remove-VM) and before the seed
-	// VHDX is rebuilt (New-VHD), so New-VHD never hits a pre-existing file.
-	removeVMIdx, newVHDIdx := -1, -1
-	for i, c := range calls {
-		if strings.Contains(c.scriptBlock, "Remove-VM") && !strings.Contains(c.scriptBlock, "Remove-VMNetworkAdapter") {
-			removeVMIdx = i
-		}
-		if strings.Contains(c.scriptBlock, psNewSeedVHD) && newVHDIdx == -1 {
-			newVHDIdx = i
-		}
-	}
-	require.NotEqual(t, -1, removeVMIdx, "recreate must tear down the existing VM (Remove-VM)")
-	require.NotEqual(t, -1, newVHDIdx, "recreate must rebuild the seed VHDX (New-VHD)")
-	assert.Less(t, removeVMIdx, seedDeleteIdx, "seed-media cleanup must run after the VM teardown")
-	assert.Less(t, seedDeleteIdx, newVHDIdx,
-		"seed VHDX must be deleted before New-VHD, otherwise the stale file blocks creation (0x80070050)")
-}
-
-// TestApplySourceGated_RecreateCleansUpSeedMedia_VHDPathChanged proves that when
-// vhd_path changes alongside on_existing: recreate, the seed-media cleanup uses the
-// OBSERVED (pre-recreate) VHD path, not the new desired path. Without this fix, old
-// seed media sitting beside the old disk would be permanently orphaned once
-// DeleteProvision removes the record (TTL sweep can no longer see the VM after that).
-func TestApplySourceGated_RecreateCleansUpSeedMedia_VHDPathChanged(t *testing.T) {
-	const oldVHDPath = `C:\OldStorage\stw-01.vhdx`
-	const newVHDPath = `C:\NewStorage\stw-01.vhdx`
-
-	// call 0 (getVM) returns the VM with the OLD VHD path; subsequent calls
-	// return empty string (output discarded by Remove-VM / provision verbs).
-	oldVMJSON := `{"found":true,"Name":"stw-01","MemoryStartupBytes":4294967296,` +
-		`"ProcessorCount":2,"Generation":2,"Path":"C:\\OldStorage\\stw-01.vhdx",` +
-		`"SwitchName":"HVSwitch_1G","SwitchNames":["HVSwitch_1G"],"State":"Running"}`
-	transport := &testPSTransport{
-		perCallOutputs: []string{oldVMJSON},
-	}
-	m := provisionModuleWithTransport(t, transport)
-
-	configMap := sourceVMConfigMap(2, "linux")
-	configMap["vhd_path"] = newVHDPath // desired path differs from the observed old path
-	src := configMap["source"].(map[string]interface{})
-	src["on_existing"] = "recreate"
-
-	require.NoError(t, m.Set(context.Background(), "vm:stw-01", rawConfigState{m: configMap}))
-
-	transport.mu.Lock()
-	calls := transport.calls
-	transport.mu.Unlock()
-
-	// Cleanup must use the OLD observed VHD path so the seed VHDX next to the
-	// original disk is found and removed.
-	seedDeleteIdx := deleteSeedMediaCallIndex(calls, seedVHDPath("stw-01", oldVHDPath, ""))
-	isoDeleteIdx := deleteSeedMediaCallIndex(calls, answerISOPath("stw-01", oldVHDPath, ""))
-	require.NotEqual(t, -1, seedDeleteIdx,
-		"recreate must delete seed VHDX at the OBSERVED (pre-recreate) vhd_path, not the new desired path")
-	require.NotEqual(t, -1, isoDeleteIdx,
-		"recreate must delete answer ISO at the OBSERVED (pre-recreate) vhd_path, not the new desired path")
-
-	// The new-path seed media must not be attempted (it doesn't exist yet at cleanup time).
-	newSeedDeleteIdx := deleteSeedMediaCallIndex(calls, seedVHDPath("stw-01", newVHDPath, ""))
-	assert.Equal(t, -1, newSeedDeleteIdx,
-		"must not attempt to delete seed media at the new desired vhd_path (it hasn't been created yet)")
 }
 
 // TestSet_VMAbsent_CleansUpSeedMedia proves the VM-deletion (state: absent) half
@@ -869,4 +812,1468 @@ func TestReconcile_DeleteRemovesSeedMedia(t *testing.T) {
 	assert.NotEmpty(t, callsContaining(calls, psDeleteSeedMedia),
 		"deleting a VM must also delete its seed media — Remove-VM never deletes "+
 			"backing disks, so the seed VHDX would otherwise be orphaned on the host")
+}
+
+// ── A virtual disk file that is already there (Issue #7756) ──────────────────
+//
+// Most of these tests run Set against diskHost (disk_host_test.go), a host
+// boundary that keeps files and VMs, and then look at what is left of each file.
+
+// TestExistingDisk_CreateIsRefused: a file at a path that the create needs stops
+// it before anything is made, and the file is not touched.
+func TestExistingDisk_CreateIsRefused(t *testing.T) {
+	for _, c := range diskCases() {
+		paths := []string{diskPath}
+		if c.create == psPrepCloudBootDisk {
+			paths = append(paths, diskTemp)
+		}
+		if c.isSeed {
+			paths = append(paths, diskSeed)
+		}
+		for _, path := range paths {
+			t.Run(c.name+" "+windowsFileName(path), func(t *testing.T) {
+				host := newDiskHost()
+				m := diskModule(t, host)
+				host.put(path, "kept data")
+
+				for range 2 { // a later converge cycle is refused in the same way
+					requireRefused(t, setDiskVM(m, c.config(nil)), path)
+				}
+				assert.Equal(t, "kept data", host.content(path))
+				requireNothingMade(t, host)
+				_, err := m.provisionStore.GetProvision(context.Background(), diskVM)
+				assert.ErrorIs(t, err, ErrProvisionNotFound, "a refused create claims no file")
+
+				host.removeFile(path)
+				require.NoError(t, setDiskVM(m, c.config(nil)), "the advice in the error must work")
+				assert.Equal(t, "guest data", host.content(diskPath))
+			})
+		}
+	}
+}
+
+// TestExistingDisk_AllPathsInOneError: the operator learns about every file at
+// once.
+func TestExistingDisk_AllPathsInOneError(t *testing.T) {
+	host := newDiskHost()
+	m := diskModule(t, host)
+	for _, path := range []string{diskPath, diskTemp, diskSeed} {
+		host.put(path, "kept data")
+	}
+	err := setDiskVM(m, diskCases()[0].config(nil))
+	for _, path := range []string{diskPath, diskTemp, diskSeed} {
+		requireRefused(t, err, path)
+	}
+}
+
+// TestExistingDisk_TempFileOnlyMattersWhenMade: an image that needs no
+// conversion through a temporary file leaves a file at that path alone.
+func TestExistingDisk_TempFileOnlyMattersWhenMade(t *testing.T) {
+	c := diskCase{source: map[string]interface{}{"image": `C:\images\debian.VHDX`, "os_family": "linux"}}
+	host := newDiskHost()
+	m := diskModule(t, host)
+	host.put(diskTemp, "kept data")
+	require.NoError(t, setDiskVM(m, c.config(nil)))
+	assert.Equal(t, "kept data", host.content(diskTemp))
+}
+
+// TestExistingDisk_RefusedClusterVM: a refused create of an ha_role VM registers
+// no cluster role.
+func TestExistingDisk_RefusedClusterVM(t *testing.T) {
+	m, transport, _ := haCSVSourceModule(t, NewMemProvisionStore())
+	transport.perCallOutputs = append(transport.perCallOutputs, `{"exists":true,"created":"1","content":"1/9"}`)
+
+	requireRefused(t, m.Set(context.Background(), "vm:ha-vm", haCSVSourceVM()), csvVHDPath)
+	for _, verb := range []string{psAddClusterVMRole, psPrepCloudBootDisk, psCreateVMFromDisk, psNewSeedVHD} {
+		assert.Zero(t, countCmd(transport, verb), verb)
+	}
+}
+
+// TestExistingDisk_AbsentThenDeclaredAgain: state: absent keeps the disk, and a
+// new declaration at the same path does not replace it.
+func TestExistingDisk_AbsentThenDeclaredAgain(t *testing.T) {
+	for _, c := range diskCases() {
+		t.Run(c.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+			require.NoError(t, setDiskVM(m, rawConfigState{m: map[string]interface{}{"name": diskVM, "state": "absent"}}))
+			require.Empty(t, host.vms)
+			host.forgetCalls()
+
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+			assert.Equal(t, "guest data", host.content(diskPath))
+			requireNothingMade(t, host)
+		})
+	}
+}
+
+// TestExistingDisk_VMGoneFromHost: the VM was started and then removed outside
+// CFGMS. Whatever state the record is in, its disk is kept.
+func TestExistingDisk_VMGoneFromHost(t *testing.T) {
+	states := []struct {
+		state, from ProvisionState
+	}{
+		{ProvisionStateInstalling, ""},
+		{ProvisionStateFinalizing, ""},
+		{ProvisionStateReady, ""},
+		{ProvisionStateDegraded, ""},
+		{ProvisionStateFailed, ProvisionStateInstalling},
+		{ProvisionStateFailed, ProvisionStateFinalizing},
+		{ProvisionStateFailed, ""},
+		{"a-later-state", ""},
+	}
+	for _, c := range diskCases() {
+		for _, s := range states {
+			t.Run(c.name+" "+string(s.state)+" "+string(s.from), func(t *testing.T) {
+				host := newDiskHost()
+				m := diskModule(t, host)
+				require.NoError(t, setDiskVM(m, c.config(nil)))
+				rec := diskRecord(t, m, diskVM)
+				require.Equal(t, diskPath, rec.Disk, "the record names the disk")
+				require.False(t, claims(rec, diskPath), "a started disk is not claimed")
+				// The state alone must protect it too.
+				rec.State, rec.FailedFrom = s.state, s.from
+				rec.Made = append(rec.Made, claimOn(host, diskPath))
+				require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+				delete(host.vms, diskVM)
+				host.forgetCalls()
+
+				requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+				assert.Equal(t, "guest data", host.content(diskPath))
+				requireNothingMade(t, host)
+
+				another := `C:\VMs\web-01-new.vhdx`
+				require.NoError(t, setDiskVM(m, c.config(map[string]interface{}{"vhd_path": another})), "the advice in the error must work")
+				assert.Equal(t, "guest data", host.content(diskPath))
+				assert.Equal(t, "guest data", host.content(another))
+			})
+		}
+	}
+}
+
+// claimOn returns a claim that fits the file at path.
+func claimOn(h *diskHost, path string) DiskFile {
+	return DiskFile{Path: path, Stamp: fmt.Sprint(h.files[strings.ToLower(path)].created)}
+}
+
+// TestHalfMadeDisk_NewTryReplacesIt: when a step of the create fails, before or
+// after it has made its file, the next converge cycle gets past the files that the
+// failed one left.
+func TestHalfMadeDisk_NewTryReplacesIt(t *testing.T) {
+	for _, c := range diskCases() {
+		steps := []string{c.create}
+		if c.create == psPrepCloudBootDisk {
+			steps = append(steps, psPrepRawImage, psCreateVMFromDisk)
+		}
+		if c.isSeed {
+			steps = append(steps, psNewSeedVHD, psMountSeedVHD, psAttachSeedDisk)
+		}
+		for _, step := range append(steps, psSetVMHome, psSetVMFirmware) {
+			for _, early := range []bool{false, true} {
+				for _, vmGone := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s %s early=%v vmGone=%v", c.name, step, early, vmGone), func(t *testing.T) {
+						host := newDiskHost()
+						host.reuseTimes = true
+						m := diskModule(t, host)
+						fail := host.fail
+						if early {
+							fail = host.failEarly
+						}
+						fail[step] = errors.New("step failed")
+						require.ErrorContains(t, setDiskVM(m, c.config(nil)), "step failed")
+						requireFailedRecord(t, m, host)
+
+						if vmGone {
+							delete(host.vms, diskVM)
+						}
+						if step != psSetVMHome || vmGone { // the VM's home is only set when the VM is made
+							require.ErrorContains(t, setDiskVM(m, c.config(nil)), "step failed", "the second try gets as far as the first")
+							requireFailedRecord(t, m, host)
+						}
+						delete(fail, step)
+						if vmGone {
+							delete(host.vms, diskVM)
+						}
+						require.NoError(t, setDiskVM(m, c.config(nil)))
+						assert.Equal(t, "guest data", host.content(diskPath))
+						assert.Empty(t, host.content(diskTemp))
+						rec := diskRecord(t, m, diskVM)
+						assert.Equal(t, ProvisionStateInstalling, rec.State)
+						assert.Equal(t, diskPath, rec.Disk)
+						assert.False(t, claims(rec, diskPath), "the disk of a started VM is not half-made")
+						assert.False(t, claims(rec, diskTemp))
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestHalfMadeDisk_RemovedAndNotMadeAgain: a try that removes the disk of the last
+// one and then fails before it makes a new one leaves a record without a disk.
+func TestHalfMadeDisk_RemovedAndNotMadeAgain(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	for _, step := range []string{psCreateVMFromDisk, psPrepRawImage} {
+		host.failEarly = map[string]error{step: errors.New("step failed")}
+		require.ErrorContains(t, setDiskVM(m, c.config(nil)), "step failed")
+		requireFailedRecord(t, m, host)
+	}
+	assert.Empty(t, host.content(diskPath))
+}
+
+// requireFailedRecord asserts that the record of a create that failed before the
+// VM was started claims its disk exactly when the disk is there.
+func requireFailedRecord(t *testing.T, m *hypervModule, host *diskHost) {
+	t.Helper()
+	rec := diskRecord(t, m, diskVM)
+	assert.Equal(t, ProvisionStateFailed, rec.State)
+	assert.True(t, failedDuringSeedPhase(rec))
+	assert.Equal(t, host.content(diskPath) != "", claims(rec, diskPath), "a claim needs a file")
+	assert.Equal(t, claims(rec, diskPath), rec.Disk != "")
+}
+
+// TestHalfMadeDisk_AfterAFileRemovedByHand: Windows gives the new disk the creation
+// time of the file that somebody has just removed there, and the record does not
+// know that time. The disk is this create's own all the same.
+func TestHalfMadeDisk_AfterAFileRemovedByHand(t *testing.T) {
+	for _, c := range diskCases() {
+		t.Run(c.name, func(t *testing.T) {
+			host := newDiskHost()
+			host.reuseTimes = true
+			m := diskModule(t, host)
+			host.put(diskPath, "kept data")
+			host.files[strings.ToLower(diskPath)].created -= 24 * 3600 * 10000000
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+			host.removeFile(diskPath)
+			host.fail[psSetVMHome] = errors.New("step failed")
+			require.ErrorContains(t, setDiskVM(m, c.config(nil)), "step failed")
+			delete(host.fail, psSetVMHome)
+			delete(host.vms, diskVM)
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+		})
+	}
+}
+
+// TestTempFile_ReplacedDuringTheConversion: another file at the path of the
+// temporary file is not removed after the disk is made.
+func TestTempFile_ReplacedDuringTheConversion(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	host.before[psPrepCloudBootDisk] = func() { host.put(diskTemp, "kept data") }
+	require.NoError(t, setDiskVM(m, c.config(nil)))
+	assert.Equal(t, "kept data", host.content(diskTemp))
+}
+
+// TestHalfMadeDisk_StewardStoppedMidCreate: the claim is on disk before the file
+// is made, so a new steward process knows the file as its own. Windows can give a
+// new file the creation time of the one that was just removed from its path.
+func TestHalfMadeDisk_StewardStoppedMidCreate(t *testing.T) {
+	for _, c := range diskCases() {
+		for _, second := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s second try=%v", c.name, second), func(t *testing.T) {
+				host := newDiskHost()
+				root := t.TempDir()
+				open := func() *hypervModule {
+					m := diskModule(t, host)
+					store, err := NewFlatFileProvisionStore(root)
+					require.NoError(t, err)
+					m.provisionStore = store
+					return m
+				}
+				m := open()
+				if second {
+					host.fail[c.create] = errors.New("step failed")
+					require.Error(t, setDiskVM(m, c.config(nil)))
+					delete(host.fail, c.create)
+					// The first try was yesterday.
+					old := host.files[strings.ToLower(diskPath)]
+					old.created -= 24 * 3600 * 10000000
+					rec := diskRecord(t, m, diskVM)
+					for i := range rec.Made {
+						if rec.Made[i].Path == diskPath {
+							rec.Made[i] = claimOn(host, diskPath)
+						}
+					}
+					require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+				}
+				removed := host.files[strings.ToLower(diskPath)]
+
+				var atMake *ProvisionRecord
+				host.before[c.create] = func() { atMake = diskRecord(t, m, diskVM) }
+				require.NoError(t, setDiskVM(m, c.config(nil)))
+				require.NotNil(t, atMake)
+				require.True(t, claims(atMake, diskPath))
+
+				// The process ended there: the record is as it was at that moment.
+				delete(host.before, c.create)
+				host.vms = map[string]*hostVM{}
+				host.files = map[string]*hostFile{}
+				host.put(diskPath, "half-made")
+				if second {
+					host.files[strings.ToLower(diskPath)].created = removed.created
+				}
+				m = open()
+				require.NoError(t, m.provisionStore.SetProvision(context.Background(), atMake))
+				require.NoError(t, setDiskVM(m, c.config(nil)))
+				assert.Equal(t, "guest data", host.content(diskPath))
+			})
+		}
+	}
+}
+
+// TestHalfMadeDisk_CutOffClaimEnds: a claim without a stamp is for the file that
+// the attempt made, not for one that somebody puts there long after it.
+func TestHalfMadeDisk_CutOffClaimEnds(t *testing.T) {
+	for _, c := range diskCases() {
+		t.Run(c.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.put(diskPath, "kept data")
+			for _, since := range []time.Duration{-time.Hour, time.Hour} {
+				require.NoError(t, m.provisionStore.SetProvision(context.Background(), &ProvisionRecord{
+					VMName: diskVM, State: ProvisionStateAbsent, Disk: diskPath,
+					Made: []DiskFile{{Path: diskPath, Since: time.Now().Add(since)}},
+				}))
+				requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+			}
+			// The file was made in time, and written to long after that.
+			f := host.files[strings.ToLower(diskPath)]
+			f.created -= 3600 * 10000000
+			require.NoError(t, m.provisionStore.SetProvision(context.Background(), &ProvisionRecord{
+				VMName: diskVM, State: ProvisionStateAbsent, Disk: diskPath,
+				Made: []DiskFile{{Path: diskPath, Since: time.Now().Add(-time.Hour)}},
+			}))
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+			assert.Equal(t, "kept data", host.content(diskPath))
+		})
+	}
+}
+
+// TestHalfMadeDisk_CancelledCall: a call that ran into its deadline still records
+// its failure. The next one may replace the file, also when it grew shortly after.
+func TestHalfMadeDisk_CancelledCall(t *testing.T) {
+	c := diskCases()[0]
+	for _, step := range []string{psPrepRawImage, psPrepCloudBootDisk} {
+		t.Run(step, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			ctx, cancel := context.WithCancel(context.Background())
+			host.before[step] = cancel
+			host.fail[step] = errors.New("killed")
+			require.Error(t, m.Set(ctx, "vm:"+diskVM, c.config(nil)))
+			rec := diskRecord(t, m, diskVM)
+			require.Equal(t, ProvisionStateFailed, rec.State)
+			assert.Empty(t, rec.Made[len(rec.Made)-1].Stamp, "Hyper-V can still be at work")
+
+			host.before, host.fail = map[string]func(){}, map[string]error{}
+			file := map[string]string{psPrepRawImage: diskTemp, psPrepCloudBootDisk: diskPath}[step]
+			host.files[strings.ToLower(file)].written++
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+		})
+	}
+}
+
+// TestHalfMadeDisk_HyperVFinishesLater: a killed call can have started work that
+// makes the file after the module has looked.
+func TestHalfMadeDisk_HyperVFinishesLater(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	ctx, cancel := context.WithCancel(context.Background())
+	host.before[psPrepCloudBootDisk] = cancel
+	host.failEarly[psPrepCloudBootDisk] = errors.New("killed")
+	require.Error(t, m.Set(ctx, "vm:"+diskVM, c.config(nil)))
+	host.put(diskPath, "half-made")
+	host.before, host.failEarly = map[string]func(){}, map[string]error{}
+	require.NoError(t, setDiskVM(m, c.config(nil)))
+}
+
+// TestHalfMadeDisk_ChangedSince: a finished disk that was written to after the
+// attempt, for example by a VM that somebody made and started by hand, is not
+// half-made.
+func TestHalfMadeDisk_ChangedSince(t *testing.T) {
+	c := diskCases()[0]
+	for _, step := range []string{psCreateVMFromDisk, psSetVMHome} {
+		t.Run(step, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.fail[step] = errors.New("step failed")
+			require.Error(t, setDiskVM(m, c.config(nil)))
+			for _, f := range diskRecord(t, m, diskVM).Made {
+				assert.Equal(t, step == psSetVMHome, f.Attached)
+			}
+			delete(host.fail, step)
+			delete(host.vms, diskVM)
+			host.files[strings.ToLower(diskPath)].written = host.now()
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+		})
+	}
+}
+
+// TestHalfMadeDisk_FileMovedInDuringTheMake: a file that is older than the attempt
+// was moved to the path, not made there.
+func TestHalfMadeDisk_FileMovedInDuringTheMake(t *testing.T) {
+	for _, c := range diskCases() {
+		t.Run(c.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.before[c.create] = func() {
+				host.put(diskPath, "kept data")
+				host.files[strings.ToLower(diskPath)].created -= 3600 * 10000000
+			}
+			host.failEarly[c.create] = errors.New("step failed")
+			require.Error(t, setDiskVM(m, c.config(nil)))
+			host.before, host.failEarly = map[string]func(){}, map[string]error{}
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+			assert.Equal(t, "kept data", host.content(diskPath))
+		})
+	}
+}
+
+// TestClaims_EndWithTheFileAndTheStart: a claim ends when its file is seen to be
+// gone, and a new attempt takes over no claim on a disk that was in use.
+func TestClaims_EndWithTheFileAndTheStart(t *testing.T) {
+	ctx := context.Background()
+	host := newDiskHost()
+	m := diskModule(t, host)
+	cfg := &VMConfig{Name: diskVM, VHDPath: diskPath, Source: &SourceConfig{ISO: `C:\iso\server.iso`, OSFamily: "windows"}}
+	require.NoError(t, m.provisionStore.SetProvision(ctx, &ProvisionRecord{
+		VMName: diskVM, State: ProvisionStateAbsent, Made: []DiskFile{{Path: diskPath, Since: time.Now()}},
+	}))
+	plan, err := m.planDiskFiles(ctx, cfg, diskVM, nil)
+	require.NoError(t, err)
+	assert.Empty(t, plan.record.Made)
+
+	old := &ProvisionRecord{VMName: diskVM, State: ProvisionStateReady, Disk: diskPath, Made: []DiskFile{{Path: diskPath, Stamp: "1"}}}
+	attempt, err := m.beginAttempt(ctx, cfg, diskVM, &diskPlan{record: old})
+	require.NoError(t, err)
+	assert.Empty(t, attempt.Made)
+
+	rec := diskRecord(t, m, diskVM)
+	rec.Made = []DiskFile{{Path: diskPath}}
+	require.NoError(t, m.provisionStore.SetProvision(ctx, rec))
+	rec.Made[0].Path = diskTemp
+	assert.True(t, claims(diskRecord(t, m, diskVM), diskPath), "the store keeps its own copy")
+}
+
+// TestHalfMadeDisk_FileAppearsDuringTheImageCopy: the copy of a raw image takes
+// minutes. A file that somebody puts at vhd_path meanwhile is not the module's,
+// however the copy ends.
+func TestHalfMadeDisk_FileAppearsDuringTheImageCopy(t *testing.T) {
+	c := diskCases()[0]
+	for _, ending := range []string{"done", "next step killed", "failed", "killed"} {
+		t.Run(ending, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			host.before[psPrepRawImage] = func() {
+				host.put(diskPath, "kept data")
+				if ending == "killed" {
+					cancel()
+				}
+			}
+			switch ending {
+			case "next step killed":
+				host.before[psPrepCloudBootDisk] = cancel
+				host.failEarly[psPrepCloudBootDisk] = errors.New("step failed")
+			case "failed", "killed":
+				host.fail[psPrepRawImage] = errors.New("step failed")
+			}
+			require.Error(t, m.Set(ctx, "vm:"+diskVM, c.config(nil)))
+
+			host.before, host.fail, host.failEarly = map[string]func(){}, map[string]error{}, map[string]error{}
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+			assert.Equal(t, "kept data", host.content(diskPath))
+		})
+	}
+}
+
+// TestHalfMadeDisk_ClaimSurvivesAnotherConfig: the half-made file stays claimed
+// when a declaration in between names another vhd_path, or has no source block and
+// makes no VM.
+func TestHalfMadeDisk_ClaimSurvivesAnotherConfig(t *testing.T) {
+	for _, c := range diskCases() {
+		between := map[string]rawConfigState{
+			"another path": c.config(map[string]interface{}{"vhd_path": `D:\Other\web-01.vhdx`}),
+			"no source":    c.config(nil),
+		}
+		delete(between["no source"].m, "source")
+		for name, cfg := range between {
+			t.Run(c.name+" "+name, func(t *testing.T) {
+				host := newDiskHost()
+				m := diskModule(t, host)
+				step := c.create
+				if step == psPrepCloudBootDisk {
+					step = psCreateVMFromDisk
+				}
+				host.fail[step] = errors.New("step failed")
+				require.Error(t, setDiskVM(m, c.config(nil)))
+				require.NotEmpty(t, host.content(diskPath))
+				require.Error(t, setDiskVM(m, cfg))
+				delete(host.fail, step)
+				require.NoError(t, setDiskVM(m, c.config(nil)))
+				assert.Equal(t, "guest data", host.content(diskPath))
+			})
+		}
+	}
+}
+
+// TestHalfMadeDisk_OnAnotherHost: an ha_role VM on a CSV shares its record. A host
+// does not replace the disk of a VM that another host has made, or is making.
+func TestHalfMadeDisk_OnAnotherHost(t *testing.T) {
+	ctx := context.Background()
+	const localSeed = `C:\cfgms\seed\cfgms-seed-ha-vm.vhdx`
+	cases := []struct {
+		name     string
+		state    ProvisionState
+		attached bool
+		allowed  bool
+	}{
+		{"failed before the VM was there", ProvisionStateFailed, false, true},
+		{"failed with the VM there", ProvisionStateFailed, true, false},
+		{"still at work", ProvisionStateAbsent, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			m.nodeHostname, m.seedDir = "node-b", `C:\cfgms\seed`
+			m.csvProvisionStore = NewMemProvisionStore()
+			cfg := haCSVSourceVM()
+			host.put(csvVHDPath, "half-made")
+			disk := claimOn(host, csvVHDPath)
+			disk.Node, disk.Attached = "node-a", tc.attached
+			seed := DiskFile{Path: localSeed, Node: "node-a", Stamp: "1"}
+			require.NoError(t, m.storeFor(cfg).SetProvision(ctx, &ProvisionRecord{
+				VMName: "ha-vm", State: tc.state, FailedFrom: ProvisionStateAbsent, Disk: csvVHDPath, Made: []DiskFile{disk, seed},
+			}))
+			plan, err := m.planDiskFiles(ctx, cfg, "ha-vm", nil)
+			if !tc.allowed {
+				requireRefused(t, err, csvVHDPath)
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, plan.remove, 1)
+			assert.Equal(t, []DiskFile{disk, seed}, plan.record.Made, "the local file of the other host stays claimed")
+		})
+	}
+}
+
+// TestHalfMadeDisk_AnotherFileAtItsPath: after a failed attempt, somebody puts a
+// file of their own at the path. The record does not claim that file.
+func TestHalfMadeDisk_AnotherFileAtItsPath(t *testing.T) {
+	for _, c := range diskCases() {
+		t.Run(c.name+" replaced by hand", func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.fail[c.create] = errors.New("step failed")
+			require.Error(t, setDiskVM(m, c.config(nil)))
+			host.put(diskPath, "kept data")
+			delete(host.fail, c.create)
+
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+			assert.Equal(t, "kept data", host.content(diskPath))
+		})
+		t.Run(c.name+" nothing was made", func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.fail[c.create] = errors.New("step failed")
+			// The step fails before its file is there when the file is gone by the
+			// time the module looks.
+			host.before[psStatDiskFile] = func() { host.removeFile(diskPath) }
+			require.Error(t, setDiskVM(m, c.config(nil)))
+			rec := diskRecord(t, m, diskVM)
+			assert.Empty(t, rec.Disk)
+			assert.False(t, claims(rec, diskPath), "no claim on a file that is not there")
+			delete(host.before, psStatDiskFile)
+			delete(host.fail, c.create)
+			host.put(diskPath, "kept data")
+
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+			assert.Equal(t, "kept data", host.content(diskPath))
+		})
+		t.Run(c.name+" appears inside the make", func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.fail[c.create] = errors.New("The file exists. (0x80070050)")
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+			delete(host.fail, c.create)
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+		})
+		t.Run(c.name+" appears before the make", func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.before[c.create] = func() { host.put(diskPath, "kept data") }
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+			delete(host.before, c.create)
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+			assert.Equal(t, "kept data", host.content(diskPath))
+		})
+	}
+}
+
+// TestHalfMadeSeed_AnotherFileAtItsPath is the same for the seed disk of a VM
+// that exists and waits for its bounded retry. The refusal does not use up the
+// retry budget.
+func TestHalfMadeSeed_AnotherFileAtItsPath(t *testing.T) {
+	for _, c := range diskCases()[:2] {
+		t.Run(c.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.fail[psMountSeedVHD] = errors.New("step failed")
+			require.Error(t, setDiskVM(m, c.config(nil)))
+			delete(host.fail, psMountSeedVHD)
+			host.put(diskSeed, "kept data")
+
+			failedAt := diskRecord(t, m, diskVM).UpdatedAt
+
+			for range defaultSeedPhaseRetryMax + 1 {
+				err := setDiskVM(m, c.config(nil))
+				require.ErrorIs(t, err, ErrDiskFileExists)
+				assert.Contains(t, err.Error(), fmt.Sprintf("%q", diskSeed))
+				assert.NotContains(t, err.Error(), "use another vhd_path", "that does not help with seed_dir")
+			}
+			assert.Equal(t, failedAt, diskRecord(t, m, diskVM).UpdatedAt, "the 24-hour sweep must still reach this record")
+			assert.Equal(t, "kept data", host.content(diskSeed))
+			host.removeFile(diskSeed)
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+			assert.Equal(t, "Running", host.vms[diskVM].state)
+		})
+	}
+}
+
+// TestSeed_AppearsBeforeTheMake: a seed file that appears after the create has
+// looked is not replaced, by this try or a later one.
+func TestSeed_AppearsBeforeTheMake(t *testing.T) {
+	for _, verb := range []string{psNewSeedVHD, psSetVMFirmware} {
+		t.Run(verb, func(t *testing.T) {
+			c := diskCases()[0]
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.before[verb] = func() { host.put(diskSeed, "kept data") }
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskSeed)
+			delete(host.before, verb)
+			requireRefused(t, setDiskVM(m, c.config(nil)), diskSeed)
+			assert.Equal(t, "kept data", host.content(diskSeed))
+		})
+	}
+}
+
+// TestStartedDisk_IsNeverHalfMade: the record can still say creating or failed
+// after the VM was started. The disk is not claimed any more.
+func TestStartedDisk_IsNeverHalfMade(t *testing.T) {
+	for _, c := range diskCases() {
+		for _, state := range []string{"Running", "Starting"} {
+			t.Run(c.name+" start reported as failed, VM is "+state, func(t *testing.T) {
+				host := newDiskHost()
+				m := diskModule(t, host)
+				host.before[psStartVM] = func() {
+					host.startVM(diskVM)
+					host.vms[diskVM].state = state
+				}
+				host.fail[psStartVM] = errors.New("step failed")
+				require.Error(t, setDiskVM(m, c.config(nil)))
+				rec := diskRecord(t, m, diskVM)
+				require.True(t, failedDuringSeedPhase(rec))
+				require.False(t, claims(rec, diskPath))
+				vm := host.vms[diskVM]
+				delete(host.vms, diskVM)
+
+				requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+				assert.Equal(t, "guest data", host.content(diskPath))
+
+				// With the VM there, its bounded retry still gets past its own seed.
+				vm.state = "Off"
+				host.vms[diskVM] = vm
+				host.before, host.fail = map[string]func(){}, map[string]error{}
+				require.NoError(t, setDiskVM(m, c.config(nil)))
+			})
+		}
+		t.Run(c.name+" seen running", func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.fail[psSetVMFirmware] = errors.New("step failed")
+			require.Error(t, setDiskVM(m, c.config(nil)))
+			host.startVM(diskVM) // by hand
+			require.Error(t, setDiskVM(m, c.config(nil)))
+			assert.False(t, claims(diskRecord(t, m, diskVM), diskPath))
+		})
+	}
+}
+
+// TestFailedStart_VMOffIsRetried: when Start-VM fails and the VM is off, the
+// bounded retry rebuilds the seed disk as before, and the disk is still half-made.
+func TestFailedStart_VMOffIsRetried(t *testing.T) {
+	for _, c := range diskCases() {
+		t.Run(c.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.fail[psStartVM] = errors.New("step failed")
+			require.ErrorContains(t, setDiskVM(m, c.config(nil)), "step failed")
+			assert.True(t, claims(diskRecord(t, m, diskVM), diskPath))
+			delete(host.fail, psStartVM)
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+			assert.Equal(t, "Running", host.vms[diskVM].state)
+		})
+	}
+}
+
+// writeFailStore is a provision store that cannot write the records that match.
+type writeFailStore struct {
+	ProvisionStore
+	match func(*ProvisionRecord) bool
+}
+
+func (s writeFailStore) SetProvision(ctx context.Context, record *ProvisionRecord) error {
+	if s.match(record) {
+		return errors.New("disk full")
+	}
+	return s.ProvisionStore.SetProvision(ctx, record)
+}
+
+// TestRecordNotWritten_StepDoesNotRun: a file is not made and a VM is not started
+// or removed when the record of it cannot be stored.
+func TestRecordNotWritten_StepDoesNotRun(t *testing.T) {
+	c := diskCases()[0]
+	unstampedClaim := func(path string) func(*ProvisionRecord) bool {
+		return func(rec *ProvisionRecord) bool {
+			return rec.State != ProvisionStateFailed && slices.ContainsFunc(rec.Made, func(f DiskFile) bool { return f.Path == path && f.Stamp == "" })
+		}
+	}
+	cases := []struct {
+		verb  string
+		match func(*ProvisionRecord) bool
+	}{
+		{psPrepRawImage, func(rec *ProvisionRecord) bool { return rec.State == ProvisionStateAbsent && len(rec.Made) == 0 }},
+		{psPrepRawImage, unstampedClaim(diskTemp)},
+		{psPrepCloudBootDisk, unstampedClaim(diskPath)},
+		{psNewSeedVHD, unstampedClaim(diskSeed)},
+		{psStartVM, func(rec *ProvisionRecord) bool {
+			return rec.State == ProvisionStateCreating && claims(rec, diskSeed) && !claims(rec, diskPath)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.verb, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			store := m.provisionStore
+			m.provisionStore = writeFailStore{store, tc.match}
+			require.ErrorContains(t, setDiskVM(m, c.config(nil)), "disk full")
+			assert.Zero(t, host.count(tc.verb))
+			if tc.verb == psStartVM {
+				assert.True(t, claims(diskRecord(t, m, diskVM), diskPath), "no VM was started")
+			}
+
+			m.provisionStore = store
+			require.NoError(t, setDiskVM(m, c.config(nil)), "the next cycle gets past what is there")
+			assert.Equal(t, "guest data", host.content(diskPath))
+		})
+	}
+	t.Run(psRemoveVM, func(t *testing.T) {
+		host := newDiskHost()
+		m := diskModule(t, host)
+		require.NoError(t, setDiskVM(m, c.config(nil)))
+		m.provisionStore = writeFailStore{m.provisionStore, func(rec *ProvisionRecord) bool { return rec.Rebuild != "" }}
+		require.ErrorContains(t, setDiskVM(m, c.config(map[string]interface{}{"on_existing": "recreate"})), "disk full")
+		assert.Contains(t, host.vms, diskVM)
+	})
+}
+
+// TestPlainVM_EndsAnEarlierClaim: once the VM is managed without a source block,
+// the file at the path is its disk and no longer the half-made one.
+func TestPlainVM_EndsAnEarlierClaim(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	require.NoError(t, m.provisionStore.SetProvision(context.Background(), &ProvisionRecord{
+		VMName: diskVM, State: ProvisionStateAbsent, Disk: diskPath,
+		Made: []DiskFile{{Path: diskPath, Since: time.Now().Add(-time.Second)}},
+	}))
+	plain := c.config(nil)
+	delete(plain.m, "source")
+	require.NoError(t, setDiskVM(m, plain))
+	delete(host.vms, diskVM)
+
+	requireRefused(t, setDiskVM(m, plain), diskPath)
+	requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+	assert.Equal(t, "guest data", host.content(diskPath))
+}
+
+// TestPlainVM_ExistingVMEndsAnEarlierClaim is the same for a VM that is already
+// there, made by hand with the half-made disk.
+func TestPlainVM_ExistingVMEndsAnEarlierClaim(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	host.fail[psCreateVMFromDisk] = errors.New("step failed")
+	require.Error(t, setDiskVM(m, c.config(nil)))
+	require.True(t, claims(diskRecord(t, m, diskVM), diskPath))
+	host.vms[diskVM] = &hostVM{disks: []string{diskPath}, state: "Off"}
+	plain := c.config(nil)
+	delete(plain.m, "source")
+	require.NoError(t, setDiskVM(m, plain))
+	assert.False(t, claims(diskRecord(t, m, diskVM), diskPath))
+}
+
+// TestRecreate_FileInTheWayKeepsTheVM: the check comes before Remove-VM.
+func TestRecreate_FileInTheWayKeepsTheVM(t *testing.T) {
+	const otherPath = `C:\VMs\other.vhdx`
+	cases := []struct {
+		name    string
+		arrange func(h *diskHost, rec *ProvisionRecord)
+		changes map[string]interface{}
+		path    string
+		cloud   bool
+	}{
+		{name: "record of an earlier build", path: diskPath, arrange: func(_ *diskHost, rec *ProvisionRecord) { rec.Disk = "" }},
+		{name: "another vhd_path", path: otherPath, changes: map[string]interface{}{"vhd_path": otherPath},
+			arrange: func(h *diskHost, _ *ProvisionRecord) { h.put(otherPath, "kept data") }},
+		{name: "VM is on another disk", path: diskPath, arrange: func(h *diskHost, _ *ProvisionRecord) { h.vms[diskVM].disks[0] = otherPath }},
+		{name: "VM has no disk any more", path: diskPath, arrange: func(h *diskHost, _ *ProvisionRecord) { h.vms[diskVM].disks = nil }},
+		{name: "temporary file", path: diskTemp, cloud: true, arrange: func(h *diskHost, _ *ProvisionRecord) { h.put(diskTemp, "kept data") }},
+		{name: "seed", path: diskSeed, cloud: true, arrange: func(h *diskHost, _ *ProvisionRecord) { h.put(diskSeed, "kept data") }},
+		{name: "seed next to the old disk", path: diskSeed, cloud: true, changes: map[string]interface{}{"vhd_path": `C:\New\web-01.vhdx`},
+			arrange: func(h *diskHost, _ *ProvisionRecord) { h.put(diskSeed, "kept data") }},
+	}
+	for _, c := range diskCases() {
+		for _, tc := range cases {
+			if tc.cloud && c.create != psPrepCloudBootDisk {
+				continue
+			}
+			t.Run(c.name+" "+tc.name, func(t *testing.T) {
+				host := newDiskHost()
+				m := diskModule(t, host)
+				require.NoError(t, setDiskVM(m, c.config(nil)))
+				rec := diskRecord(t, m, diskVM)
+				tc.arrange(host, rec)
+				require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+				before := host.content(tc.path)
+				host.forgetCalls()
+
+				changes := map[string]interface{}{"on_existing": "recreate"}
+				for k, v := range tc.changes {
+					changes[k] = v
+				}
+				requireRefused(t, setDiskVM(m, c.config(changes)), tc.path)
+				assert.Contains(t, host.vms, diskVM, "the VM is still there")
+				assert.Equal(t, before, host.content(tc.path))
+				requireNothingMade(t, host)
+			})
+		}
+	}
+}
+
+// TestRecreate_ReplacesTheDiskItsRecordNames, also when the rebuild fails after
+// the VM is removed and is taken up by a later converge cycle.
+func TestRecreate_ReplacesTheDiskItsRecordNames(t *testing.T) {
+	recreate := map[string]interface{}{"on_existing": "recreate"}
+	for _, c := range diskCases() {
+		t.Run(c.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+			for _, host.reuseTimes = range []bool{false, true, true} { // one rebuild right after the other
+				made := host.files[strings.ToLower(diskPath)]
+				require.NoError(t, setDiskVM(m, c.config(recreate)))
+				assert.NotSame(t, made, host.files[strings.ToLower(diskPath)], "the disk is a new one")
+				assert.Equal(t, ProvisionStateInstalling, diskRecord(t, m, diskVM).State)
+			}
+		})
+		t.Run(c.name+" first try fails", func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+			host.fail[c.create] = errors.New("step failed")
+			require.ErrorContains(t, setDiskVM(m, c.config(recreate)), "step failed")
+			require.Empty(t, host.vms)
+			delete(host.fail, c.create)
+			require.NoError(t, setDiskVM(m, c.config(recreate)))
+			assert.Equal(t, "Running", host.vms[diskVM].state)
+		})
+	}
+}
+
+// TestRecreate_StopsHalfway: when a recreate stops after the VM is removed, the next
+// cycle goes on with it, unless another file is at the path now. Without on_existing: recreate the old disk, which
+// holds data, is then a file like any other.
+func TestRecreate_StopsHalfway(t *testing.T) {
+	recreate := map[string]interface{}{"on_existing": "recreate"}
+	t.Run("VM of a create that was cut off", func(t *testing.T) {
+		c := diskCases()[0]
+		host := newDiskHost()
+		m := diskModule(t, host)
+		host.fail[psAttachSeedDisk] = errors.New("step failed")
+		require.Error(t, setDiskVM(m, c.config(nil)))
+		delete(host.fail, psAttachSeedDisk)
+		rec := diskRecord(t, m, diskVM)
+		rec.State, rec.FailedFrom = ProvisionStateCreating, "" // the steward stopped there
+		require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+		host.files[strings.ToLower(diskPath)].locked = true
+		require.ErrorContains(t, setDiskVM(m, c.config(recreate)), "in use")
+		require.Empty(t, host.vms)
+		host.files[strings.ToLower(diskPath)].locked = false
+		require.NoError(t, setDiskVM(m, c.config(recreate)))
+		assert.Equal(t, "Running", host.vms[diskVM].state, "the next cycle does not wait for the removed VM")
+	})
+	for _, c := range diskCases() {
+		for _, goesOn := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s disk in use, still recreate=%v", c.name, goesOn), func(t *testing.T) {
+				host := newDiskHost()
+				m := diskModule(t, host)
+				require.NoError(t, setDiskVM(m, c.config(nil)))
+				host.files[strings.ToLower(diskPath)].locked = true
+				require.ErrorContains(t, setDiskVM(m, c.config(recreate)), "in use")
+				require.Empty(t, host.vms)
+				host.files[strings.ToLower(diskPath)].locked = false
+
+				if goesOn {
+					require.NoError(t, setDiskVM(m, c.config(recreate)))
+					assert.Equal(t, "Running", host.vms[diskVM].state)
+					assert.Empty(t, diskRecord(t, m, diskVM).Rebuild)
+					return
+				}
+				requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+				assert.Equal(t, "guest data", host.content(diskPath))
+			})
+		}
+		t.Run(c.name+" checkpoints are merged into the disk", func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+			f := host.files[strings.ToLower(diskPath)]
+			f.locked = true
+			require.ErrorContains(t, setDiskVM(m, c.config(recreate)), "in use")
+			f.content, f.written, f.locked = "merged guest data", host.now(), false
+			require.NoError(t, setDiskVM(m, c.config(recreate)))
+		})
+		t.Run(c.name+" another file took its place", func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+			host.files[strings.ToLower(diskPath)].locked = true
+			require.Error(t, setDiskVM(m, c.config(recreate)))
+			host.put(diskPath, "kept data")
+			requireRefused(t, setDiskVM(m, c.config(recreate)), diskPath)
+			assert.Equal(t, "kept data", host.content(diskPath))
+		})
+	}
+}
+
+// TestRecreate_KeepsTheVMWhenItCannotGoOn: memory_mb and the time that is left are
+// checked before Remove-VM, and a Remove-VM that fails leaves no rebuild mark while the VM is there.
+func TestRecreate_KeepsTheVMWhenItCannotGoOn(t *testing.T) {
+	c := diskCases()[0]
+	recreate := map[string]interface{}{"on_existing": "recreate"}
+	start := func(t *testing.T) (*diskHost, *hypervModule) {
+		host := newDiskHost()
+		m := diskModule(t, host)
+		require.NoError(t, setDiskVM(m, c.config(nil)))
+		return host, m
+	}
+	t.Run("no memory_mb", func(t *testing.T) {
+		host, m := start(t)
+		err := setDiskVM(m, c.config(map[string]interface{}{"on_existing": "recreate", "memory_mb": 0}))
+		require.ErrorIs(t, err, ErrInvalidMemoryMB)
+		assert.Contains(t, host.vms, diskVM)
+	})
+	t.Run("no time left", func(t *testing.T) {
+		host, m := start(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, m.Set(ctx, "vm:"+diskVM, c.config(recreate)), context.Canceled)
+		assert.Contains(t, host.vms, diskVM)
+	})
+	t.Run("time runs out after the check", func(t *testing.T) {
+		host, m := start(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		paths := 3 // disk, temporary file, seed disk
+		host.before[psStatDiskFile] = func() {
+			if paths--; paths == 0 {
+				cancel()
+			}
+		}
+		require.ErrorIs(t, m.Set(ctx, "vm:"+diskVM, c.config(recreate)), context.Canceled)
+		require.Zero(t, paths)
+		assert.Contains(t, host.vms, diskVM)
+	})
+	t.Run("Remove-VM fails", func(t *testing.T) {
+		host, m := start(t)
+		host.failEarly[psRemoveVM] = errors.New("step failed")
+		require.ErrorContains(t, setDiskVM(m, c.config(recreate)), "step failed")
+		assert.Contains(t, host.vms, diskVM)
+		assert.Empty(t, diskRecord(t, m, diskVM).Rebuild)
+	})
+	t.Run("Remove-VM fails and the host gives no answer", func(t *testing.T) {
+		host, m := start(t)
+		host.failEarly[psRemoveVM] = errors.New("step failed")
+		host.before[psRemoveVM] = func() { host.failEarly[psGetVM] = errors.New("no answer") }
+		require.ErrorContains(t, setDiskVM(m, c.config(recreate)), "step failed")
+		assert.Equal(t, rebuildBegun, diskRecord(t, m, diskVM).Rebuild, "the VM can still be there")
+	})
+	t.Run("Remove-VM fails and has removed it", func(t *testing.T) {
+		host, m := start(t)
+		host.fail[psRemoveVM] = errors.New("step failed")
+		require.ErrorContains(t, setDiskVM(m, c.config(recreate)), "step failed")
+		require.Empty(t, host.vms)
+		delete(host.fail, psRemoveVM)
+		require.NoError(t, setDiskVM(m, c.config(recreate)), "the next cycle goes on")
+	})
+	t.Run("the volume is not there", func(t *testing.T) {
+		host, m := start(t)
+		host.offline = `C:\VMs`
+		require.ErrorContains(t, setDiskVM(m, c.config(recreate)), "not available")
+		assert.Contains(t, host.vms, diskVM)
+		host.offline = ""
+		require.NoError(t, setDiskVM(m, c.config(recreate)))
+	})
+	t.Run("steward stopped before Remove-VM, VM renamed by hand", func(t *testing.T) {
+		host, m := start(t)
+		rec := diskRecord(t, m, diskVM)
+		rec.Rebuild = rebuildBegun
+		require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+		delete(host.vms, diskVM)
+		requireRefused(t, setDiskVM(m, c.config(recreate)), diskPath)
+		assert.Equal(t, "guest data", host.content(diskPath))
+	})
+	t.Run("steward stopped before Remove-VM, then never", func(t *testing.T) {
+		host, m := start(t)
+		rec := diskRecord(t, m, diskVM)
+		rec.Rebuild = rebuildBegun
+		require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+		require.NoError(t, setDiskVM(m, c.config(nil)))
+		assert.Empty(t, diskRecord(t, m, diskVM).Rebuild)
+		delete(host.vms, diskVM)
+		requireRefused(t, setDiskVM(m, c.config(recreate)), diskPath)
+	})
+}
+
+// TestRecreate_RemovesItsOwnLeftovers: a seed disk or temporary file that could not
+// be removed when it was done with stays claimed.
+func TestRecreate_RemovesItsOwnLeftovers(t *testing.T) {
+	c := diskCases()[0]
+	recreate := c.config(map[string]interface{}{"on_existing": "recreate"})
+	t.Run("seed in use at finalize", func(t *testing.T) {
+		host := newDiskHost()
+		m := diskModule(t, host)
+		require.NoError(t, setDiskVM(m, c.config(nil)))
+		host.files[strings.ToLower(diskSeed)].locked = true
+		rec := diskRecord(t, m, diskVM)
+		rec.StartedAt = time.Now().Add(-time.Hour)
+		require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+		require.NoError(t, setDiskVM(m, c.config(nil)))
+		require.Equal(t, ProvisionStateFinalizing, diskRecord(t, m, diskVM).State)
+		require.NotEmpty(t, host.content(diskSeed))
+		host.files[strings.ToLower(diskSeed)].locked = false
+		require.NoError(t, setDiskVM(m, recreate))
+	})
+	t.Run("temporary file in use", func(t *testing.T) {
+		host := newDiskHost()
+		m := diskModule(t, host)
+		host.failEarly[psRemoveDiskFile] = errors.New("the file is in use")
+		require.NoError(t, setDiskVM(m, c.config(nil)), "the VM is made all the same")
+		require.NotEmpty(t, host.content(diskTemp))
+		delete(host.failEarly, psRemoveDiskFile)
+		require.NoError(t, setDiskVM(m, recreate))
+		assert.Empty(t, host.content(diskTemp))
+	})
+}
+
+// TestDiskFile_Fits: a claim without a stamp is only for a file that was created and
+// last written while the make can have run. The clock of the file system can be a
+// little behind.
+func TestDiskFile_Fits(t *testing.T) {
+	since := time.Now()
+	ticks := func(d time.Duration) int { return 621355968000000000 + int(since.Add(d).UnixNano()/100) }
+	file := func(created, written time.Duration) diskFileState {
+		return diskFileState{exists: true, created: fmt.Sprint(ticks(created)), content: fmt.Sprintf("%d/5", ticks(written))}
+	}
+	const day = 24 * time.Hour
+	claim := DiskFile{Path: diskPath, Since: since, Freed: file(-day, 0).created}
+	for _, tc := range []struct {
+		name             string
+		created, written time.Duration
+		want             bool
+	}{
+		{"made by the attempt", time.Second, time.Minute, true},
+		{"clock behind", -5 * time.Second, -5 * time.Second, true},
+		{"from before the make", -time.Minute, time.Second, false},
+		{"not written since", -day, -day, false},
+		{"creation time of the removed file", -day, time.Second, true},
+		{"conversion went on after the call", time.Second, 5 * time.Minute, true},
+		{"written long after", time.Second, time.Hour, false},
+		{"created after the call", 5 * time.Minute, 5 * time.Minute, false},
+		{"created long after", time.Hour, time.Hour, false},
+		{"moved in, last write in time", time.Hour, time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, claim.fits(file(tc.created, tc.written)))
+		})
+	}
+	assert.False(t, claim.fits(diskFileState{exists: true, created: "?", content: "?"}))
+
+	stamped := claim
+	stamped.Stamp = file(0, 0).stamp()
+	assert.True(t, stamped.fits(file(0, 0)))
+	assert.False(t, stamped.fits(file(0, time.Second)), "the stamp of a disk holds its last write")
+}
+
+// TestHalfMadeDisk_FailedStepMadeTheVM: New-VM can report a failure and have made
+// the VM. Then a VM on this host can have the disk, and another host keeps off it.
+func TestHalfMadeDisk_FailedStepMadeTheVM(t *testing.T) {
+	c := diskCases()[0]
+	for _, made := range []bool{true, false} {
+		t.Run(fmt.Sprintf("VM made=%v", made), func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.fail[psCreateVMFromDisk] = errors.New("step failed")
+			if made {
+				host.before[psCreateVMFromDisk] = func() { host.vms[diskVM] = &hostVM{disks: []string{diskPath}, state: "Off"} }
+			}
+			require.ErrorContains(t, setDiskVM(m, c.config(nil)), "step failed")
+			rec := diskRecord(t, m, diskVM)
+			require.Len(t, rec.Made, 1)
+			assert.Equal(t, made, rec.Made[0].Attached)
+		})
+	}
+}
+
+// TestSeed_OfAnEarlierBuild: a record of an earlier build claims no seed disk. Its
+// old seed stops the retry until it has the age at which the sweep removes it.
+func TestSeed_OfAnEarlierBuild(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	host.fail[psAttachSeedDisk] = errors.New("step failed")
+	require.Error(t, setDiskVM(m, c.config(nil)))
+	delete(host.fail, psAttachSeedDisk)
+	rec := diskRecord(t, m, diskVM)
+	rec.Disk, rec.Node, rec.Made = "", "", nil
+	require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+	requireRefused(t, setDiskVM(m, c.config(nil)), diskSeed)
+
+	rec.UpdatedAt = time.Now().Add(-seedMediaTTL - time.Minute)
+	require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+	require.NoError(t, setDiskVM(m, c.config(nil)))
+	assert.Equal(t, "Running", host.vms[diskVM].state)
+}
+
+// TestSeed_SweptAfterACutOffCreate: no VM is known, so the record tells the sweep
+// where the seed disk is.
+func TestSeed_SweptAfterACutOffCreate(t *testing.T) {
+	host := newDiskHost()
+	m := diskModule(t, host)
+	host.put(diskSeed, "seed")
+	rec := &ProvisionRecord{
+		VMName: diskVM, State: ProvisionStateAbsent, Disk: diskPath,
+		Made: []DiskFile{claimOn(host, diskSeed)}, UpdatedAt: time.Now().Add(-seedMediaTTL - time.Minute),
+	}
+	require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+	m.sweepStaleSeedMedia(context.Background())
+	assert.Empty(t, host.content(diskSeed))
+}
+
+// TestRecreate_StoppedOnAnotherHost: the host that removed the VM goes on with the
+// rebuild. Another one that runs the cluster role then leaves the disk alone.
+func TestRecreate_StoppedOnAnotherHost(t *testing.T) {
+	ctx := context.Background()
+	for node, allowed := range map[string]bool{"node-a": true, "node-b": false} {
+		t.Run(node, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			m.nodeHostname, m.seedDir = node, `C:\cfgms\seed`
+			m.csvProvisionStore = NewMemProvisionStore()
+			cfg := haCSVSourceVM()
+			cfg.Source.OnExisting = "recreate"
+			host.put(csvVHDPath, "guest data")
+			require.NoError(t, m.storeFor(cfg).SetProvision(ctx, &ProvisionRecord{
+				VMName: "ha-vm", State: ProvisionStateReady, Disk: csvVHDPath, Node: "node-a", Rebuild: claimOn(host, csvVHDPath).Stamp,
+			}))
+			plan, err := m.planDiskFiles(ctx, cfg, "ha-vm", nil)
+			if !allowed {
+				requireRefused(t, err, csvVHDPath)
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, plan.remove, 1)
+		})
+	}
+}
+
+// TestDiskNode_FollowsTheVM: a VM that came from another host is this host's now,
+// so its disk is protected here when the VM is gone.
+func TestDiskNode_FollowsTheVM(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	m.nodeHostname = "node-b"
+	require.NoError(t, setDiskVM(m, c.config(nil)))
+	rec := diskRecord(t, m, diskVM)
+	rec.Node = "node-a"
+	require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+	require.NoError(t, setDiskVM(m, c.config(nil)))
+	assert.Equal(t, "node-b", diskRecord(t, m, diskVM).Node)
+	delete(host.vms, diskVM)
+	requireRefused(t, setDiskVM(m, c.config(nil)), diskPath)
+}
+
+// TestDiskName_FollowsRenameAndMove: after old_name and after a storage move the
+// record names the files where they are, so a later recreate still replaces them.
+func TestDiskName_FollowsRenameAndMove(t *testing.T) {
+	const moved, movedSeed = `D:\VMs\web-01.vhdx`, `D:\VMs\cfgms-seed-web-01.vhdx`
+	for _, c := range diskCases() {
+		t.Run(c.name+" rename", func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+			renamed := c.config(map[string]interface{}{"name": "web-02", "old_name": diskVM})
+			require.NoError(t, m.Set(context.Background(), "vm:web-02", renamed))
+			assert.Equal(t, diskPath, diskRecord(t, m, "web-02").Disk)
+
+			recreate := c.config(map[string]interface{}{"name": "web-02", "on_existing": "recreate"})
+			require.NoError(t, m.Set(context.Background(), "vm:web-02", recreate))
+		})
+		for _, seenByConverge := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s move seen=%v", c.name, seenByConverge), func(t *testing.T) {
+				host := newDiskHost()
+				m := diskModule(t, host)
+				require.NoError(t, setDiskVM(m, c.config(nil)))
+				to := map[string]interface{}{"vhd_path": moved}
+				require.NoError(t, setDiskVM(m, c.config(to)))
+				require.Equal(t, "guest data", host.content(moved))
+				if seenByConverge {
+					require.NoError(t, setDiskVM(m, c.config(to)))
+					rec := diskRecord(t, m, diskVM)
+					assert.Equal(t, moved, rec.Disk)
+					assert.Equal(t, c.isSeed, claims(rec, movedSeed))
+				}
+				// Somebody uses the old place for another file.
+				host.put(diskPath, "kept data")
+				to["on_existing"] = "recreate"
+				require.NoError(t, setDiskVM(m, c.config(to)))
+				assert.Equal(t, moved, diskRecord(t, m, diskVM).Disk)
+				assert.Equal(t, "kept data", host.content(diskPath))
+			})
+		}
+	}
+}
+
+// TestFollowStorageMove_SeedOfSomebodyElse: a file at the destination that is older
+// than the move, or that is there beside the claimed file, is not the moved seed. A
+// host that does not answer stops the update, so the next cycle does it.
+func TestFollowStorageMove_SeedOfSomebodyElse(t *testing.T) {
+	const movedSeed = `D:\VMs\cfgms-seed-web-01.vhdx`
+	host := newDiskHost()
+	m := diskModule(t, host)
+	host.put(movedSeed, "kept data")
+	claim := DiskFile{Path: diskSeed, Stamp: "1"}
+	move := &MoveRecord{VMName: diskVM, DestDir: `D:\VMs`, StartedAt: time.Now().Add(time.Hour)}
+	got, err := m.movedClaims(context.Background(), []DiskFile{claim}, move)
+	require.NoError(t, err)
+	assert.Equal(t, []DiskFile{claim}, got)
+
+	// A move inside one volume can keep the creation time.
+	kept := claimOn(host, movedSeed)
+	kept.Path = diskSeed
+	got, err = m.movedClaims(context.Background(), []DiskFile{kept}, move)
+	require.NoError(t, err)
+	assert.Equal(t, []DiskFile{{Path: movedSeed, Stamp: kept.Stamp}}, got)
+
+	move.StartedAt = time.Now()
+	host.put(diskSeed, "seed")
+	got, err = m.movedClaims(context.Background(), []DiskFile{claim}, move)
+	require.NoError(t, err)
+	assert.Equal(t, []DiskFile{claim}, got)
+
+	host.failEarly[psStatDiskFile] = errors.New("no answer")
+	_, err = m.movedClaims(context.Background(), []DiskFile{claim}, move)
+	require.ErrorContains(t, err, "no answer")
+}
+
+// TestFollowStorageMove_EndsTheClaimOnTheDisk: while the record of an ha_role VM was
+// at the old place, a converge cycle could start the VM without ending the claim.
+func TestFollowStorageMove_EndsTheClaimOnTheDisk(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	host.fail[psAttachSeedDisk] = errors.New("step failed")
+	require.Error(t, setDiskVM(m, c.config(nil)))
+	require.True(t, claims(diskRecord(t, m, diskVM), diskPath))
+	host.moveVM(diskVM, `D:\VMs`)
+	moved := c.config(map[string]interface{}{"vhd_path": `D:\VMs\web-01.vhdx`, "state": "stopped"})
+	require.NoError(t, m.moveStore().SetMove(context.Background(), &MoveRecord{
+		VMName: diskVM, State: MoveStateMoving, DestDir: `D:\VMs`, StartedAt: time.Now(), SourceDisk: diskPath,
+	}))
+	desired := &VMConfig{Name: diskVM, VHDPath: `D:\VMs\web-01.vhdx`}
+	require.NoError(t, m.followPendingStorageMove(context.Background(), diskVM, desired, desired))
+	rec := diskRecord(t, m, diskVM)
+	assert.Equal(t, desired.VHDPath, rec.Disk)
+	assert.False(t, claims(rec, desired.VHDPath))
+	assert.False(t, claims(rec, diskPath))
+
+	delete(host.vms, diskVM)
+	requireRefused(t, setDiskVM(m, moved), desired.VHDPath)
+}
+
+// TestFollowStorageMove_RecordBesideTheDisk: an ha_role VM on a CSV keeps its
+// record next to the disk, so after a move the record is at the new place only.
+func TestFollowStorageMove_RecordBesideTheDisk(t *testing.T) {
+	ctx := context.Background()
+	m := diskModule(t, newDiskHost())
+	old, desired := haCSVSourceVM(), haCSVSourceVM()
+	desired.VHDPath = `C:\VMs\` + windowsFileName(csvVHDPath) // off the CSV: the host-local store
+	m.csvProvisionStore = NewMemProvisionStore()
+	require.NoError(t, m.storeFor(old).SetProvision(ctx, &ProvisionRecord{
+		VMName: "ha-vm", State: ProvisionStateReady, Disk: old.VHDPath,
+	}))
+
+	require.NoError(t, m.followStorageMove(ctx, "ha-vm", desired, desired,
+		&MoveRecord{VMName: "ha-vm", DestDir: `C:\VMs`, SourceDisk: old.VHDPath}))
+
+	assert.Equal(t, desired.VHDPath, diskRecord(t, m, "ha-vm").Disk)
+	_, err := m.csvProvisionStore.GetProvision(ctx, "ha-vm")
+	assert.ErrorIs(t, err, ErrProvisionNotFound)
+
+	assert.True(t, sameProvisionStore(newCSVProvisionStore(`C:\ClusterStorage\A`), newCSVProvisionStore(`c:\clusterstorage\a`)))
+	assert.False(t, sameProvisionStore(newCSVProvisionStore(`C:\ClusterStorage\A`), newCSVProvisionStore(`C:\ClusterStorage\B`)))
+}
+
+// TestRename_RecordBesideTheDisk: the record of an ha_role VM is looked up next to
+// the disk as it is, also when the same declaration names another vhd_path.
+func TestRename_RecordBesideTheDisk(t *testing.T) {
+	ctx := context.Background()
+	host := newDiskHost()
+	m := diskModule(t, host)
+	m.csvProvisionStore = NewMemProvisionStore()
+	old, desired := haCSVSourceVM(), haCSVSourceVM()
+	host.vms["ha-vm"] = &hostVM{disks: []string{old.VHDPath}, state: "Off"}
+	require.NoError(t, m.storeFor(old).SetProvision(ctx, &ProvisionRecord{
+		VMName: "ha-vm", State: ProvisionStateReady, Disk: old.VHDPath,
+	}))
+	desired.Name, desired.OldName, desired.VHDPath = "ha-vm-2", "ha-vm", diskPath
+
+	renamed, err := m.renameFromOldName(ctx, desired, "ha-vm-2")
+	require.NoError(t, err)
+	require.True(t, renamed)
+	rec, err := m.csvProvisionStore.GetProvision(ctx, "ha-vm-2")
+	require.NoError(t, err)
+	assert.Equal(t, old.VHDPath, rec.Disk)
+}
+
+// TestSeed_OfAStartedVM: the seed disk holds no data of the guest, so a later
+// create may replace it as long as it is the file that the record claims.
+func TestSeed_OfAStartedVM(t *testing.T) {
+	c := diskCases()[0]
+	started := func(t *testing.T) (*diskHost, *hypervModule) {
+		host := newDiskHost()
+		m := diskModule(t, host)
+		require.NoError(t, setDiskVM(m, c.config(nil)))
+		require.Equal(t, "seed", host.content(diskSeed))
+		return host, m
+	}
+	t.Run("create after the VM is gone", func(t *testing.T) {
+		host, m := started(t)
+		rec := diskRecord(t, m, diskVM)
+		rec.State = ProvisionStateReady
+		require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+		delete(host.vms, diskVM)
+		host.removeFile(diskPath)
+		require.NoError(t, setDiskVM(m, c.config(nil)))
+	})
+	t.Run("another file after finalize", func(t *testing.T) {
+		host, m := started(t)
+		rec := diskRecord(t, m, diskVM)
+		rec.StartedAt = time.Now().Add(-time.Hour)
+		require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+		require.NoError(t, setDiskVM(m, c.config(nil)))
+		require.Equal(t, ProvisionStateFinalizing, diskRecord(t, m, diskVM).State)
+		require.Empty(t, host.content(diskSeed))
+		host.put(diskSeed, "kept data")
+		err := setDiskVM(m, c.config(map[string]interface{}{"on_existing": "recreate"}))
+		require.ErrorIs(t, err, ErrDiskFileExists)
+		assert.Equal(t, "kept data", host.content(diskSeed))
+		assert.Contains(t, host.vms, diskVM)
+	})
+}
+
+// TestSeedMediaExpired: a create that was cut off can have left a seed disk with a
+// join token.
+func TestSeedMediaExpired(t *testing.T) {
+	old, seed := time.Now().Add(-seedMediaTTL), []DiskFile{{Path: diskSeed}}
+	assert.True(t, seedMediaExpired(&ProvisionRecord{State: ProvisionStateAbsent, UpdatedAt: old, Made: seed}))
+	assert.True(t, seedMediaExpired(&ProvisionRecord{State: ProvisionStateFailed, UpdatedAt: old}))
+	assert.False(t, seedMediaExpired(&ProvisionRecord{State: ProvisionStateAbsent, UpdatedAt: old}))
+	assert.False(t, seedMediaExpired(&ProvisionRecord{State: ProvisionStateAbsent, UpdatedAt: time.Now(), Made: seed}))
+}
+
+// TestStartedDisk_ConvergeStartsAnUnfinishedVM: a steward stop during the seed
+// phase leaves a record at creating, and the next cycle starts the VM.
+func TestStartedDisk_ConvergeStartsAnUnfinishedVM(t *testing.T) {
+	c := diskCases()[1]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	host.vms[diskVM] = &hostVM{disks: []string{diskPath}, state: "Off"}
+	require.NoError(t, m.provisionStore.SetProvision(context.Background(), &ProvisionRecord{
+		VMName: diskVM, State: ProvisionStateCreating, Disk: diskPath, Made: []DiskFile{{Path: diskPath}},
+	}))
+	require.NoError(t, setDiskVM(m, c.config(nil)))
+	require.Equal(t, "Running", host.vms[diskVM].state)
+	assert.False(t, claims(diskRecord(t, m, diskVM), diskPath))
+}
+
+// TestHalfMadeDisk_KeepsTheRetryCount: a VM that is gone after a failed seed step
+// is created again, and the attempts before still count.
+func TestHalfMadeDisk_KeepsTheRetryCount(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	host.fail[psMountSeedVHD] = errors.New("step failed")
+	require.Error(t, setDiskVM(m, c.config(nil)))
+	delete(host.vms, diskVM)
+	require.Error(t, setDiskVM(m, c.config(nil)))
+	assert.Equal(t, 2, diskRecord(t, m, diskVM).RetryCount)
+
+	delete(host.fail, psMountSeedVHD)
+	require.NoError(t, setDiskVM(m, c.config(map[string]interface{}{"on_existing": "recreate"})))
+	host.fail[psMountSeedVHD] = errors.New("step failed")
+	require.Error(t, setDiskVM(m, c.config(map[string]interface{}{"on_existing": "recreate"})))
+	assert.Equal(t, 1, diskRecord(t, m, diskVM).RetryCount, "a VM that was started ends the series of tries")
+}
+
+// TestSetVM_SameVMRunsOneAtATime: the monitor and the convergence loop can set one
+// VM at the same time. The second Set must not take the running create for one that
+// has failed.
+func TestSetVM_SameVMRunsOneAtATime(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	errs := make(chan error, 1)
+	host.before[psPrepCloudBootDisk] = func() {
+		delete(host.before, psPrepCloudBootDisk)
+		go func() { errs <- setDiskVM(m, c.config(nil)) }()
+		require.Eventually(t, func() bool {
+			m.setVMLocks.mu.Lock()
+			defer m.setVMLocks.mu.Unlock()
+			return m.setVMLocks.locks[diskVM].refs == 2
+		}, 30*time.Second, time.Millisecond, "the second Set waits for the first")
+	}
+	require.NoError(t, setDiskVM(m, c.config(nil)))
+	require.NoError(t, <-errs)
+	assert.Equal(t, 1, host.count(psPrepCloudBootDisk))
+}
+
+// TestExistingDisk_HostGivesNoAnswer: a check that cannot be read never passes
+// for "no file".
+func TestExistingDisk_HostGivesNoAnswer(t *testing.T) {
+	for _, answer := range []string{"", "{}", "not json"} {
+		transport := &testPSTransport{perCallOutputs: []string{`{"found":false}`, answer}}
+		m := provisionModuleWithTransport(t, transport)
+		require.Error(t, m.Set(context.Background(), "vm:stw-01", rawConfigState{m: cloudInitVMConfigMap(2)}))
+		assert.Len(t, transport.calls, 2, "nothing runs after the check")
+	}
 }
