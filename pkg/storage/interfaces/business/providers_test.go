@@ -1169,8 +1169,9 @@ func forEachAuditStore(t *testing.T, test func(*testing.T, business.AuditStore))
 	t.Run("database", func(t *testing.T) { test(t, newContractDatabaseAuditStoreOrSkip(t)) })
 }
 
-// TestAuditStoreContract_Address writes an address on each write path and reads the same
-// text.
+// TestAuditStoreContract_Address writes the text of an address on each write path and reads
+// the same text, also one that the audit manager does not write: an entry can come from
+// another store.
 func TestAuditStoreContract_Address(t *testing.T) {
 	forEachAuditStore(t, func(t *testing.T, store business.AuditStore) {
 		ctx := context.Background()
@@ -1186,14 +1187,14 @@ func TestAuditStoreContract_Address(t *testing.T) {
 		} {
 			for i, tc := range auditAddresses {
 				entry := contractAuditEntry(fmt.Sprintf("%s-%s-%d", tenant, path, i), "contract_address", "res")
-				entry.TenantID, entry.IPAddress = tenant+"-"+path, tc.address
+				entry.TenantID, entry.IPAddress = tenant+"-"+path, tc.given
 				if path != "chain" {
 					entry.SequenceNumber, entry.Checksum = uint64(i+1), contractChecksum(entry)
 				}
-				require.NoError(t, write(entry), "%s %q", path, tc.address)
+				require.NoError(t, write(entry), "%s %q", path, tc.given)
 				got, err := store.GetAuditEntry(ctx, entry.ID)
 				require.NoError(t, err)
-				assert.Equal(t, tc.address, got.IPAddress, path)
+				assert.Equal(t, tc.given, got.IPAddress, path)
 			}
 		}
 	})

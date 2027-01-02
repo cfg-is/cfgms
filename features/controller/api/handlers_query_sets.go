@@ -34,7 +34,6 @@ import (
 // handlers_rbac.go. queryAskerFor, queryGrant and admitQuestion decide what a caller may
 // ask with them, for POST /api/v1/query, POST /api/v1/query/raw and
 // GET /api/v1/query/kinds (handlers_osquery.go).
-// POST /api/v1/osquery/query does not use them.
 
 const (
 	querySetMaxBody = 64 << 10
@@ -314,7 +313,7 @@ type queryFactKindInfo struct {
 type queryColumnInfo struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
-	// Order is "number" or "version", and absent for a column that greater and less do not take.
+	// Order is "number", "version" or "release", and absent for a column that greater and less do not take.
 	Order osquery.ColumnOrder `json:"order,omitempty"`
 }
 

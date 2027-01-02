@@ -124,7 +124,7 @@ func connectReportOnlyLink(ctx context.Context, certStoreDir string, trustSrc Tr
 		return nil, err
 	}
 
-	tc, err := client.NewTransportClient(&client.TransportConfig{
+	tc, err := newTransportClient(&client.TransportConfig{
 		ReportOnly:            true,
 		ControllerURL:         id.TransportAddress,
 		CACertPEM:             anchorPEM,

@@ -164,7 +164,7 @@ the 50 the header lists. The list has no such field for unread tags. A list with
 
 These routes send them: `GET /api/v1/stewards` with `q` or a filter parameter,
 `POST /api/v1/fleet/resolve`, `POST /api/v1/config/push`, `POST /api/v1/jobs`,
-`POST /api/v1/stewards/upgrade`, `POST /api/v1/runs/command`, `POST /api/v1/osquery/query`,
+`POST /api/v1/stewards/upgrade`, `POST /api/v1/runs/command`,
 `POST /api/v1/query`, `POST /api/v1/query/raw`, `POST /api/v1/operator-payload/sign/begin`,
 `POST /api/v1/operator-payload/library-run/envelope`, `POST /api/v1/rollout` and
 `GET /api/v1/rollout/{rollout_id}` of a rollout in progress. The two rollout routes select by
@@ -183,6 +183,11 @@ What follows from unread DNA when a steward is targeted anyway, for example by i
 - The health counts of a rollout ring, and those of `query_ring_health`, count a steward
   whose ring cannot be read when its latest upgrade to the version failed: as failed, or as
   on-version when it reports that version now. They leave any other such steward out.
+
+What follows from unread tags when a steward is targeted anyway: a library script with a
+parameter whose value depends on the DNA path `tags` is also refused for all devices of the
+step, and nothing is queued, unless the run gives a value for that parameter. See
+[Library script parameters](../modules/script-module.md#library-script-parameters).
 
 ## Endpoints
 
@@ -1434,112 +1439,9 @@ What an action does:
 
 ### Fleet Query
 
-<a id="action-targets"></a>**Targets of an action.** A fleet selector matches stewards of every status. A route that acts on the matched stewards leaves out the `deregistered` and the `revoked` ones, because neither can ever receive the action: they are not authorized, counted, signed, recorded or sent to. This applies to `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/runs/command`, `POST /api/v1/jobs`, `POST /api/v1/osquery/query`, `POST /api/v1/config/push`, `POST /api/v1/stewards/upgrade` and to a script step of a workflow. A steward in any other status, `lost` included, stays a target. A selector that matches only deregistered or revoked stewards, also `id:<steward id>`, gets the answer the route gives for a selector that matches no steward. A script step that names a deregistered or revoked device by ID in its run input `targets`, or in the `devices` of a published or restricted step, is refused whole and queues nothing.
+<a id="action-targets"></a>**Targets of an action.** A fleet selector matches stewards of every status. A route that acts on the matched stewards leaves out the `deregistered` and the `revoked` ones, because neither can ever receive the action: they are not authorized, counted, signed, recorded or sent to. This applies to `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/runs/command`, `POST /api/v1/jobs`, `POST /api/v1/query`, `POST /api/v1/query/raw`, `POST /api/v1/config/push`, `POST /api/v1/stewards/upgrade` and to a script step of a workflow. A steward in any other status, `lost` included, stays a target. A selector that matches only deregistered or revoked stewards, also `id:<steward id>`, gets the answer the route gives for a selector that matches no steward. A script step that names a deregistered or revoked device by ID in its run input `targets`, or in the `devices` of a published or restricted step, is refused whole and queues nothing.
 
 `POST /api/v1/fleet/resolve` is a read: it returns the deregistered and revoked stewards too, each with its `status`. A client that uses it to preview an action leaves them out itself. The response reports the stewards whose unread DNA or tags left them out: see [Stewards a selector could not decide](#undecided-stewards).
-
-#### GET /api/v1/osquery/catalog
-
-Lists the catalog queries a fleet query may run, sorted by `id`, each with its parameter
-schema sorted by name and the platforms it exists for. The query text is never returned.
-
-**Required permission:** `osquery:list-catalog`
-
-Response (excerpt):
-
-```json
-{"data": [{"id": "host_info", "params": [], "platforms": ["darwin", "linux", "windows"]},
-          {"id": "installed_packages", "params": [], "platforms": ["linux"]},
-          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}],
-           "platforms": ["darwin", "linux", "windows"]}],
- "timestamp": "2026-11-22T14:03:05Z"}
-```
-
-A parameter's `type` is `enum`: its value must be one of `allowed_values`.
-
-#### POST /api/v1/osquery/query
-
-Runs one catalog query on every steward the `selector` matches, except a deregistered or
-revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
-responding. A steward has 10 seconds to answer. In a cluster, a steward that is connected to another controller node is asked through that node (this needs [`internal_delivery_listen_addr`](../reference/config-schema.md) on every node).
-One node answers at most 8 live requests at a time, with those of `POST /api/v1/query` and `POST /api/v1/query/raw`; one more of this route gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
-The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
-After dispatch the controller records an audit event with the catalog id and the targeted stewards.
-The response reports the stewards whose unread DNA or tags left them out: see [Stewards a selector could not decide](#undecided-stewards).
-
-**Required permission:** `osquery:execute`  
-**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
-request
-
-**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="osquery:execute"` in the challenge.
-
-Body fields: `catalog_id` (required; an `id` from the catalog), `params` (parameter values,
-validated against the catalog entry's schema) and `selector` (required fleet selector; a
-tenant prefix must lie within the caller's tenant subtree, and without one the caller's own
-subtree is used).
-
-```json
-{"data": {
-  "summary": {"matched": 4, "answered": 1, "partial": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
-  "results": [
-    {"steward_id": "s-1", "rows": [{"hostname": "h"}], "outcome": "answered"},
-    {"steward_id": "s-2", "error": "osquery: steward not connected to osquery stream", "outcome": "not_connected", "last_seen": "2026-11-22T13:40:00Z"},
-    {"steward_id": "s-3", "error": "osquery: not available on the steward: osquery is not installed on this device", "outcome": "failed"},
-    {"steward_id": "s-4", "rows": [{"hostname": "h"}], "reason": "the device cut the answer: row limit of 5000 rows reached", "outcome": "partial"}
-  ]},
- "timestamp": "2026-11-22T14:03:06Z"}
-```
-
-`summary` fields:
-
-| Field | Meaning |
-|-------|---------|
-| `matched` | Number of stewards the selector matched, without the deregistered and revoked ones; equals the number of entries in `results` |
-| `answered` | Number of results with outcome `answered` |
-| `partial` | Number of results with outcome `partial` |
-| `not_connected` | Number of results with outcome `not_connected` |
-| `failed` | Number of results with outcome `failed` |
-| `queried_at` | UTC time the controller dispatched the query |
-
-`answered + partial + not_connected + failed == matched` always holds. A selector that matches no
-steward returns 200 with all counts `0`, `queried_at` set, and `results` an empty array.
-
-Result fields (one entry per matched steward):
-
-| Field | Meaning |
-|-------|---------|
-| `steward_id` | The steward |
-| `rows` | Result rows, each a map of column name to value; omitted when there are none |
-| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` and `partial` |
-| `reason` | Why the rows of a `partial` result are not complete; omitted on every other result |
-| `outcome` | Always present: `answered`, `partial`, `not_connected` or `failed` |
-| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on every other result |
-
-`outcome` values:
-
-| Value | Set when |
-|-------|----------|
-| `answered` | The steward returned the whole result; `rows` may be empty |
-| `partial` | The steward returned an answer, but not all rows. `reason` says why: the device cut it at its row limit (5000) or size limit (4 MiB), or the controller cut it at the limit for one device (8 MiB) or for all devices of the whole question (32 MiB). `rows` is absent when no row fitted |
-| `not_connected` | No open query stream of the steward was found, on the controller node that served the request or, in a cluster, on the node the routing table names for it. Nothing was sent to the steward. `error` is set. `last_seen` is the time of its last heartbeat in the fleet record; it is absent when the steward has never checked in |
-| `failed` | Any other end. The controller sent no query: the steward is locked down, its operating system is not known yet, or the catalog query does not exist for its platform. Or, in a cluster, the node that holds the connection of the steward could not be asked, or its query check or lockdown check refused the query. Or the steward gave no rows: it refused the query, was busy, has no osquery that it may run, stopped the query, sent an answer in a wrong form, or did not answer in time. `error` has the text |
-
-| Status | Code | Meaning |
-|--------|------|---------|
-| 400 | `INVALID_JSON` | Body is not valid JSON |
-| 400 | `MISSING_CATALOG_ID` | `catalog_id` is empty |
-| 400 | `INVALID_CATALOG_ID` | `catalog_id` is not in the catalog |
-| 400 | `INVALID_PARAMS` | `params` do not match the catalog entry's schema |
-| 400 | `MISSING_SELECTOR` | `selector` is empty |
-| 400 | `INVALID_SELECTOR` | `selector` does not parse, for example because it gives [a term that takes one value](../administration/cli-selectors.md#grammar) more than once |
-| 401 | `AUTHENTICATION_REQUIRED` | No authenticated acting principal |
-| 401 | | Below strong assurance or missing presence token (step-up challenge), or tenant-crossing challenge |
-| 403 | `CROSS_TENANT` | The selector's tenant path names a tenant outside the caller's subtree, or does not resolve |
-| 404 | `STEWARD_NOT_FOUND` | A matched steward is in a tenant the caller may not act on, or has no tenant |
-| 500 | `INTERNAL_ERROR` | The fleet selector could not be resolved |
-| 503 | `LIVE_QUERY_BUSY` | This node already answers 8 live queries; no steward was asked. Try again in a few seconds |
-| 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node, or the tenant hierarchy could not be read for the selector's tenant path |
 
 ### Questions about the fleet
 
@@ -1574,8 +1476,8 @@ name there in a raw query.
  "timestamp": "2026-12-30T14:03:05Z"}
 ```
 
-`platforms` of a kind is present for a live and a mixed kind. `order` of a column is `number` or
-`version`, and is absent for a column of texts, which the operators `greater` and `less` do not take.
+`platforms` of a kind is present for a live and a mixed kind. `order` of a column is `number`,
+`version` or `release`, and is absent for a column of texts, which the operators `greater` and `less` do not take.
 
 | Kind | Source | Linux and macOS | Windows |
 |------|--------|-----------------|---------|
@@ -1613,7 +1515,7 @@ request
 |-------|---------|
 | `kind` | Name of the fact kind |
 | `filters` | At most 8; a row must pass all of them. A value has at most 256 bytes and no control character |
-| `selector` | Fleet selector, scoped to tenants as for `POST /api/v1/osquery/query` |
+| `selector` | [Fleet selector](../administration/cli-selectors.md#grammar). A tenant prefix must lie within the caller's tenant subtree, and without one the caller's own subtree is used |
 | `devices` | Steward ids, at most 10000. Give either `selector` or `devices` |
 
 The body has at most 1 MiB and no other field. Deregistered and revoked stewards are left out. With `selector`, the response reports the stewards whose unread DNA or tags left them out: see [Stewards a selector could not decide](#undecided-stewards).
@@ -1622,7 +1524,7 @@ The body has at most 1 MiB and no other field. Deregistered and revoked stewards
 |----------|-------------------|
 | `equals`, `not_equals` | The column is, or is not, the value |
 | `contains`, `starts_with` | The column contains, or starts with, the value |
-| `greater`, `less` | The column has the `order` `number` and both are numbers, compared as 64-bit floating point; or the `order` `version` and both are versions, compared part by part |
+| `greater`, `less` | The column has the `order` `number` and both are numbers, compared as 64-bit floating point; or the `order` `version` or `release` and both are versions, compared part by part |
 
 Text operators ignore the case of ASCII letters only, and `%` and `_` stand for themselves. A
 number is an optional minus sign and digits with an optional decimal point between digits. A
@@ -1633,8 +1535,17 @@ A version is whole numbers with one dot between two of them. The numbers are com
 and a number that one version lacks is 0: `1.10` is greater than `1.9`, `159.0.4402.78` is less
 than `160`, and `1.0` is neither greater nor less than `1`. Each number has at most 18 digits.
 
-`greater` and `less` put no other value in an order, for example the version `1:2.30-1ubuntu4`, a
-version with letters or an empty value. Such a row is not in `rows`. When no filter leaves it out, it
+A column with the `order` `release` (`version` and `kernel_version` of the kind `os`) also takes a
+version with more text after its numbers, when the text starts with a space, `-`, `+` or `_`. The
+numbers decide from the left where both have a number and the two differ: `13 (trixie)` is greater than
+`12`, and `6.1.0-18-amd64` is less than `6.6`. Where the numbers of a value with more text end first, or the
+numbers are equal and a value has more text, the order is not known, unless the two texts are the same: `13 (trixie)` is not compared
+with `13` or `13.1`, and `5.14.0-427.el9` is not compared with `5.14.0-503`. A version of Windows that ends in the
+build, such as `10.0.26200`, does not say the update revision of the device: it is not compared with a revision of
+the same build, such as `10.0.26200.6584`.
+
+`greater` and `less` put no other value in an order, for example the package version `1:2.30-1ubuntu4` or
+`2.0rc1`, or an empty value. Such a row is not in `rows`. When no filter leaves it out, it
 counts in `not_compared` of the device, and `summary` has the sum. So a device with no rows and a
 `not_compared` above 0 can have a match. For a `partial` device the number is that of the rows that arrived.
 
@@ -1654,7 +1565,7 @@ Each step refuses before the next one runs.
    device is refused, or when no device matched and the kind is not allowed in the tenant of
    the account. Otherwise the devices of a refused tenant have the outcome `refused`.
 6. 503 `QUERY_BUSY`: for a question that asks devices, and for each raw query, when this node already runs 8 live
-   requests, this route, `POST /api/v1/query/raw` and `POST /api/v1/osquery/query` together;
+   requests, this route and `POST /api/v1/query/raw` together;
    for a question that reads stored facts when it already answers 8 such questions. A question
    over a mixed kind that does both needs both places, and takes both or none. Raw queries hold only [some of the 8](#post-apiv1queryraw).
 7. Devices that are asked: a filter value that the query check refuses is 400
@@ -2622,7 +2533,6 @@ alike may write a raw query; API keys and scripts may not. Every role has one se
 (`query_set_id` in the role create, read, list and update bodies).
 [`POST /api/v1/query`](#questions-about-the-fleet) enforces the fact kinds of the sets, and
 [`POST /api/v1/query/raw`](#post-apiv1queryraw) the tables of the sets that allow raw queries.
-The older `POST /api/v1/osquery/query` does not use the sets.
 A set does not change who holds `osquery:execute`.
 
 | Route | Permission | Assurance |
@@ -2723,7 +2633,7 @@ and in `GET /api/v1/rbac/subjects/{id}/roles`): the number of questions one hold
 role may ask in a minute, 1 to 6000, 60 unless another is chosen.
 [`POST /api/v1/query`](#questions-about-the-fleet) and
 [`POST /api/v1/query/raw`](#post-apiv1queryraw) count the questions together and enforce the
-limit. The older `POST /api/v1/osquery/query` does not count them. The lines of the
+limit. The lines of the
 [alarm](#alarm) on unusual use are multiples of the limit, so they follow a change of it.
 
 **`PUT /api/v1/rbac/roles/{id}/query-limit`** changes the limit of a role and nothing else,
@@ -5146,14 +5056,32 @@ A tenant that was deleted or moved out of the subtree of the trigger's tenant ge
 copy names `trigger_id`, the trigger's tenant (`trigger_tenant`), the `owner`, and `in_scope`:
 `false` when the change took this tenant out of the scope, else `true`. It carries the
 trigger's name as its resource name and the person who acted as its acting user, and lists no
-other tenant. A refused action gets no copy, nor does an update or a claim that lost to a change
-made at the same time. A create is recorded before the trigger is stored:
-when it then cannot be stored or registered, a second `trigger.create` with the result `failure`
-says so, with the same copies. An update or a claim that was stored and then could not be
-recorded gets a `failure` record the same way; the `reason` under the trigger's tenant ends in
-`_not_undone` when the change stays. When the affected tenants cannot be read, a create, an
-update or a claim is refused (`audit_failed`); an enable, a disable, a revocation or a delete is
-made, and is recorded under the trigger's tenant and the affected tenants that could be read.
+other tenant. A denied action gets no copy, nor does an update or a claim that lost to a change
+made at the same time, or a revocation that was not made.
+
+These failures get a record with the result `failure` and a `reason`, with copies under the
+affected tenants:
+
+| Action | `reason` | What it means |
+|---|---|---|
+| create, update, claim | `audit_failed` | The change could not be recorded in full, so it was refused (`503`): it was not made, or it was undone |
+| create | `store_failed` | The trigger store did not confirm the new trigger, for example because its ID is taken. The new trigger was not stored, unless the store wrote it and only the answer was lost |
+| create | `register_failed` | The trigger could not be put into operation and was deleted again |
+| create, update, claim | `register_failed_not_undone`, `audit_failed_not_undone` (not for a create) | The change was stored, could then not be put into operation or recorded, and the store did not confirm the undo: take the change as made and look at the trigger |
+
+A create is recorded before the trigger is stored, so the `failure` can follow a
+`trigger.create` with the result `success`. Each copy of a `failure` names the `reason` too. It has
+`in_scope` only for the two reasons that end in `_not_undone`, and then for the changed scope,
+which is not the current one when the undo applied after all or the trigger was changed again. A
+copy without `in_scope` does not say whether the trigger's scope covers this tenant. The `owner` in
+a `failure` is the one the change asked for, so for a claim the person who tried it.
+
+A create, an update or a claim whose new scope cannot be read is denied before it is made. When
+the affected tenants cannot be read as the change is recorded, for example one that only the scope
+before it covered, it is refused with `audit_failed`, and the `failure` is recorded under the
+trigger's tenant and the affected tenants that could be read. An enable, a disable, a revocation
+or a delete is made all the same, and is recorded under the trigger's tenant and the affected
+tenants that could be read.
 
 The fire record is a read-modify-write of the stored trigger: it re-reads the record and
 writes back only `last_fire` (and, for a stop, `stopped` and the status) in the stored
@@ -6026,7 +5954,7 @@ Read-only view of the Hyper-V cluster topology derived on demand from steward DN
 fragments. **This API is eventually consistent**: it reflects whatever `cluster:<name>`
 DNA fragments each steward last sent. A steward reads them with each convergence run
 (`steward.converge_interval`, default 30 minutes) and sends them at the end of the run when
-they changed. A cluster topology change — a new member node, a role ownership transfer —
+they changed; a change that the module's monitor reports is normally sent within about a minute. A cluster topology change — a new member node, a role ownership transfer —
 can take one convergence interval, plus the run and the reads after it, to appear in these
 endpoints. No safety decision may depend on them. This is acceptable because no safety-critical behavior (no-duplicate-VM
 enforcement, owner-gated lifecycle actions) depends on this registry; those operations gate

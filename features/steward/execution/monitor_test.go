@@ -17,7 +17,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -43,6 +45,7 @@ type monitorTestModule struct {
 	setCalls   int
 	setConfigs []map[string]interface{}
 	setErr     error // when non-nil, Set returns this error instead of succeeding
+	getErr     error // when non-nil, Get returns this error
 
 	// converges, when true, makes Get report "present" (matching desired) after
 	// the first successful Set — a genuinely healthy resource that stops
@@ -73,7 +76,11 @@ func (m *monitorTestModule) Get(_ context.Context, _ string) (modules.ConfigStat
 	if m.converges && m.setOK {
 		state = "present"
 	}
+	err := m.getErr
 	m.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	// Return drifted state (by default) so a targeted reconcile detects drift
 	// and calls Set; a converges-fixture reports "present" once Set has
 	// actually succeeded.
@@ -88,6 +95,13 @@ func (m *monitorTestModule) Set(_ context.Context, _ string, cfg modules.ConfigS
 	m.setOK = err == nil
 	m.mu.Unlock()
 	return err
+}
+
+// SetGetError makes every subsequent Get call return err (nil to clear).
+func (m *monitorTestModule) SetGetError(err error) {
+	m.mu.Lock()
+	m.getErr = err
+	m.mu.Unlock()
 }
 
 // SetSetError makes every subsequent Set call return err (nil to clear).
@@ -1617,4 +1631,183 @@ func TestExecutor_StartMonitors_SkipsResourceWhenMonitorFails(t *testing.T) {
 	e.StopMonitors()
 	assert.Equal(t, 0, bad.CloseCallCount(), "a module whose Monitor() failed was never retained, so it is not closed")
 	assert.Equal(t, 1, good.CloseCallCount(), "the successfully-started monitor must be closed by StopMonitors")
+}
+
+// ─── module state observer ───────────────────────────────────────────────────
+
+// startWatched starts the monitor of one resource "res1" of mod and returns the
+// executor, which calls observer. It must be called inside a synctest bubble.
+func startWatched(t *testing.T, mod *monitorTestModule, observer func()) *execution.Executor {
+	t.Helper()
+	e := newMonitorExecutor(t)
+	execution.ExecutorFactory(e).RegisterModule("testmon", mod)
+	e.SetModuleStateObserver(observer)
+	require.NoError(t, e.StartMonitors(t.Context(), singleResourceCfg("res1", "testmon")))
+	t.Cleanup(e.StopMonitors)
+	return e
+}
+
+// settle lets the debounce window pass and returns when the engine is idle.
+func settle() {
+	time.Sleep(2 * time.Second)
+	synctest.Wait()
+}
+
+func TestExecutor_ModuleStateObserver_RunsAfterEachKindOfChange(t *testing.T) {
+	// No Details: only the targeted reconcile can call the observer.
+	managed := modules.ChangeEvent{ResourceID: "res1", ChangeType: modules.ChangeTypeModified}
+	undeclared := modules.ChangeEvent{
+		ResourceID: "cluster:lab",
+		ChangeType: modules.ChangeTypeModified,
+		Details:    execution.NewConfigState(map[string]interface{}{"owner": "n1"}),
+	}
+	for name, tc := range map[string]struct {
+		setup func(*monitorTestModule)
+		event modules.ChangeEvent
+		sets  int
+	}{
+		"reconcile with a change":    {setup: func(*monitorTestModule) {}, event: managed, sets: 1},
+		"reconcile without a change": {setup: func(m *monitorTestModule) { m.converges, m.setOK = true, true }, event: managed},
+		"reconcile that fails": {
+			setup: func(m *monitorTestModule) { m.SetSetError(errors.New("set failed")) },
+			event: managed, sets: 1,
+		},
+		"event for an undeclared resource": {setup: func(*monitorTestModule) {}, event: undeclared},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mod := newMonitorTestModule()
+				tc.setup(mod)
+				var calls, setsSeen atomic.Int32
+				startWatched(t, mod, func() {
+					setsSeen.Store(int32(mod.SetCallCount()))
+					calls.Add(1)
+				})
+
+				mod.SendChange(tc.event)
+				settle()
+
+				assert.EqualValues(t, 1, calls.Load())
+				assert.Equal(t, tc.sets, mod.SetCallCount())
+				assert.EqualValues(t, tc.sets, setsSeen.Load(), "called after the reconcile")
+			})
+		})
+	}
+}
+
+func TestExecutor_ModuleStateObserver_SlowObserverDoesNotHoldTheEngine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mod := newMonitorTestModule()
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		var calls atomic.Int32
+		e := startWatched(t, mod, func() {
+			calls.Add(1)
+			<-release
+		})
+		defer unblock() // also after a failed check, or the engine never stops
+		report := func(resourceID, owner string) {
+			mod.SendChange(modules.ChangeEvent{
+				ResourceID: resourceID,
+				ChangeType: modules.ChangeTypeModified,
+				Details:    execution.NewConfigState(map[string]interface{}{"owner": owner}),
+			})
+		}
+
+		report("cluster:a", "n1")
+		synctest.Wait()
+		require.EqualValues(t, 1, calls.Load())
+
+		for _, id := range []string{"cluster:b", "cluster:c", "cluster:d"} {
+			report(id, "n2")
+			synctest.Wait()
+			assert.Equal(t, "n2", e.CollectModuleDNAAttributes(t.Context())[id+".owner"], "cached")
+		}
+		for i := range 2 {
+			report("res1", "n3")
+			settle()
+			assert.Equal(t, i+1, mod.SetCallCount(), "reconciled")
+		}
+		require.EqualValues(t, 1, calls.Load())
+
+		unblock()
+		settle()
+		assert.EqualValues(t, 2, calls.Load(), "one more call for all that came meanwhile")
+	})
+}
+
+func TestExecutor_StateAfterAReconcileReplacesTheEventDetails(t *testing.T) {
+	drift := func(mod *monitorTestModule, state string) {
+		mod.SendChange(modules.ChangeEvent{
+			ResourceID: "res1",
+			ChangeType: modules.ChangeTypeModified,
+			Details:    execution.NewConfigState(map[string]interface{}{"state": state, "seen_by": "event"}),
+		})
+	}
+	for name, tc := range map[string]struct {
+		converges bool   // the reconcile changes the resource
+		want      string // the state reported after it
+	}{
+		"reconcile with a change":    {converges: true, want: "present"},
+		"reconcile without a change": {converges: false, want: "stopped"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mod := newMonitorTestModule()
+				mod.converges, mod.setOK = true, !tc.converges
+				e := startWatched(t, mod, func() {})
+
+				drift(mod, "stopped")
+				settle()
+
+				attrs := e.CollectModuleDNAAttributes(t.Context())
+				assert.Equal(t, tc.want, attrs["res1.state"])
+				assert.Equal(t, "event", attrs["res1.seen_by"], "only the event has this field")
+				fragments := e.CollectModuleFragments(t.Context())
+				require.Len(t, fragments, 1)
+				want, err := sdna.NewFragment("res1", "testmon", sdna.MapState{"state": tc.want, "seen_by": "event"})
+				require.NoError(t, err)
+				assert.Equal(t, want.GetFragmentHash(), fragments[0].GetFragmentHash())
+
+				drift(mod, "paused")
+				synctest.Wait()
+				assert.Equal(t, "paused", e.CollectModuleDNAAttributes(t.Context())["res1.state"], "a later event shows at once")
+			})
+		})
+	}
+}
+
+func TestExecutor_ScheduledPassReplacesTheEventDetails(t *testing.T) {
+	report := func(mod *monitorTestModule) {
+		mod.SendChange(modules.ChangeEvent{
+			ResourceID: "res1",
+			ChangeType: modules.ChangeTypeModified,
+			Details:    execution.NewConfigState(map[string]interface{}{"state": "stopped", "seen_by": "event"}),
+		})
+		settle()
+	}
+	for name, tc := range map[string]struct {
+		setup func(*monitorTestModule)
+		want  string // the state reported after the pass
+	}{
+		"pass that finds no drift": {setup: func(m *monitorTestModule) { m.converges, m.setOK = true, true }, want: "present"},
+		"pass whose change fails":  {setup: func(m *monitorTestModule) { m.SetSetError(errors.New("set failed")) }, want: "drifted"},
+		"pass that reads nothing":  {setup: func(m *monitorTestModule) { m.SetGetError(errors.New("get failed")) }, want: "stopped"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mod := newMonitorTestModule()
+				tc.setup(mod)
+				e := startWatched(t, mod, func() {})
+				state := func() map[string]string { return e.CollectModuleDNAAttributes(t.Context()) }
+				report(mod)
+				require.Equal(t, "stopped", state()["res1.state"], "the targeted reconcile changed nothing")
+
+				e.ExecuteConfiguration(t.Context(), stewardconfig.StewardConfig{Resources: singleResourceCfg("res1", "testmon")})
+
+				assert.Equal(t, tc.want, state()["res1.state"])
+				assert.Equal(t, "event", state()["res1.seen_by"], "only the event has this field")
+			})
+		})
+	}
 }
