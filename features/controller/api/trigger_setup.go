@@ -524,7 +524,9 @@ type setupAuditCopy struct {
 // those the trigger's scope covers, and those only the scope it replaced covered. With an
 // error it returns the ones that could be read.
 func (a *triggerSetupAuditor) affectedTenants(ctx context.Context, ev trigger.SetupAuditEvent) ([]setupAuditCopy, error) {
-	covered, err := a.coveredTenants(ctx, ev.Trigger)
+	ctx, cancel := auditReadContext(ctx)
+	defer cancel()
+	covered, err := a.s.coveredTenants(ctx, ev.Trigger)
 	copies := make([]setupAuditCopy, 0, len(covered))
 	for _, id := range covered {
 		copies = append(copies, setupAuditCopy{tenantID: id, inScope: true})
@@ -534,7 +536,7 @@ func (a *triggerSetupAuditor) affectedTenants(ctx context.Context, ev trigger.Se
 	if ev.Previous == nil || bothClients {
 		return copies, err
 	}
-	before, beforeErr := a.coveredTenants(ctx, ev.Previous)
+	before, beforeErr := a.s.coveredTenants(ctx, ev.Previous)
 	for _, id := range before {
 		if !slices.Contains(covered, id) {
 			copies = append(copies, setupAuditCopy{tenantID: id})
@@ -543,31 +545,57 @@ func (a *triggerSetupAuditor) affectedTenants(ctx context.Context, ev trigger.Se
 	return copies, errors.Join(err, beforeErr)
 }
 
+// auditReadTimeout bounds auditReadContext.
+const auditReadTimeout = 10 * time.Second
+
+// auditReadContext is the context the tenants an audited action affects are read with. It
+// holds nothing of the caller: a run that acts through the relay is locked to its own
+// tenant (ctxkeys.WithExactTenantLock) and would find none of the others. It ends after
+// auditReadTimeout, or after half the time ctx has left, so a slow read leaves time to
+// write the records.
+func auditReadContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	limit := auditReadTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline)/2)
+	}
+	return context.WithTimeout(context.Background(), limit)
+}
+
 // coveredTenants is the tenants t's scope covers now, without t's own tenant: the direct
 // children for clients, the listed ones for tenants. A suspended tenant is covered, since
 // the trigger runs there once it is active again. A listed tenant that is gone or has left
 // the subtree of t's tenant is not, as at a fire. A scope mode this release does not know
-// covers none. With an error it returns the ones that could be read.
-func (a *triggerSetupAuditor) coveredTenants(ctx context.Context, t *trigger.Trigger) ([]string, error) {
+// covers none, and a trigger of the root tenant covers only its own tenant. With an error
+// it returns the ones that could be read.
+func (s *Server) coveredTenants(ctx context.Context, t *trigger.Trigger) ([]string, error) {
+	if t.EffectiveScopeMode() == trigger.ScopeModeOwn || t.TenantID == s.rootTenantID(ctx) {
+		return nil, nil
+	}
 	if t.EffectiveScopeMode() == trigger.ScopeModeClients {
-		active, inactive, err := a.s.directChildren(ctx, t.TenantID)
+		active, inactive, err := s.directChildren(ctx, t.TenantID)
 		return append(active, inactive...), err
 	}
-	var covered []string
+	return s.othersInSubtree(ctx, t.TenantID, t.ScopeTenants())
+}
+
+// othersInSubtree is the tenants of ids that lie below tenantID now, without tenantID
+// itself. With an error it returns the ones that could be read.
+func (s *Server) othersInSubtree(ctx context.Context, tenantID string, ids []string) ([]string, error) {
+	var inSubtree []string
 	var errs error
-	for _, id := range t.ScopeTenants() {
-		if id == t.TenantID {
+	for _, id := range ids {
+		if id == tenantID {
 			continue
 		}
-		inside, err := a.s.tenantSubtreeContainsErr(ctx, t.TenantID, id)
+		inside, err := s.tenantSubtreeContainsErr(ctx, tenantID, id)
 		if err != nil && !errors.Is(err, tenant.ErrTenantNotFound) {
 			errs = errors.Join(errs, err)
 		}
 		if inside {
-			covered = append(covered, id)
+			inSubtree = append(inSubtree, id)
 		}
 	}
-	return covered, errs
+	return inSubtree, errs
 }
 
 // setupAuditResult is the audit result of a set-up event's result: success, failure (an
