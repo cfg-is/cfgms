@@ -77,26 +77,30 @@ func (s *Server) verifyOperatorActionEnvelope(ctx context.Context, stewardID str
 // window (maxTTL) its envelope kind may carry. The admission window, targets rule and
 // credential handling are those documented on verifyOperatorActionEnvelope.
 func (s *Server) verifyOperatorEnvelope(ctx context.Context, stewardID string, content []byte, shell string, maxTTL time.Duration, targets []string, nonce string, expiresAt time.Time, proof OperatorProof) (string, error) {
-	if (proof.X509 == nil) == (proof.WebAuthn == nil) {
-		return "", fmt.Errorf("operator proof must carry exactly one credential type")
-	}
-	now := time.Now()
-	if !expiresAt.After(now) {
-		return "", fmt.Errorf("operator envelope has expired")
-	}
-	if expiresAt.After(now.Add(maxTTL)) {
-		return "", fmt.Errorf("operator envelope expiry exceeds the %s maximum", maxTTL)
-	}
 	if stewardID == "" || len(targets) != 1 || targets[0] != stewardID {
 		return "", fmt.Errorf("operator envelope targets must be exactly the addressed steward")
 	}
-
-	envelope := operatorpayload.Envelope{
+	return s.verifyEnvelopeProof(ctx, operatorpayload.Envelope{
 		Content:   content,
 		Shell:     shell,
 		Targets:   targets,
 		Nonce:     nonce,
 		ExpiresAt: expiresAt,
+	}, maxTTL, proof)
+}
+
+// verifyEnvelopeProof checks envelope's validity window and its one proof, and returns
+// the ID of the credential that signed it. What the targets may be is the caller's rule.
+func (s *Server) verifyEnvelopeProof(ctx context.Context, envelope operatorpayload.Envelope, maxTTL time.Duration, proof OperatorProof) (string, error) {
+	if (proof.X509 == nil) == (proof.WebAuthn == nil) {
+		return "", fmt.Errorf("operator proof must carry exactly one credential type")
+	}
+	now := time.Now()
+	if !envelope.ExpiresAt.After(now) {
+		return "", fmt.Errorf("operator envelope has expired")
+	}
+	if envelope.ExpiresAt.After(now.Add(maxTTL)) {
+		return "", fmt.Errorf("operator envelope expiry exceeds the %s maximum", maxTTL)
 	}
 
 	if proof.X509 != nil {
