@@ -567,11 +567,11 @@ var closedTables = strings.Fields(`
 	curl_certificate disk_events dns_lookup_events es_process_events es_process_file_events example file_events
 	hardware_events lxd_instance_config lxd_instance_devices mdfind ntfs_acl_permissions ntfs_journal_events osquery_events osquery_extensions osquery_flags
 	osquery_packs osquery_registry osquery_schedule powershell_events process_etw_events process_events
-	process_file_events programs prometheus_metrics seccomp_events selinux_events shadow socket_events
+	process_file_events prometheus_metrics seccomp_events selinux_events shadow socket_events
 	syslog_events user_events user_interaction_events windows_crashes windows_eventlog windows_events windows_search yara_events`)
 
 // Every table that is not safe is refused to a caller who allows everything,
-// with its verdict and reason.
+// with its verdict and reason. A closed one stays refused when it is opened.
 func TestCheckQuery_ClosedAndRiskyTables(t *testing.T) {
 	schema := testSchema(t)
 	allowed := slices.Sorted(maps.Keys(schema))
@@ -583,15 +583,84 @@ func TestCheckQuery_ClosedAndRiskyTables(t *testing.T) {
 		for _, platform := range schema[table].Platforms {
 			review, ok := ReviewOf(platform, table)
 			require.True(t, ok)
-			if review.Verdict == VerdictSafe {
+			switch review.Verdict {
+			case VerdictSafe:
 				continue
+			case VerdictClosed:
+				requireHiddenRefused(t, platform, allowed, table, "the table "+table+" is closed: "+review.Reason)
+				_, err := CheckQuery(platform, allowed, "SELECT count(*) FROM "+table, allowed...)
+				require.ErrorIs(t, err, ErrQueryRefused, "%s on %s", table, platform)
+				assert.Contains(t, err.Error(), "is closed")
+			case VerdictRisky:
+				requireHiddenRefused(t, platform, allowed, table,
+					"the table "+table+" is risky and was not opened for your query set: "+review.Reason)
+				checked, err := CheckQuery(platform, allowed, "SELECT count(*) FROM "+table, strings.ToUpper(table))
+				require.NoError(t, err, "%s on %s", table, platform)
+				assert.Equal(t, []string{table}, checked.RiskyTables())
+				_, err = CheckQuery(platform, nil, "SELECT count(*) FROM "+table, table)
+				require.ErrorIs(t, err, ErrQueryRefused, "opened but not in the set: %s", table)
+				assert.Contains(t, err.Error(), "not in your set of tables")
 			}
 			assert.NotContains(t, TablesForPlatform(platform), table)
-			requireHiddenRefused(t, platform, allowed, table,
-				"the table "+table+" is "+verdictNames[review.Verdict]+": "+review.Reason)
 		}
 	}
 	assert.ElementsMatch(t, closedTables, closed)
+}
+
+func TestCheckQuery_RiskyTablesOfAQuery(t *testing.T) {
+	allowed := []string{"uptime", "file", "hash", "startup_items"}
+	checked, err := CheckQuery("linux", allowed, "SELECT 1 FROM uptime, hash, file, startup_items", "hash", "file")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"file", "hash"}, checked.RiskyTables())
+	_, err = CheckQuery("linux", allowed, "SELECT 1 FROM uptime, hash, file", "file")
+	require.ErrorIs(t, err, ErrQueryRefused, "one of two is not opened")
+	assert.Contains(t, err.Error(), "the table hash is risky and was not opened")
+	_, err = CheckQuery("linux", []string{"uptime"}, "SELECT 1 FROM file")
+	require.ErrorIs(t, err, ErrQueryRefused)
+	assert.Contains(t, err.Error(), tableReviews["file"].Reason, "the reason comes before the set")
+	checked, err = CheckQuery("linux", allowed, "SELECT 1 FROM uptime, startup_items", "startup_items")
+	require.NoError(t, err)
+	assert.Nil(t, checked.RiskyTables(), "startup_items is safe on linux")
+}
+
+// The columns that steer what a table reads stay out of reach when a person opened it.
+func TestCheckQuery_RiskyTablesKeepTheirColumnRules(t *testing.T) {
+	for _, tt := range []struct{ platform, table, column string }{
+		{"linux", "yara_file", "sigurl"}, {"linux", "yara_process", "sigurl"}, {"darwin", "yara_process", "sigfile"},
+		{"darwin", "yara_file", "sigfile"}, {"linux", "lxd_instances", "name"}, {"linux", "lxd_images", "id"},
+		{"linux", "ycloud_instance_metadata", "metadata_endpoint"}, {"windows", "ycloud_instance_metadata", "metadata_endpoint"},
+		{"darwin", "preferences", "username"}, {"darwin", "preferences", "domain"},
+		{"windows", "certificates", "path"}, {"windows", "npm_packages", "directory"},
+		{"windows", "python_packages", "directory"}, {"windows", "ai_agent_skills", "directory"},
+	} {
+		query := fmt.Sprintf("SELECT 1 FROM %s WHERE %s = 'x'", tt.table, tt.column)
+		_, err := CheckQuery(tt.platform, []string{tt.table}, query, tt.table)
+		require.ErrorIs(t, err, ErrQueryRefused, query)
+		assert.Contains(t, err.Error(), "changes what the table reads", query)
+	}
+}
+
+// osquery puts the pid of this table into a path, as it does for processes.
+func TestCheckQuery_ProcessEnvsTakesOnlyNumbers(t *testing.T) {
+	allowed := []string{"process_envs", "processes"}
+	for _, platform := range []string{"darwin", "linux"} {
+		for _, query := range []string{
+			"SELECT key FROM process_envs WHERE pid = '../../net/x'",
+			"SELECT key FROM process_envs WHERE pid IN ('../../net/x')",
+			"SELECT e.key FROM processes p JOIN process_envs e ON e.pid = p.cmdline",
+		} {
+			_, err := CheckQuery(platform, allowed, query, "process_envs")
+			require.ErrorIs(t, err, ErrQueryRefused, query)
+			assert.Contains(t, err.Error(), "the column pid may only stand alone", query)
+		}
+		for _, query := range []string{
+			"SELECT key, value FROM process_envs WHERE pid = 1",
+			"SELECT p.name, e.key FROM processes p JOIN process_envs e ON e.pid = p.pid",
+		} {
+			_, err := CheckQuery(platform, allowed, query, "process_envs")
+			assert.NoError(t, err, query)
+		}
+	}
 }
 
 func TestCheckQuery_RiskyOnOnePlatformOnly(t *testing.T) {
@@ -600,14 +669,14 @@ func TestCheckQuery_RiskyOnOnePlatformOnly(t *testing.T) {
 	require.NoError(t, err)
 	_, err = CheckQuery("windows", allowed, "SELECT 1 FROM startup_items")
 	require.ErrorIs(t, err, ErrQueryRefused)
-	assert.Contains(t, err.Error(), "the table startup_items is risky: "+reasonUserPath)
+	assert.Contains(t, err.Error(), "the table startup_items is risky and was not opened for your query set: "+reasonUserPath)
 }
 
 func TestCheckQuery_RemovedEntryIsRefused(t *testing.T) {
 	review := tableReviews["uptime"]
 	delete(tableReviews, "uptime")
 	defer func() { tableReviews["uptime"] = review }()
-	_, err := CheckQuery("linux", []string{"uptime"}, "SELECT days FROM uptime")
+	_, err := CheckQuery("linux", []string{"uptime"}, "SELECT days FROM uptime", "uptime")
 	require.ErrorIs(t, err, ErrQueryRefused)
 	assert.Contains(t, err.Error(), "does not exist or was not reviewed")
 }

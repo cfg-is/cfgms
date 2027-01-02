@@ -17,6 +17,17 @@ are wired or a release has passed security validation.
 - Publisher-signed modules, script-signing floors and operator proof are separate
   controls. A [behavioral envelope](../architecture/modules/behavioral-envelope.md)
   declares intent; it does not create OS confinement in the current runtime.
+- A steward lets a live query read a risky osquery table only with an opening: a passkey
+  signature by which a person lets one query set read one table. The steward verifies the
+  signature itself, against a list of passkeys that the controller signs. The signer's
+  account must hold `rbac:open-risky-table` and cover the steward's tenant;
+  `operator-payload:sign` does not count, and an opening authorizes no script, action or
+  terminal. The controller sends no opening, so every query over a risky table is refused today.
+  A stolen login, a stolen API key and anyone who cannot use
+  the controller's signing key cannot open a table. A thief who runs the controller or has
+  that key can: such a thief can sign a list with a passkey of their own. A closed
+  table is refused in every case. See
+  [the osquery module](../architecture/modules/osquery.md#the-rules-do-not-trust-the-controller).
 - Audit evidence is tamper-evident within its documented adversary bound, not
   universally tamper-proof. [ADR-033](../architecture/decisions/033-audit-sink-architecture-and-adversary-bound.md)
   owns that boundary.

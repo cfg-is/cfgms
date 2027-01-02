@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -253,4 +255,31 @@ func TestEnumStringValues(t *testing.T) {
 		assert.Equal(t, "TASK_MESSAGE_TYPE_START", TaskMessageType_TASK_MESSAGE_TYPE_START.String())
 		assert.Equal(t, "TASK_MESSAGE_TYPE_CANCEL", TaskMessageType_TASK_MESSAGE_TYPE_CANCEL.String())
 	})
+}
+
+func TestOsqueryQueryRequest_OpeningsRoundTrip(t *testing.T) {
+	req := &OsqueryQueryRequest{
+		StewardId: "steward-1", RequestId: "r1", Sql: "SELECT path FROM file", Tables: []string{"file"},
+		Openings: []*OsqueryTableOpening{{
+			Table: "file", QuerySetId: "set-1", TenantId: "msp-a", Nonce: "nonce", ExpiresAt: "2026-12-30T09:00:00Z",
+			CredentialId: []byte("credential"), AuthenticatorData: []byte("authenticator"),
+			ClientDataJson: []byte("client"), Signature: []byte("signature"),
+		}},
+		SignerManifest: "roster",
+	}
+	data, err := proto.Marshal(req)
+	require.NoError(t, err)
+	var got OsqueryQueryRequest
+	require.NoError(t, proto.Unmarshal(data, &got))
+	assert.True(t, proto.Equal(req, &got))
+
+	fields := req.ProtoReflect().Descriptor().Fields()
+	assert.EqualValues(t, 7, fields.ByName("openings").Number())
+	assert.EqualValues(t, 8, fields.ByName("signer_manifest").Number())
+	opening := req.GetOpenings()[0].ProtoReflect().Descriptor().Fields()
+	for i, name := range []string{"table", "query_set_id", "tenant_id", "nonce", "expires_at",
+		"credential_id", "authenticator_data", "client_data_json", "signature"} {
+		assert.Equal(t, name, string(opening.ByNumber(opening.Get(i).Number()).Name()))
+		assert.EqualValues(t, i+1, opening.Get(i).Number())
+	}
 }

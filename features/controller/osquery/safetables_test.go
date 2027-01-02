@@ -34,7 +34,7 @@ func TestTableReview_Verdicts(t *testing.T) {
 		"file":          osquerymodule.VerdictRisky,
 		"registry":      osquerymodule.VerdictRisky,
 		"curl":          osquerymodule.VerdictClosed,
-		"programs":      osquerymodule.VerdictClosed,
+		"programs":      osquerymodule.VerdictRisky,
 		"authenticode":  osquerymodule.VerdictClosed,
 	} {
 		review, ok := tableReview(name)
