@@ -3193,6 +3193,116 @@ paths:
         '503':
           description: 'AUDIT_UNAVAILABLE: nothing was changed'
 
+  /rbac/subjects/{id}/query-set:
+    get:
+      summary: Get the own query set of an account
+      description: >-
+        The query set of the subject itself, apart from the sets of its roles. Takes
+        rbac:list-subject-roles.
+      operationId: getSubjectQuerySet
+      tags:
+        - RBAC
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Subject ID, which for an account is the account ID
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The own set of the subject, empty for none
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      query_set_id:
+                        type: string
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      summary: Set the own query set of an account
+      description: >-
+        Changes the query set of an account and nothing else. An own set decides what the
+        account may ask, in place of the sets of its roles, in the tenants that a role of
+        the account reaches. Takes rbac:assign-role with a presence tap. Refused for
+        automation callers.
+      operationId: setSubjectQuerySet
+      tags:
+        - RBAC
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Account ID
+          schema:
+            type: string
+        - name: X-Justification
+          in: header
+          required: true
+          description: Why the change is made
+          schema:
+            type: string
+            minLength: 10
+            maxLength: 1000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query_set_id
+              properties:
+                query_set_id:
+                  type: string
+                  description: A query set ID, or empty to take the own set away
+      responses:
+        '200':
+          description: The account names the set
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      query_set_id:
+                        type: string
+                  timestamp:
+                    type: string
+                    format: date-time
+        '400':
+          description: >-
+            INVALID_QUERY_SET, JUSTIFICATION_REQUIRED, or NOT_AN_ACCOUNT for a subject that
+            is no account
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The query set of the account was changed in between (VERSION_CONFLICT)
+        '503':
+          description: 'AUDIT_UNAVAILABLE: nothing was changed'
+
   /rbac/query-sets:
     get:
       summary: List query sets
@@ -3354,7 +3464,7 @@ paths:
 
     delete:
       summary: Delete query set
-      description: Deletes a custom set that no role uses. Takes a presence tap. Refused for automation callers.
+      description: Deletes a custom set that no role and no account uses. Takes a presence tap. Refused for automation callers.
       operationId: deleteQuerySet
       tags:
         - RBAC
@@ -3383,7 +3493,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: A role uses the set (QUERY_SET_IN_USE)
+          description: A role or an account uses the set (QUERY_SET_IN_USE)
 
   /rbac/check:
     post:

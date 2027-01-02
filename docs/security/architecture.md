@@ -398,7 +398,7 @@ The table lists every presence-gated permission. A route in the third column is 
 | `api-key:create` | `POST /api/v1/api-keys` | — | `403` |
 | `rbac:create-role` | `POST /api/v1/rbac/roles` | — | `403` |
 | `rbac:update-role` | `PUT /api/v1/rbac/roles/{id}`, `PUT /api/v1/rbac/roles/{id}/query-set`, `PUT /api/v1/rbac/roles/{id}/query-limit` | — | `403` |
-| `rbac:assign-role` | `POST /api/v1/rbac/subjects/{id}/roles` | — | `403` |
+| `rbac:assign-role` | `POST /api/v1/rbac/subjects/{id}/roles`, `PUT /api/v1/rbac/subjects/{id}/query-set` | — | `403` |
 | `rbac:create-query-set` | `POST /api/v1/rbac/query-sets` | — | `403` |
 | `rbac:update-query-set` | `PUT /api/v1/rbac/query-sets/{id}` | — | `403` |
 | `rbac:delete-query-set` | `DELETE /api/v1/rbac/query-sets/{id}` | — | `403` |

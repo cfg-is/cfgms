@@ -1700,6 +1700,12 @@ A query set names what a role may ask devices for. The controller uses the set o
 a [question about the fleet](../api/rest-api.md#questions-about-the-fleet). See
 [Query sets](../api/rest-api.md#query-sets) for the rules.
 
+An account may also have a query set of its own. That set decides alone what the account may
+ask, in place of the sets of its roles, in every tenant that one of its roles reaches. In a
+tenant that no role reaches it grants nothing, and a set that no longer exists or that the
+account may not have grants nothing. The question limit still comes from the roles. See
+[Own query set of an account](../api/rest-api.md#own-query-set-of-an-account).
+
 ```bash
 cfg query-set list
 cfg query-set show <set-id>

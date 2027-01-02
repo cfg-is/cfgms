@@ -73,7 +73,7 @@ var permissionAssurance = map[string]Requirement{
 	"rbac:create-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/query-sets
 	"rbac:update-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT  /rbac/query-sets/{id}
 	"rbac:delete-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // DELETE /rbac/query-sets/{id}
-	"rbac:assign-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/subjects/{id}/roles
+	"rbac:assign-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/subjects/{id}/roles, PUT /rbac/subjects/{id}/query-set
 	"rbac:revoke-role":                    {Min: session.AssuranceStrong},                            // DELETE /rbac/subjects/{id}/roles/{role_id}
 	"api-key:create":                      {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /api-keys
 	"api-key:delete":                      {Min: session.AssuranceStrong},                            // DELETE /api-keys/{id}

@@ -450,7 +450,7 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request) {
 	// contract assigns IDs server-side, so any client-supplied "id" is ignored.
 	roleID := uuid.New().String()
 
-	if !s.authorizeRoleQuerySet(w, r, roleInfo.QuerySetID, roleInfo.TenantID) {
+	if !s.authorizeQuerySet(w, r, roleInfo.QuerySetID, roleInfo.TenantID) {
 		return
 	}
 
@@ -560,7 +560,7 @@ func (s *Server) refuseRoleTenantChange(w http.ResponseWriter, current, requeste
 // the role may be given next: empty or the same set keeps it.
 func (s *Server) authorizeRoleSetChange(w http.ResponseWriter, r *http.Request, role *common.Role, next string) (string, bool) {
 	previous := role.QuerySetId
-	return previous, next == previous || s.authorizeRoleQuerySet(w, r, next, role.TenantId)
+	return previous, next == previous || s.authorizeQuerySet(w, r, next, role.TenantId)
 }
 
 // authorizeRoleUpdate checks the permissions, the query set and the query limit an update

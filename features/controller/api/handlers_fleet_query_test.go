@@ -531,7 +531,7 @@ func TestFleetQuery_ATenantWhereTheKindIsNotGrantedIsRefused(t *testing.T) {
 	set, ok := stewardosquery.ShippedQuerySet(stewardosquery.AllSetID)
 	require.True(t, ok)
 	asker := &queryAsker{accountID: person.ID, tenantID: asMSPA, reach: stewardosquery.NewReach(asMSPA,
-		[]stewardosquery.RoleReach{{TenantID: qaClient, Set: set, QueryLimit: 1}})}
+		[]stewardosquery.RoleReach{{TenantID: qaClient, Set: set, QueryLimit: 1}}, nil)}
 	question, err := stewardosquery.NewQuestion("os", nil)
 	require.NoError(t, err)
 	ask := func(devices ...fleet.StewardResult) (*stewardosquery.FleetAnswer, error) {

@@ -198,6 +198,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   update whose body has no `status`, or has `error`, now keeps the stored one. **Action for
   administrators:** a trigger that such an update stopped showed an empty status, or `error`.
   It now shows `inactive`; enable it to make it fire again.
+- A query set can be applied to one account (Epic #6542).
+  `PUT /api/v1/rbac/subjects/{id}/query-set` sets or removes it, and `GET` on the same path reads
+  it. The own set decides alone what the account may ask, in place of the sets of its roles, in
+  the tenants that a role of the account reaches. The query limit still comes from the roles. A
+  change takes `rbac:assign-role` with a passkey tap and a justification, is made by a person, and
+  is recorded as `subject.query_set_change`. A query set that an account uses is not deleted.
 - Every controller node answers when a trigger's schedule is due next
   (`schedule.next_execution`), also before its first run, and when it last started a run
   (`schedule.last_execution`); `cfg workflow trigger list` and `show` and the web trigger
