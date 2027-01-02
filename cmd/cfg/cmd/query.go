@@ -65,6 +65,10 @@ Name the devices with exactly one of:
 greater and less take a column of numbers or versions, and compare versions part by part
 (1.10 is greater than 1.9).
 
+A question needs a strong sign-in and no presence tap: an admin bundle (--bundle) or a
+session opened with --authenticator. A stored 'cfg login' session can list the kinds and
+cannot ask.
+
 The first line is the summary of the answer. One table holds the rows of all devices,
 with the age of the facts of each device. The blocks after it list the devices that
 answered in part or with no matching rows, and those that gave no facts.
