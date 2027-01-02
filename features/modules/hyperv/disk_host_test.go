@@ -40,6 +40,9 @@ type diskHost struct {
 	// roles holds the owner node of each VM that is a role of the host's cluster. A
 	// role that is added gets hostNode.
 	roles map[string]string
+	// clusterDown makes the cluster cmdlets answer as they do for a cluster that is not
+	// there: the preamble asks with SilentlyContinue, so there is no error.
+	clusterDown bool
 	// before runs at the start of a verb, before it looks at anything.
 	before map[string]func()
 }
@@ -51,8 +54,8 @@ type hostFile struct {
 }
 
 type hostVM struct {
-	disks []string
-	state string
+	disks, dvds []string
+	state       string
 }
 
 // hostNode is the name of the diskHost in its cluster.
@@ -192,7 +195,15 @@ func (h *diskHost) run(verb string, args map[string]string) (string, error) {
 		}
 	case psAttachSeedDisk:
 		vm := h.vms[args["Name"]]
-		vm.disks = append(vm.disks, args["SeedPath"])
+		for name, other := range h.vms {
+			if other != vm && slices.Contains(other.disks, args["SeedPath"]) {
+				return "", fmt.Errorf("the disk is already connected to the virtual machine %q", name)
+			}
+		}
+		vm.disks = append(slices.DeleteFunc(vm.disks, func(d string) bool { return d == args["SeedPath"] }), args["SeedPath"])
+	case psAttachDVD:
+		vm := h.vms[args["Name"]]
+		vm.dvds = append(slices.DeleteFunc(vm.dvds, func(d string) bool { return d == args["ISOPath"] }), args["ISOPath"])
 	case psStartVM:
 		if h.fail[psStartVM] == nil {
 			h.startVM(args["Name"])
@@ -209,8 +220,14 @@ func (h *diskHost) run(verb string, args map[string]string) (string, error) {
 	case psMoveVMStorage:
 		h.moveVM(args["Name"], args["Home"])
 	case psGetClusterOwnerNode:
+		if h.clusterDown {
+			return `{"owner":""}`, nil
+		}
 		return `{"owner":"` + hostNode + `"}`, nil
 	case psGetClusterResourceOwner:
+		if h.clusterDown {
+			return `{"owners":{}}`, nil
+		}
 		out, err := json.Marshal(map[string]any{"owners": h.roles})
 		return string(out), err
 	case psAddClusterVMRole:

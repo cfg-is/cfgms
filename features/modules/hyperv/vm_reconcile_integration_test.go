@@ -1508,20 +1508,83 @@ func TestStartedDisk_IsNeverHalfMade(t *testing.T) {
 }
 
 // TestFailedStart_VMOffIsRetried: when Start-VM fails and the VM is off, the
-// bounded retry rebuilds the seed disk as before, and the disk is still half-made.
+// bounded retry rebuilds the seed media and starts the VM, with each drive connected
+// once. The disk is still half-made until then.
 func TestFailedStart_VMOffIsRetried(t *testing.T) {
+	media := map[string]struct{ disks, dvds []string }{
+		"cloud image": {[]string{diskPath, diskSeed}, nil},
+		"linux iso":   {[]string{diskPath, diskSeed}, []string{`C:\iso\debian.iso`}},
+		"windows iso": {[]string{diskPath}, []string{`C:\VMs\cfgms-answer-web-01.iso`, `C:\iso\server.iso`}},
+	}
 	for _, c := range diskCases() {
 		t.Run(c.name, func(t *testing.T) {
 			host := newDiskHost()
 			m := diskModule(t, host)
-			host.fail[psStartVM] = errors.New("step failed")
-			require.ErrorContains(t, setDiskVM(m, c.config(nil)), "step failed")
-			assert.True(t, claims(diskRecord(t, m, diskVM), diskPath))
+			host.fail[psStartVM] = errors.New("not enough memory")
+			for range 2 {
+				require.ErrorContains(t, setDiskVM(m, c.config(nil)), "not enough memory")
+				assert.Contains(t, diskRecord(t, m, diskVM).LastError, "not enough memory")
+				assert.True(t, claims(diskRecord(t, m, diskVM), diskPath))
+			}
 			delete(host.fail, psStartVM)
 			require.NoError(t, setDiskVM(m, c.config(nil)))
+			vm := host.vms[diskVM]
+			assert.Equal(t, "Running", vm.state)
+			assert.Equal(t, media[c.name].disks, vm.disks)
+			assert.Equal(t, media[c.name].dvds, vm.dvds)
+		})
+	}
+}
+
+// TestFailedStart_TriesUsedUp: the operator sees why the VM did not start.
+func TestFailedStart_TriesUsedUp(t *testing.T) {
+	for _, c := range diskCases() {
+		t.Run(c.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.fail[psStartVM] = errors.New("not enough memory")
+			for range defaultSeedPhaseRetryMax {
+				require.ErrorContains(t, setDiskVM(m, c.config(nil)), "not enough memory")
+			}
+			host.forgetCalls()
+			var exhausted *modules.RetryExhaustedError
+			require.ErrorAs(t, setDiskVM(m, c.config(nil)), &exhausted)
+			assert.Contains(t, exhausted.Error(), "not enough memory")
+			assert.Zero(t, host.count(psStartVM))
+		})
+	}
+}
+
+// TestExistingDisk_VHDPathOfTheSeedDisk: the disk and the seed disk cannot be one
+// file. The VM that a recreate would replace is kept.
+func TestExistingDisk_VHDPathOfTheSeedDisk(t *testing.T) {
+	for _, c := range diskCases() {
+		t.Run(c.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			atSeed := map[string]interface{}{"vhd_path": strings.ToUpper(diskSeed[:1]) + strings.ToLower(diskSeed[1:])}
+			require.ErrorContains(t, setDiskVM(m, c.config(atSeed)), "use another vhd_path")
+			requireNothingMade(t, host)
+
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+			atSeed["on_existing"] = "recreate"
+			require.ErrorContains(t, setDiskVM(m, c.config(atSeed)), "use another vhd_path")
 			assert.Equal(t, "Running", host.vms[diskVM].state)
 		})
 	}
+}
+
+// TestSeed_ConnectedToAnotherVM: the drive of another VM is not touched. When the host
+// refuses the seed disk because of it, the operator sees that error.
+func TestSeed_ConnectedToAnotherVM(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	host.vms["other"] = &hostVM{disks: []string{diskSeed}, state: "Off"}
+	require.ErrorContains(t, setDiskVM(m, c.config(nil)), `already connected to the virtual machine "other"`)
+	assert.Equal(t, []string{diskSeed}, host.vms["other"].disks)
+	assert.Equal(t, []string{diskPath}, host.vms[diskVM].disks)
+	assert.Zero(t, host.count(psStartVM))
 }
 
 // writeFailStore is a provision store that cannot write the records that match.
@@ -2335,13 +2398,39 @@ func TestHARoleAdded_OldRecordOfAClusteredVM(t *testing.T) {
 	require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
 	host.roles[diskVM] = hostNode
 	host.vms[diskVM].state = "Off"
+	host.fail[psGetClusterOwnerNode] = errors.New("step failed") // not asked: the role is known
+	require.NoError(t, setDiskVM(m, config(true, nil)))
+	assert.Equal(t, "Running", host.vms[diskVM].state)
+	delete(host.fail, psGetClusterOwnerNode)
+
+	host.vms[diskVM].state = "Off"
+	failFirstLook := func() { // only the next look for the role fails
+		looks := 0
+		host.before[psGetClusterResourceOwner] = func() {
+			if looks++; looks == 1 {
+				host.fail[psGetClusterResourceOwner] = errors.New("step failed")
+				return
+			}
+			delete(host.fail, psGetClusterResourceOwner)
+		}
+	}
+	failFirstLook()
 	require.NoError(t, setDiskVM(m, config(true, nil)))
 	assert.Equal(t, "Running", host.vms[diskVM].state)
 
-	moved := map[string]interface{}{"vhd_path": `C:\ClusterStorage\CSV02\vol\ha-vm.vhdx`}
-	require.NoError(t, setDiskVM(m, config(true, moved))) // starts the move
-	require.NoError(t, setDiskVM(m, config(true, moved)))
-	requireRecordOnlyOn(t, m, diskVM, false)
+	for volume, prep := range map[string]func(){
+		"CSV02": func() { host.fail[psGetClusterOwnerNode] = errors.New("step failed") },
+		"CSV03": failFirstLook,
+	} {
+		moved := map[string]interface{}{"vhd_path": `C:\ClusterStorage\` + volume + `\vol\ha-vm.vhdx`}
+		require.NoError(t, setDiskVM(m, config(true, moved))) // starts the move
+		prep()
+		require.NoError(t, setDiskVM(m, config(true, moved)))
+		delete(host.fail, psGetClusterOwnerNode)
+		_, err := m.moveStore().GetMove(context.Background(), diskVM)
+		require.ErrorIs(t, err, ErrMoveNotFound, "the move was seen complete")
+		requireRecordOnlyOn(t, m, diskVM, false)
+	}
 }
 
 // brokenStore is a store whose medium fails for some operations.
@@ -2369,6 +2458,57 @@ func (s brokenStore) DeleteProvision(ctx context.Context, name string) error {
 		return s.del
 	}
 	return s.ProvisionStore.DeleteProvision(ctx, name)
+}
+
+// TestHARoleAdded_ClusterNotReadable: a cluster that does not answer does not pass for
+// one without the role. The old host-local record of a clustered VM stays where it is,
+// and the next cycle starts the VM.
+func TestHARoleAdded_ClusterNotReadable(t *testing.T) {
+	const moved = `C:\ClusterStorage\CSV02\vol\ha-vm.vhdx`
+	unreadable := map[string]func(host *diskHost){
+		"the read fails":                     func(h *diskHost) { h.fail[psGetClusterResourceOwner] = errors.New("step failed") },
+		"Get-ClusterGroup hides its failure": func(h *diskHost) { h.clusterDown = true },
+	}
+	for name, breakCluster := range unreadable {
+		for step, changes := range map[string]map[string]interface{}{
+			"converge": nil,
+			"rename":   {"name": "web-02", "old_name": diskVM},
+			"move":     {"vhd_path": moved},
+		} {
+			t.Run(name+", "+step, func(t *testing.T) {
+				host := newDiskHost()
+				m, config := clusterDiskModule(t, host)
+				require.NoError(t, setDiskVM(m, config(false, nil)))
+				rec := requireRecordOnlyOn(t, m, diskVM, false)
+				rec.State, rec.FailedFrom, rec.RetryCount = ProvisionStateFailed, ProvisionStateCreating, 99
+				require.NoError(t, m.provisionStore.SetProvision(context.Background(), rec))
+				host.roles[diskVM] = hostNode
+				host.vms[diskVM].state = "Off"
+				if step == "move" {
+					require.NoError(t, setDiskVM(m, config(true, changes))) // starts the move
+					host.vms[diskVM].state = "Off"
+				}
+				target := diskVM
+				if step == "rename" {
+					target = "web-02"
+				}
+				breakCluster(host)
+				broken := config(true, changes)
+				if step == "move" { // a recreate looks at the move before anything else
+					broken.m["source"].(map[string]interface{})["on_existing"] = "recreate"
+				}
+				require.ErrorContains(t, m.Set(context.Background(), "vm:"+target, broken), "look for the cluster role")
+				requireRecordOnlyOn(t, m, diskVM, false)
+				require.Contains(t, host.vms, diskVM)
+
+				host.clusterDown = false
+				delete(host.fail, psGetClusterResourceOwner)
+				require.NoError(t, m.Set(context.Background(), "vm:"+target, config(true, changes)))
+				assert.Equal(t, "Running", host.vms[target].state)
+				requireRecordOnlyOn(t, m, diskVM, false)
+			})
+		}
+	}
 }
 
 // TestHARoleAdded_StoreFails: when a store fails, the VM does not get its cluster

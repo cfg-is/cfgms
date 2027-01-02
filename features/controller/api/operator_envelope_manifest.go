@@ -29,9 +29,6 @@ func (s *Server) BuildWebAuthnManifestForSteward(ctx context.Context, stewardID 
 // comfortably covers the queue dwell. The controller signs the manifest only; the
 // operator's assertion is forwarded intact and never re-signed or stripped.
 func (s *Server) buildWebAuthnManifestForSteward(ctx context.Context, stewardID string) (string, error) {
-	if s.certManager == nil {
-		return "", fmt.Errorf("certificate manager not available")
-	}
 	if s.controllerService == nil {
 		return "", fmt.Errorf("steward registry not available")
 	}
@@ -42,6 +39,16 @@ func (s *Server) buildWebAuthnManifestForSteward(ctx context.Context, stewardID 
 	if _, terminal := terminalStewardManifestStatuses[info.Status]; terminal {
 		return "", fmt.Errorf("steward is in a terminal status")
 	}
+	return s.buildWebAuthnManifestForTenant(ctx, info.TenantID)
+}
+
+// buildWebAuthnManifestForTenant is buildWebAuthnManifestForSteward for a steward of
+// tenantID whose status the caller has checked. It needs no registry entry, so it
+// also serves a steward that only the durable store knows.
+func (s *Server) buildWebAuthnManifestForTenant(ctx context.Context, tenantID string) (string, error) {
+	if s.certManager == nil {
+		return "", fmt.Errorf("certificate manager not available")
+	}
 
 	manifest, err := buildRevocationManifest(s.certManager)
 	if err != nil {
@@ -51,7 +58,7 @@ func (s *Server) buildWebAuthnManifestForSteward(ctx context.Context, stewardID 
 	if err != nil {
 		return "", err
 	}
-	manifest.AuthorizedWebAuthnCredentials = s.filterWebAuthnCredentialsForSteward(ctx, creds, info.TenantID)
+	manifest.AuthorizedWebAuthnCredentials = s.filterWebAuthnCredentialsForSteward(ctx, creds, tenantID)
 	manifest.WebAuthnRelyingParty = s.webAuthnRelyingPartyBinding()
 
 	sig, err := signRevocationManifest(s.certManager, manifest)

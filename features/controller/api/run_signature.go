@@ -411,14 +411,30 @@ func (h *WorkflowHandler) claimRunSignatureNonce(w http.ResponseWriter, r *http.
 }
 
 func runSignatureNonceKey(nonce string) *cfgconfig.ConfigKey {
-	sum := sha256.Sum256([]byte(nonce))
-	return &cfgconfig.ConfigKey{TenantID: runSignatureNonceTenant, Namespace: runSignatureNonceNamespace,
-		Name: "nonce-" + hex.EncodeToString(sum[:])}
+	return signatureNonceKey("nonce-", nonce)
 }
 
-// claimRunSignatureNonce stores the nonce's record only if none exists; exactly one
-// concurrent claimer gets true. A successful claim prunes records past retention.
+// removalSignatureNonceKey is the record of a nonce used to request the removal of
+// an agent. Its prefix keeps it apart from a run's nonce of the same value; it
+// shares the namespace, and so the pruning.
+func removalSignatureNonceKey(nonce string) *cfgconfig.ConfigKey {
+	return signatureNonceKey("removal-", nonce)
+}
+
+func signatureNonceKey(prefix, nonce string) *cfgconfig.ConfigKey {
+	sum := sha256.Sum256([]byte(nonce))
+	return &cfgconfig.ConfigKey{TenantID: runSignatureNonceTenant, Namespace: runSignatureNonceNamespace,
+		Name: prefix + hex.EncodeToString(sum[:])}
+}
+
+// claimRunSignatureNonce claims the nonce of a run signature (claimSignatureNonce).
 func claimRunSignatureNonce(ctx context.Context, store cfgconfig.ConfigStore, nonce string, expiresAt, now time.Time) (bool, error) {
+	return claimSignatureNonce(ctx, store, runSignatureNonceKey(nonce), expiresAt, now)
+}
+
+// claimSignatureNonce stores the nonce record key only if none exists; exactly one
+// concurrent claimer gets true. A successful claim prunes records past retention.
+func claimSignatureNonce(ctx context.Context, store cfgconfig.ConfigStore, key *cfgconfig.ConfigKey, expiresAt, now time.Time) (bool, error) {
 	if store == nil {
 		return false, errors.New("no config store for run signature nonces")
 	}
@@ -427,7 +443,7 @@ func claimRunSignatureNonce(ctx context.Context, store cfgconfig.ConfigStore, no
 		return false, fmt.Errorf("encode run signature nonce: %w", err)
 	}
 	entry := &cfgconfig.ConfigEntry{
-		Key: runSignatureNonceKey(nonce), Data: data, Format: cfgconfig.ConfigFormatJSON,
+		Key: key, Data: data, Format: cfgconfig.ConfigFormatJSON,
 		Checksum:  fmt.Sprintf("%x", sha256.Sum256(data)),
 		UpdatedAt: now, UpdatedBy: runSignatureNonceNamespace, Source: runSignatureNonceNamespace,
 	}

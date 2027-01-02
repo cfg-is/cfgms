@@ -267,8 +267,7 @@ var knownPermissions = map[string]bool{
 	"case:intake-assist": true,
 	// Fleet queries (Issue #3569, #6542): gates POST /api/v1/query and
 	// POST /api/v1/query/raw, which send queries to targeted stewards or read their stored
-	// facts. Carries AssuranceStrong + RequireUserPresence in permissionAssurance (a query
-	// may reach sensitive host state).
+	// facts. Carries AssuranceStrong in permissionAssurance, with no presence tap.
 	"osquery:execute": true,
 	// Listing what may be asked (Issue #5449, #6542): gates GET /api/v1/query/kinds. A read
 	// of what can be asked, never of SQL or of an answer; intentionally absent from

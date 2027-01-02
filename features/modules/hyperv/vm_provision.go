@@ -63,11 +63,13 @@ const (
 	psDeleteSeedMedia = `Cfgms-DeleteSeedMedia`
 
 	// psAttachSeedDisk wraps Add-VMHardDiskDrive: attach the seed VHDX as the
-	// VM's secondary disk (Cfgms-AttachSeedDisk).
+	// VM's secondary disk, in place of the drive that an earlier try left
+	// (Cfgms-AttachSeedDisk).
 	psAttachSeedDisk = `Cfgms-AttachSeedDisk`
 
 	// psAttachDVD wraps Add-VMDvdDrive: attach the install ISO as the VM's DVD
-	// drive. The ISO is never repacked or re-signed (Cfgms-AttachDVD).
+	// drive, in place of the drive that an earlier try left. The ISO is never
+	// repacked or re-signed (Cfgms-AttachDVD).
 	psAttachDVD = `Cfgms-AttachDVD`
 
 	// psSetDVDFirstBoot makes the install DVD the Gen2 firmware's first boot

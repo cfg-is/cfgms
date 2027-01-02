@@ -320,6 +320,8 @@ func (s *Server) finishBan(ctx context.Context, w http.ResponseWriter, actorID s
 		}
 	}
 	s.evictStewardStream(record.ID, "steward banned")
+	// The ban is in force in both cases below, so an open agent removal ends.
+	s.endAgentRemoval(ctx, record.ID, removalEndedBan, actorID)
 	if unknown != nil {
 		s.logger.Error("steward ban: the current certificate is not known",
 			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/features/config/signature"
+	"github.com/cfgis/cfgms/features/controller/agentremoval"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/controlplane/signerchain"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -1072,6 +1073,7 @@ func (s *Server) rebindForRepair(w http.ResponseWriter, r *http.Request, record 
 	err := s.stewardStore.RebindStewardIdentityIf(r.Context(), record.ID, record.IdentityKeyPub, rot.newDeviceID, rot.newKeyPub, rot.newLevel, string(rot.newAlg))
 	switch {
 	case err == nil:
+		s.auditRemovalEndedByStore(r.Context(), record, agentremoval.Controller())
 		return true
 	case errors.Is(err, business.ErrIdentityKeyChanged) || errors.Is(err, business.ErrStewardNotFound):
 		s.refuseRepairComplete(w, r, record, record.DeviceID, http.StatusConflict, "the identity changed; repair was completed elsewhere", "identity_key_changed")

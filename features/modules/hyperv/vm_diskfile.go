@@ -272,6 +272,10 @@ func (m *hypervModule) statDiskFile(ctx context.Context, path string) (diskFileS
 // that can hold data. It changes nothing on the host and nothing in the store.
 // existing is the VM that on_existing: recreate is about to remove, or nil.
 func (m *hypervModule) planDiskFiles(ctx context.Context, cfg *VMConfig, vmName string, existing *VMConfig) (*diskPlan, error) {
+	if sameWindowsPath(cfg.VHDPath, seedVHDPath(vmName, cfg.VHDPath, m.seedDir)) {
+		// The seed disk would take the place of the disk that the same create made.
+		return nil, fmt.Errorf("hyperv: create VM %q: vhd_path %q is the path of the VM's seed disk; use another vhd_path", vmName, cfg.VHDPath)
+	}
 	record, err := m.loadOrInitProvision(ctx, cfg, vmName)
 	if err != nil {
 		return nil, fmt.Errorf("hyperv: read the provisioning record of VM %q: %w", vmName, err)
@@ -668,13 +672,8 @@ func (m *hypervModule) followStorageMove(ctx context.Context, vmName string, des
 		from.VHDPath = move.SourceDisk
 	}
 	to.VHDPath = current.VHDPath
-	oldStore := m.storeFor(&from)
 
-	record, err := oldStore.GetProvision(ctx, vmName)
-	if errors.Is(err, ErrProvisionNotFound) && current.HARole == nil {
-		oldStore = m.storeFor(nil) // ha_role was added during the move
-		record, err = oldStore.GetProvision(ctx, vmName)
-	}
+	oldStore, record, err := m.recordBeforeMove(ctx, vmName, &from, current)
 	if errors.Is(err, ErrProvisionNotFound) {
 		return nil
 	}
@@ -690,6 +689,26 @@ func (m *hypervModule) followStorageMove(ctx context.Context, vmName string, des
 	}
 	record.Disk = current.VHDPath
 	return m.moveProvisionRecord(ctx, oldStore, m.storeFor(&to), record)
+}
+
+// recordBeforeMove returns the record of a VM whose disk was moved away from the one
+// that from names, and the store that has it. That is the host-local store when
+// ha_role was added during the move and the VM has no cluster role yet.
+func (m *hypervModule) recordBeforeMove(ctx context.Context, vmName string, from, current *VMConfig) (ProvisionStore, *ProvisionRecord, error) {
+	store := m.storeFor(from)
+	record, err := store.GetProvision(ctx, vmName)
+	if !errors.Is(err, ErrProvisionNotFound) || from.HARole == nil || current.HARole != nil {
+		return store, record, err
+	}
+	store = m.storeFor(nil)
+	if record, err = store.GetProvision(ctx, vmName); err != nil {
+		return store, nil, err
+	}
+	free, err := m.hasNoClusterRole(ctx, vmName, from)
+	if err == nil && !free {
+		err = ErrProvisionNotFound
+	}
+	return store, record, err
 }
 
 // movedClaims returns claims with the new path of each file that the move took to
@@ -729,7 +748,9 @@ func createdByMove(s diskFileState, move *MoveRecord) bool {
 // followHARole takes the record of a VM on this host from the host-local store to the
 // CSV, beside the disk, when ha_role was added to the declaration: the module looks
 // for it there from then on. It does so only until the VM has its cluster role. A
-// host-local record that is found later can be older than what the VM did since.
+// host-local record that is found later can be older than what the VM did since. When
+// there is a record to take and the cluster does not tell about the role, that is an
+// error: the role must not be registered with the record left behind.
 //
 // A record that names another disk than the one the VM has is left where it is, for
 // followStorageMove. When another node has written the one on the CSV and it does not
@@ -753,7 +774,27 @@ func (m *hypervModule) followHARole(ctx context.Context, vmName string, desired,
 	if record.Disk != "" && !sameWindowsPath(record.Disk, current.VHDPath) {
 		return nil
 	}
+	if free, err := m.hasNoClusterRole(ctx, vmName, desired); err != nil || !free {
+		return err
+	}
 	return m.takeRecordToCSV(ctx, from, m.storeFor(&at), record, current.VHDPath)
+}
+
+// hasNoClusterRole asks the cluster that desired names whether the VM is none of its
+// roles. VMConfig.HARole of an observed VM is no proof of that: it is also nil when
+// the read failed. The host command hides a failure of Get-ClusterGroup as an empty
+// list, so the answer counts only when the cluster names the owner of its core group
+// as well.
+func (m *hypervModule) hasNoClusterRole(ctx context.Context, vmName string, desired *VMConfig) (bool, error) {
+	_, owners, err := m.clusterOwnershipHelper(ctx, desired.HARole.ClusterName)
+	if err != nil {
+		return false, fmt.Errorf("hyperv: look for the cluster role of VM %q: %w", vmName, err)
+	}
+	if owners == nil {
+		return false, fmt.Errorf("hyperv: look for the cluster role of VM %q: cluster %q names no owner of its core group", vmName, desired.HARole.ClusterName)
+	}
+	_, isRole := owners[vmName]
+	return !isRole, nil
 }
 
 // takeRecordToCSV moves the host-local record of a VM whose disk is at disk, unless

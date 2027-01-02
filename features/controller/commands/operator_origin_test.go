@@ -110,6 +110,9 @@ func TestInventory_SendCommandFanOutCommandCallers(t *testing.T) {
 
 func TestInventory_NewOperatorOriginCallers(t *testing.T) {
 	assert.Equal(t, []string{
+		// Marks the send of a removal of a locked steward that a person just signed.
+		// A connect passes no signature and never creates the marker.
+		"features/controller/agentremoval/send.go",
 		// Marks an entry that records an operator principal: only a person's run now of a
 		// script-run workflow (the workflow script step, from the run's recorded origin).
 		// It never marks a relay_response (the relay handler has no marker path).
