@@ -730,9 +730,14 @@ func (m *Manager) GetRolePermissions(ctx context.Context, roleID string) ([]*com
 }
 
 // Subject Store Methods
+
+// CreateSubject creates a subject. It gets no own query set, whatever the caller
+// names: SetSubjectQuerySet is the one way to give one.
 func (m *Manager) CreateSubject(ctx context.Context, subject *common.Subject) error {
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
+
+	subject.QuerySetId = ""
 
 	// Write-through: persist to both ephemeral and persistent storage
 	if err := m.store.CreateSubject(ctx, subject); err != nil {
@@ -759,7 +764,8 @@ func (m *Manager) ListSubjects(ctx context.Context, tenantID string, subjectType
 	return m.store.ListSubjects(ctx, tenantID, subjectType)
 }
 
-// UpdateSubject replaces a subject in memory and in the durable store.
+// UpdateSubject replaces a subject in memory and in the durable store. The own query
+// set stays as it is, whatever the caller names.
 func (m *Manager) UpdateSubject(ctx context.Context, subject *common.Subject) error {
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
@@ -768,6 +774,7 @@ func (m *Manager) UpdateSubject(ctx context.Context, subject *common.Subject) er
 	if err != nil {
 		return err
 	}
+	subject.QuerySetId = previous.QuerySetId
 	if err := m.store.UpdateSubject(ctx, subject); err != nil {
 		return err
 	}

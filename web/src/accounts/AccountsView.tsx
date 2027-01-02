@@ -21,6 +21,9 @@
  * modal. A 403 from the assign endpoint (escalation-prevention rejection) is
  * surfaced as a distinct, non-generic message block.
  *
+ * Issue #6542: the same panel shows the own query set of the account and changes
+ * it (OwnQuerySet).
+ *
  * Issue #3132: each account row exposes an edit action (permissions only,
  * via EditAccountPanel), a passkey-reset action (separate confirm step, mints
  * an enrollment link the same way create does), and an enable/disable toggle
@@ -65,6 +68,7 @@ import {
 import TabStrip, { tabPanelProps } from '../shell/TabStrip.tsx'
 import RolesView, { JustificationField } from './RolesView.tsx'
 import CertBindingsSection from './CertBindingsSection.tsx'
+import OwnQuerySet from './OwnQuerySet.tsx'
 import ApprovedKeyPanel, { type ApprovedKeyOutcome } from './ApprovedKeyPanel.tsx'
 import RekeyAccountDialog, { RekeyUncertainNotice } from './RekeyAccountDialog.tsx'
 import { SetUpChoice, SetUpList, SetUpResultNotice } from './SetUpSection.tsx'
@@ -460,6 +464,8 @@ function AccountExpandPanel({
           <span className="wf-form-error" data-testid="revoke-error-panel">{revokeError}</span>
         )}
       </div>
+
+      <OwnQuerySet accountId={account.id} tenantId={account.tenant_id} />
 
       <SoftwareAuthenticatorControl username={account.username} onChanged={onFlagChanged} />
 

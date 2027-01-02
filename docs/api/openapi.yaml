@@ -2867,7 +2867,7 @@ paths:
     get:
       summary: List the fact kinds the caller may ask about
       description: >-
-        The fact kinds that the query sets of the caller's roles allow in its own tenant, and the
+        The fact kinds that the caller's own query set, or else the query sets of its roles, allow in its own tenant, and the
         filter operators, and the tables it may name in a raw query there. People and agent
         accounts only. Requires osquery:list-catalog.
       operationId: listFleetQuestionKinds
@@ -2938,8 +2938,8 @@ paths:
       description: >-
         Takes a fact kind, filters and either a fleet selector or device ids, never SQL. Stored
         kinds are answered without contacting a steward, and so are the kinds software and
-        firewall_state for Windows devices. The query sets and the query limit of the
-        caller's roles apply, and an audit record is stored before anything is read or asked.
+        firewall_state for Windows devices. The caller's own query set, or else the query sets of
+        its roles, and the query limit of its roles apply, and an audit record is stored before anything is read or asked.
         Requires osquery:execute at strong assurance, with no presence tap. See the REST API
         guide, "Questions about the fleet".
       operationId: askFleetQuestion
@@ -3051,7 +3051,7 @@ paths:
       summary: Answer a raw query about the fleet
       description: >-
         Takes one read-only SQL query and either a fleet selector or device ids. The query may
-        read the tables of the query sets of the caller's roles that allow raw queries, decided
+        read the tables of the caller's own query set, or else of the query sets of its roles, that allow raw queries, decided
         for the tenant of each device. It is always live. People and agent accounts only. The
         query limit of the caller's roles applies, and an audit record with the text is stored
         before a device is asked. Requires osquery:execute at strong assurance, with no presence
@@ -3307,6 +3307,116 @@ paths:
         '503':
           description: 'AUDIT_UNAVAILABLE: nothing was changed'
 
+  /rbac/subjects/{id}/query-set:
+    get:
+      summary: Get the own query set of an account
+      description: >-
+        The query set of the subject itself, apart from the sets of its roles. Takes
+        rbac:list-subject-roles.
+      operationId: getSubjectQuerySet
+      tags:
+        - RBAC
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Subject ID, which for an account is the account ID
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The own set of the subject, empty for none
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      query_set_id:
+                        type: string
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      summary: Set the own query set of an account
+      description: >-
+        Changes the query set of an account and nothing else. An own set decides what the
+        account may ask, in place of the sets of its roles, in the tenants that a role of
+        the account reaches. Takes rbac:update-role with a presence tap. Refused for
+        automation callers.
+      operationId: setSubjectQuerySet
+      tags:
+        - RBAC
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Account ID
+          schema:
+            type: string
+        - name: X-Justification
+          in: header
+          required: true
+          description: Why the change is made
+          schema:
+            type: string
+            minLength: 10
+            maxLength: 1000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query_set_id
+              properties:
+                query_set_id:
+                  type: string
+                  description: A query set ID, or empty to take the own set away
+      responses:
+        '200':
+          description: The account names the set
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      query_set_id:
+                        type: string
+                  timestamp:
+                    type: string
+                    format: date-time
+        '400':
+          description: >-
+            INVALID_QUERY_SET, JUSTIFICATION_REQUIRED, or NOT_AN_ACCOUNT for a subject that
+            is no account
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The query set of the account was changed in between (VERSION_CONFLICT)
+        '503':
+          description: 'AUDIT_UNAVAILABLE: nothing was changed'
+
   /rbac/query-sets:
     get:
       summary: List query sets
@@ -3468,7 +3578,7 @@ paths:
 
     delete:
       summary: Delete query set
-      description: Deletes a custom set that no role uses. Takes a presence tap. Refused for automation callers.
+      description: Deletes a custom set that no role and no account uses. Takes a presence tap. Refused for automation callers.
       operationId: deleteQuerySet
       tags:
         - RBAC
@@ -3497,7 +3607,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: A role uses the set (QUERY_SET_IN_USE)
+          description: A role or an account uses the set (QUERY_SET_IN_USE)
 
   /rbac/check:
     post:

@@ -1605,6 +1605,11 @@ A person or an agent account asks, with the [query sets](#query-sets) and the
 [query limit](#query-limit) of its roles. API keys, automation grants and scripts on devices
 are refused. An assignment with conditions does not count.
 
+The query sets of a caller are the sets of its roles that reach the tenant of the device,
+added up. An account with its [own query set](#own-query-set-of-an-account) has that set
+alone instead, in the same tenants. The query limit comes from the roles in both cases, and
+an account without a role cannot ask.
+
 #### GET /api/v1/query/kinds
 
 The fact kinds the caller may ask of its own tenant now, the operators, and the tables it may
@@ -2681,7 +2686,8 @@ caller without a tenant crossing, `401` with the crossing challenge.
 A query set names the fact kinds and osquery tables a caller may ask for, and whether it
 allows raw queries (`allow_raw`). With a set that allows them, a person and an agent account
 alike may write a raw query; API keys and scripts may not. Every role has one set
-(`query_set_id` in the role create, read, list and update bodies).
+(`query_set_id` in the role create, read, list and update bodies), and an account may have
+[its own](#own-query-set-of-an-account).
 [`POST /api/v1/query`](#questions-about-the-fleet) enforces the fact kinds of the sets, and
 [`POST /api/v1/query/raw`](#post-apiv1queryraw) the tables of the sets that allow raw queries.
 A set does not change who holds `osquery:execute`.
@@ -2737,24 +2743,26 @@ because a role may name them: these are `read_only` and show only `id`, `tenant_
 `description`, `fact_kinds`, `tables` and `allow_raw`. `GET /api/v1/rbac/query-sets/{id}`
 returns such a set in the same form; a change or delete of it is `404 QUERY_SET_NOT_FOUND`. A role may name a shipped set, or a custom set of its own
 tenant or of a tenant above it; any other ID is `400 INVALID_QUERY_SET`, with the same text
-as an ID that does not exist. A set that a role uses is not deleted
-(`409 QUERY_SET_IN_USE`). Deleting a tenant deletes its sets.
+as an ID that does not exist. A set that a role or an account uses is not deleted
+(`409 QUERY_SET_IN_USE`); the message is `Query set is in use by N role(s) and M account(s)
+in your scope`, and it counts those in the caller's scope.
+Deleting a tenant deletes its sets.
 
 A create that names a tenant that does not exist is `400 INVALID_QUERY_SET`; a caller whose
 scope does not hold the named ID gets the scope refusal instead.
 
 **People only:** a script relay run and every other automation caller is refused with
 `403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set or changes the set
-of a role, whatever its permission list says.
+of a role or of an account, whatever its permission list says.
 
-**Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
-`role.query_set_change` are stored before the change, with the result `success`. When the
+**Audit:** `query_set.create`, `query_set.update`, `query_set.delete`,
+`role.query_set_change` and `subject.query_set_change` are stored before the change, with the result `success`. When the
 store then refuses the change (for example `409 QUERY_SET_NAME_TAKEN`), a second record of
 the same action follows with the result `failure`: a `failure` record after a `success` record
 of the same change means that nothing was changed. The first record stays as it was stored.
 A set's record lists its fact kinds and tables, and for an update also
-what was added and removed and the previous `allow_raw`. A role's record holds the previous
-set, the new set and the justification. When
+what was added and removed and the previous `allow_raw`. The record of a role or an account
+holds the previous set, the new set and the justification. When
 the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
 changes.
 
@@ -2776,6 +2784,47 @@ request
 
 With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
 `cfg role set-query-set <role-id> --query-set <set-id> --justification <text>`.
+
+#### Own query set of an account
+
+An account may have a query set of its own. It decides what the account may ask, alone, in
+place of the sets of its roles, in every tenant that at least one role of the account
+reaches. It can allow more or less than the roles do. In a tenant that no role reaches it
+grants nothing. An own set that does not exist, or that is a custom set of a tenant that is
+not the account's or above it, grants nothing: the sets of the roles do not apply instead.
+The query limit still comes from the roles.
+
+**`PUT /api/v1/rbac/subjects/{id}/query-set`**, with the account ID and the body
+`{"query_set_id": "<set-id>"}`, sets it; `""` takes it away, and the sets of the roles apply
+again. A body without `query_set_id` is `400 INVALID_QUERY_SET`. The account may name a
+shipped set, or a custom set of its own tenant or of a tenant above it; any other ID is
+`400 INVALID_QUERY_SET`. A subject that is no account is `400 NOT_AN_ACCOUNT`. The tenant
+rules are those of [assigning a role](#accounts-and-rbac-roles), and
+`X-Justification` (10 to 1000 characters) is required. The stored value given again is `200`
+and nothing is written. When the set was changed by someone else in between, the answer is
+`409 VERSION_CONFLICT` and nothing changes. The change is recorded as
+`subject.query_set_change`. No other request body sets this value.
+`cfg account set-query-set <username> --query-set <set-id> --justification <text>` calls it,
+and `--remove` in place of `--query-set` sends `""`. `cfg account show-query-set <username>`
+reads the value.
+
+While nodes of the previous version still run, such a node answers from the sets of the
+roles. An own set limits an account only when every node is upgraded. The own set stays
+when the roles of the account are revoked, and counts again when the account gets a role.
+
+**Required permission:** `rbac:update-role`, as for the query set of a role  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:update-role"` in the challenge.
+
+**`GET /api/v1/rbac/subjects/{id}/query-set`** returns `{"id": "...", "query_set_id": "..."}`,
+empty for none. **Required permission:** `rbac:list-subject-roles`.
+
+An account that moves to another tenant loses its roles and its own set. The audit event
+`account.roles_removed` names the removed roles (`role_ids`) and the removed own set
+(`removed_query_set`), also when the account had no role. Deleting an account removes both.
 
 #### Query limit
 
@@ -7010,7 +7059,7 @@ administrator and admin bundles) gets its subject at the next controller start, 
 subject route first addresses it. A new account holds no role. The subject's
 tenant follows the account's tenant; a root-scope account's subject is in the
 deployment's root tenant. A reset that moves an account to another tenant removes all its
-role assignments, recorded as `account.roles_removed`. Deleting an account removes its
+role assignments and its own query set, recorded as `account.roles_removed`. Deleting an account removes its
 subject and assignments. A reset that keeps the account's tenant goes on when the subject
 cannot be stored: the account event then carries `rbac_subject_store_failed`. A new account
 and a tenant move fail with `500` instead. On a tenant move the roles are removed before the

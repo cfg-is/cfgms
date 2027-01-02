@@ -142,40 +142,11 @@ func (s *DatabaseRBACStore) StoreBulkSubjects(ctx context.Context, subjects []*c
 
 	// Use batch insert for efficiency
 	for _, subject := range subjects {
-		roleIDsJSON, err := json.Marshal(subject.RoleIds)
+		args, err := subjectUpsertArgs(subject)
 		if err != nil {
-			return fmt.Errorf("failed to serialize role IDs for subject %s: %w", subject.Id, err)
+			return err
 		}
-
-		attributesJSON, err := json.Marshal(subject.Attributes)
-		if err != nil {
-			return fmt.Errorf("failed to serialize attributes for subject %s: %w", subject.Id, err)
-		}
-
-		query := `
-			INSERT INTO rbac_subjects (id, type, display_name, tenant_id, role_ids, is_active, attributes)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
-			ON CONFLICT (id) DO UPDATE SET
-				type = EXCLUDED.type,
-				display_name = EXCLUDED.display_name,
-				tenant_id = EXCLUDED.tenant_id,
-				role_ids = EXCLUDED.role_ids,
-				is_active = EXCLUDED.is_active,
-				attributes = EXCLUDED.attributes,
-				updated_at = NOW()
-		`
-
-		_, err = tx.ExecContext(ctx, query,
-			subject.Id,
-			int32(subject.Type),
-			subject.DisplayName,
-			subject.TenantId,
-			roleIDsJSON,
-			subject.IsActive,
-			attributesJSON,
-		)
-
-		if err != nil {
+		if _, err := tx.ExecContext(ctx, upsertSubjectSQL, args...); err != nil {
 			return fmt.Errorf("failed to store subject %s: %w", subject.Id, err)
 		}
 	}

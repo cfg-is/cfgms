@@ -382,3 +382,30 @@ func TestRBACService_CreateRole_AlreadyExistsOnlyForARoleThatExists(t *testing.T
 	require.NoError(t, create(justified))
 	require.ErrorContains(t, create(justified), "role already exists")
 }
+
+// A request body that becomes a Subject cannot set its query set.
+func TestRBACService_SubjectRequestsCannotSetTheQuerySet(t *testing.T) {
+	ctx := context.Background()
+	storage := pkgtesting.SetupTestStorage(t)
+	manager := rbac.NewManagerWithStorage(storage.GetAuditStore(), storage.GetRBACStore())
+	require.NoError(t, manager.Initialize(ctx))
+	t.Cleanup(func() { _ = manager.Close(ctx) })
+	service := NewRBACService(manager)
+	subject := func() *common.Subject {
+		return &common.Subject{Id: "rpc-user", Type: common.SubjectType_SUBJECT_TYPE_USER,
+			DisplayName: "Rpc", TenantId: "tenant-a", IsActive: true, QuerySetId: "all"}
+	}
+	assertNoSet := func(returned *common.Subject) {
+		assert.Empty(t, returned.QuerySetId)
+		stored, err := storage.GetRBACStore().GetSubject(ctx, "rpc-user")
+		require.NoError(t, err)
+		assert.Empty(t, stored.QuerySetId)
+	}
+
+	created, err := service.CreateSubject(ctx, &controller.CreateSubjectRequest{Subject: subject()})
+	require.NoError(t, err)
+	assertNoSet(created.Subject)
+	updated, err := service.UpdateSubject(ctx, &controller.UpdateSubjectRequest{Subject: subject()})
+	require.NoError(t, err)
+	assertNoSet(updated.Subject)
+}

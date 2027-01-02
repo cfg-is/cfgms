@@ -16,8 +16,8 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
-// roleReloadTimeout bounds the reload of a role after its query set or limit was
-// changed.
+// roleReloadTimeout bounds the reload of a role or a subject after its query set or
+// limit was changed.
 const roleReloadTimeout = 10 * time.Second
 
 // SetRoleQuerySet changes the query set of a role from previous to next and nothing
@@ -45,6 +45,23 @@ func (m *Manager) SetRoleQueryLimit(ctx context.Context, roleID string, previous
 // changeRole makes a change of one field of a role in the store and then reloads the
 // role into this node's memory. changed names the field in the log.
 func (m *Manager) changeRole(ctx context.Context, roleID, changed string, change func() error) error {
+	return m.changeStored(ctx, "role", roleID, changed, change, m.ReloadRole)
+}
+
+// SetSubjectQuerySet changes the own query set of a subject of tenantID from previous
+// to next, empty for none, and nothing else. When the subject does not hold previous or
+// is not in tenantID it returns business.ErrSubjectQuerySetChanged. An error means that nothing was
+// changed, as for SetRoleQuerySet.
+func (m *Manager) SetSubjectQuerySet(ctx context.Context, subjectID, tenantID, previous, next string) error {
+	return m.changeStored(ctx, "subject", subjectID, "query set", func() error {
+		return m.rbacStore.SetSubjectQuerySet(ctx, subjectID, tenantID, previous, next)
+	}, m.ReloadSubject)
+}
+
+// changeStored makes a change of one field of a record in the store and then reloads
+// the record into this node's memory. record and changed name them in the log.
+func (m *Manager) changeStored(ctx context.Context, record, id, changed string,
+	change func() error, reload func(context.Context, string) error) error {
 	if m.rbacStore == nil {
 		return errors.New("no RBAC store")
 	}
@@ -53,10 +70,11 @@ func (m *Manager) changeRole(ctx context.Context, roleID, changed string, change
 	}
 	reloadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), roleReloadTimeout)
 	defer cancel()
-	if err := m.ReloadRole(reloadCtx, roleID); err != nil {
-		slog.Warn("rbac: failed to reload a role after it was changed",
+	if err := reload(reloadCtx, id); err != nil {
+		slog.Warn("rbac: failed to reload a record after it was changed",
+			"record", record,
 			"changed", changed,
-			"role_id", logging.SanitizeLogValue(roleID),
+			"id", logging.SanitizeLogValue(id),
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
 	return nil

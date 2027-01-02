@@ -398,7 +398,7 @@ The table lists every presence-gated permission. A route in the third column is 
 | `cert-binding:rotate` | `POST /api/v1/accounts/{username}/certs/rotate/{old_serial}` | — | `403` |
 | `api-key:create` | `POST /api/v1/api-keys` | — | `403` |
 | `rbac:create-role` | `POST /api/v1/rbac/roles` | — | `403` |
-| `rbac:update-role` | `PUT /api/v1/rbac/roles/{id}`, `PUT /api/v1/rbac/roles/{id}/query-set`, `PUT /api/v1/rbac/roles/{id}/query-limit` | — | `403` |
+| `rbac:update-role` | `PUT /api/v1/rbac/roles/{id}`, `PUT /api/v1/rbac/roles/{id}/query-set`, `PUT /api/v1/rbac/roles/{id}/query-limit`, `PUT /api/v1/rbac/subjects/{id}/query-set` | — | `403` |
 | `rbac:assign-role` | `POST /api/v1/rbac/subjects/{id}/roles` | — | `403` |
 | `rbac:create-query-set` | `POST /api/v1/rbac/query-sets` | — | `403` |
 | `rbac:update-query-set` | `PUT /api/v1/rbac/query-sets/{id}` | — | `403` |
@@ -445,7 +445,7 @@ What the tap protects:
 - **Standing permission for machines:** an automation grant, a content approval, a library's approval mode and the unattended-rollout setting each let automation act later with no person present.
 - **Content offered to other tenants:** sharing a published workflow lets every descendant tenant's users run it in their own tenants.
 
-`osquery:execute` takes no tap: a question reads devices and changes nothing (ADR-021 Decision 4). The query sets of the caller's roles limit what a question can read, an audit record is stored before a device is asked, each role has a limit on questions, and an unusual number of questions or devices raises an alarm.
+`osquery:execute` takes no tap: a question reads devices and changes nothing (ADR-021 Decision 4). The query set of the caller's account, or else the query sets of its roles, limit what a question can read, an audit record is stored before a device is asked, each role has a limit on questions, and an unusual number of questions or devices raises an alarm.
 
 The exempt routes are reads, and actions that stop or remove something (cancel a run, halt a rollout, roll back an upgrade, disable or delete a trigger, delete a role, withdraw a workflow share). `POST /api/v1/runs/command` is exempt because each command already carries a per-action operator signature. For the same reason a signed-in account's run now of a library script needs no presence token: the execute handler refuses it without the account's signature over that exact run (`400 RUN_SIGNATURE_REQUIRED`). When the assurance policy of the account's own tenant or of a tenant above it requires presence for `workflow:execute`, the tap is needed as well.
 

@@ -66,7 +66,7 @@ var permissionAssurance = map[string]Requirement{
 	"certificate:rotate":                  {Min: session.AssuranceStrong},                            // POST /certificates/signing/rotate, /signing/revoke and /signing/elect
 	"certificate:revoke":                  {Min: session.AssuranceStrong},                            // POST /certificates/{serial}/revoke (Issue #3129)
 	"rbac:create-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/roles
-	"rbac:update-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT  /rbac/roles/{id}
+	"rbac:update-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT  /rbac/roles/{id}, PUT /rbac/subjects/{id}/query-set
 	"rbac:delete-role":                    {Min: session.AssuranceStrong},                            // DELETE /rbac/roles/{id}
 	"rbac:list-query-sets":                {Min: session.AssuranceStrong},                            // GET /rbac/query-sets and /query-sets/kinds
 	"rbac:read-query-set":                 {Min: session.AssuranceStrong},                            // GET /rbac/query-sets/{id}
