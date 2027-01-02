@@ -243,6 +243,21 @@ func backfillRoleQueryColumns(ctx context.Context, db *sql.DB) error {
 	})
 }
 
+// backfillSubjectQuerySetColumn adds rbac_subjects.query_set_id to a database
+// created without it. Existing rows get no own set.
+func backfillSubjectQuerySetColumn(ctx context.Context, db *sql.DB) error {
+	exists, err := tableExists(ctx, db, "rbac_subjects")
+	if err != nil {
+		return fmt.Errorf("sqlite: subject back-fill probe failed: %w", err)
+	}
+	if !exists {
+		return nil
+	}
+	return addMissingColumns(ctx, db, "rbac_subjects", []columnDDL{
+		{"query_set_id", `ALTER TABLE rbac_subjects ADD COLUMN query_set_id TEXT NOT NULL DEFAULT ''`},
+	})
+}
+
 // columnDDL names a column and the ALTER TABLE statement that adds it.
 type columnDDL struct {
 	name string
@@ -708,6 +723,7 @@ func runSchemaBackfills(ctx context.Context, db *sql.DB) error {
 		backfillCommandDeliveryColumns,
 		backfillPendingRefreshCSR,
 		backfillRoleQueryColumns,
+		backfillSubjectQuerySetColumn,
 	}
 	for _, backfill := range backfills {
 		if err := backfill(ctx, db); err != nil {
@@ -886,7 +902,8 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			attributes   TEXT NOT NULL DEFAULT '{}',
 			is_active    INTEGER NOT NULL DEFAULT 1,
 			created_at   INTEGER NOT NULL DEFAULT 0,
-			updated_at   INTEGER NOT NULL DEFAULT 0
+			updated_at   INTEGER NOT NULL DEFAULT 0,
+			query_set_id TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_rbac_subjects_tenant_id ON rbac_subjects(tenant_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_rbac_subjects_type      ON rbac_subjects(type)`,

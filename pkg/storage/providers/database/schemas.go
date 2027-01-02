@@ -411,6 +411,9 @@ func (s DatabaseSchemas) CreateRBACTables(ctx context.Context, db schemaExecutor
 	if err := s.CreateRBACSubjectsTable(ctx, db); err != nil {
 		return err
 	}
+	if err := s.AddRBACSubjectsQuerySetColumn(ctx, db); err != nil {
+		return err
+	}
 
 	// Create role assignments table
 	if err := s.CreateRBACRoleAssignmentsTable(ctx, db); err != nil {
@@ -668,6 +671,19 @@ func (s DatabaseSchemas) CreateRBACQuerySetsTable(ctx context.Context, db schema
 		return fmt.Errorf("failed to create rbac_query_sets table: %w", err)
 	}
 	return applyTenantRLSVia(ctx, db, "rbac_query_sets", standardTenantPolicies())
+}
+
+// AddRBACSubjectsQuerySetColumn adds query_set_id, the own query set of a subject,
+// to new and existing rbac_subjects tables. Its empty default, which is no set,
+// serves existing rows and a node of the previous version, which does not name the
+// column (migration 027).
+func (s DatabaseSchemas) AddRBACSubjectsQuerySetColumn(ctx context.Context, db schemaExecutor) error {
+	if _, err := lockSafe(db).ExecContext(ctx,
+		`ALTER TABLE rbac_subjects ADD COLUMN IF NOT EXISTS query_set_id TEXT NOT NULL DEFAULT ''`,
+	); err != nil {
+		return fmt.Errorf("failed to add rbac_subjects.query_set_id: %w", err)
+	}
+	return nil
 }
 
 // CreateRBACSubjectsTable creates the rbac_subjects table

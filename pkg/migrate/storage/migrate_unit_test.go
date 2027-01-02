@@ -632,3 +632,28 @@ func TestStorageMigrator_QuerySetConflicts(t *testing.T) {
 		})
 	}
 }
+
+// The own query set of a subject is copied, and a second run makes that of the
+// destination the one of the source again.
+func TestStorageMigrator_CopiesTheQuerySetOfASubject(t *testing.T) {
+	ctx := context.Background()
+	src := newOSSManager(t)
+	seedOSSManager(t, src)
+	require.NoError(t, src.GetRBACStore().SetSubjectQuerySet(ctx, "subject-seed-1", "", "query-set-seed-1"))
+	dst := newOSSManager(t)
+	m := migratestorage.NewStorageMigrator(src, dst)
+	assertSets := func(want string) {
+		t.Helper()
+		_, err := m.Run(ctx)
+		require.NoError(t, err)
+		got, err := dst.GetRBACStore().GetSubject(ctx, "subject-seed-1")
+		require.NoError(t, err)
+		assert.Equal(t, want, got.QuerySetId)
+	}
+
+	assertSets("query-set-seed-1")
+	require.NoError(t, dst.GetRBACStore().SetSubjectQuerySet(ctx, "subject-seed-1", "query-set-seed-1", "all"))
+	assertSets("query-set-seed-1")
+	require.NoError(t, src.GetRBACStore().SetSubjectQuerySet(ctx, "subject-seed-1", "query-set-seed-1", ""))
+	assertSets("")
+}

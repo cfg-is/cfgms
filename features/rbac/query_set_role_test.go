@@ -234,3 +234,37 @@ func TestCreateTenantDefaultRoles_NothingLeftOverCounts(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, sets)
 }
+
+// No write of a subject gives it a query set or takes one away; SetSubjectQuerySet
+// alone changes it, and this node's memory follows.
+func TestSubjectWritesKeepTheQuerySet(t *testing.T) {
+	manager := startManager(t, filepath.Join(t.TempDir(), "rbac.db"))
+	ctx := context.Background()
+	subject := func(name, set string) *common.Subject {
+		return &common.Subject{Id: "desk-user", Type: common.SubjectType_SUBJECT_TYPE_USER,
+			DisplayName: name, TenantId: "tenant-a", IsActive: true, QuerySetId: set}
+	}
+	setOf := func() string {
+		cached, err := manager.GetSubject(ctx, "desk-user")
+		require.NoError(t, err)
+		stored, err := manager.GetRBACStore().GetSubject(ctx, "desk-user")
+		require.NoError(t, err)
+		assert.Equal(t, stored.QuerySetId, cached.QuerySetId, "cache and store")
+		return stored.QuerySetId
+	}
+
+	require.NoError(t, manager.CreateSubject(ctx, subject("Desk", "all")))
+	assert.Empty(t, setOf(), "a create gives no set")
+	require.NoError(t, manager.UpdateSubject(ctx, subject("Desk two", "all")))
+	assert.Empty(t, setOf(), "an update gives no set")
+
+	require.NoError(t, manager.SetSubjectQuerySet(ctx, "desk-user", "", "agent-default"))
+	assert.Equal(t, "agent-default", setOf())
+	assert.ErrorIs(t, manager.SetSubjectQuerySet(ctx, "desk-user", "", "all"), business.ErrSubjectQuerySetChanged)
+	for _, named := range []string{"", "all"} {
+		require.NoError(t, manager.UpdateSubject(ctx, subject("Desk three", named)))
+		assert.Equal(t, "agent-default", setOf(), "an update naming %q keeps the set", named)
+	}
+	require.NoError(t, manager.SetSubjectQuerySet(ctx, "desk-user", "agent-default", ""))
+	assert.Empty(t, setOf())
+}

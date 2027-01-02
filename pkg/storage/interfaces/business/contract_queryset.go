@@ -29,6 +29,8 @@ func QuerySetContract(t *testing.T, ctx context.Context, store RBACStore) {
 	t.Run("set role query set", func(t *testing.T) { setRoleQuerySetContract(t, ctx, store, suffix) })
 	t.Run("role query limit", func(t *testing.T) { roleQueryLimitContract(t, ctx, store, suffix) })
 	t.Run("set role query limit", func(t *testing.T) { setRoleQueryLimitContract(t, ctx, store, suffix) })
+	t.Run("subject query set", func(t *testing.T) { subjectQuerySetContract(t, ctx, store, suffix) })
+	t.Run("set subject query set", func(t *testing.T) { setSubjectQuerySetContract(t, ctx, store, suffix) })
 	t.Run("most query sets of a tenant", func(t *testing.T) { querySetLimitContract(t, ctx, store, suffix) })
 }
 
@@ -452,4 +454,98 @@ func fullTenantContract(t *testing.T, l limitSets) {
 	require.NoError(t, store.DeleteQuerySet(ctx, "full-0-"+l.suffix))
 	assert.ErrorIs(t, store.StoreQuerySet(ctx, l.set("taken", "full 1", 1)), ErrQuerySetNameTaken)
 	require.NoError(t, store.StoreQuerySet(ctx, l.set("freed", "freed", 1)), "a deleted set frees its place")
+}
+
+// subjectQuerySet returns the own set of the subject, read in every way the store offers.
+func subjectQuerySet(t *testing.T, ctx context.Context, store RBACStore, tenant, id string) string {
+	t.Helper()
+	subject, err := store.GetSubject(ctx, id)
+	require.NoError(t, err)
+	for name, filter := range map[string]struct {
+		tenant string
+		kind   common.SubjectType
+	}{
+		"tenant":          {tenant, common.SubjectType_SUBJECT_TYPE_UNSPECIFIED},
+		"type":            {"", common.SubjectType_SUBJECT_TYPE_USER},
+		"tenant and type": {tenant, common.SubjectType_SUBJECT_TYPE_USER},
+		"all":             {"", common.SubjectType_SUBJECT_TYPE_UNSPECIFIED},
+	} {
+		listed, err := store.ListSubjects(ctx, filter.tenant, filter.kind)
+		require.NoError(t, err)
+		found := false
+		for _, s := range listed {
+			if s.Id == id {
+				found = true
+				assert.Equal(t, subject.QuerySetId, s.QuerySetId, "ListSubjects by %s", name)
+			}
+		}
+		assert.True(t, found, "ListSubjects by %s misses %s", name, id)
+	}
+	return subject.QuerySetId
+}
+
+func contractSubject(id, tenant, querySetID string) *common.Subject {
+	return &common.Subject{
+		Id: id, Type: common.SubjectType_SUBJECT_TYPE_USER, DisplayName: id,
+		TenantId: tenant, IsActive: true, QuerySetId: querySetID,
+	}
+}
+
+// subjectQuerySetContract verifies that a write that inserts a subject takes its own
+// set and that a write on a stored subject keeps the stored one.
+func subjectQuerySetContract(t *testing.T, ctx context.Context, store RBACStore, suffix string) {
+	t.Helper()
+	tenant := "qs-subject-" + suffix
+	writes := map[string]func(*common.Subject) error{
+		"store":  func(s *common.Subject) error { return store.StoreSubject(ctx, s) },
+		"update": func(s *common.Subject) error { return store.UpdateSubject(ctx, s) },
+		"bulk":   func(s *common.Subject) error { return store.StoreBulkSubjects(ctx, []*common.Subject{s}) },
+	}
+	for name, insert := range map[string]string{"store": "all", "bulk": "agent-default"} {
+		id := "own-" + name + "-" + suffix
+		require.NoError(t, writes[name](contractSubject(id, tenant, insert)))
+		assert.Equal(t, insert, subjectQuerySet(t, ctx, store, tenant, id), "%s inserts the value", name)
+		for write, rewrite := range writes {
+			for _, value := range []string{"", "other"} {
+				require.NoError(t, rewrite(contractSubject(id, tenant, value)))
+				assert.Equal(t, insert, subjectQuerySet(t, ctx, store, tenant, id), "%s with %q keeps it", write, value)
+			}
+		}
+		require.NoError(t, store.DeleteSubject(ctx, id))
+	}
+	plain := "own-none-" + suffix
+	require.NoError(t, store.StoreSubject(ctx, contractSubject(plain, tenant, "")))
+	require.NoError(t, store.UpdateSubject(ctx, contractSubject(plain, tenant, "all")))
+	assert.Empty(t, subjectQuerySet(t, ctx, store, tenant, plain), "an update gives no set")
+	require.NoError(t, store.DeleteSubject(ctx, plain))
+}
+
+// setSubjectQuerySetContract verifies that SetSubjectQuerySet changes the set alone
+// and writes nothing when the stored set is not the previous one.
+func setSubjectQuerySetContract(t *testing.T, ctx context.Context, store RBACStore, suffix string) {
+	t.Helper()
+	tenant := "qs-own-" + suffix
+	id := "own-alone-" + suffix
+	subject := contractSubject(id, tenant, "")
+	subject.Attributes = map[string]string{"k": "v"}
+	require.NoError(t, store.StoreSubject(ctx, subject))
+
+	require.NoError(t, store.SetSubjectQuerySet(ctx, id, "", "all"))
+	assert.Equal(t, "all", subjectQuerySet(t, ctx, store, tenant, id))
+	got, err := store.GetSubject(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, id, got.DisplayName)
+	assert.Equal(t, map[string]string{"k": "v"}, got.Attributes)
+
+	assert.ErrorIs(t, store.SetSubjectQuerySet(ctx, id, "", "agent-default"), ErrSubjectQuerySetChanged)
+	assert.Equal(t, "all", subjectQuerySet(t, ctx, store, tenant, id), "a refused change writes nothing")
+	require.NoError(t, store.SetSubjectQuerySet(ctx, id, "all", ""))
+	assert.Empty(t, subjectQuerySet(t, ctx, store, tenant, id))
+
+	missing := store.SetSubjectQuerySet(ctx, "no-subject-"+suffix, "", "all")
+	require.Error(t, missing)
+	assert.NotErrorIs(t, missing, ErrSubjectQuerySetChanged)
+	_, err = store.GetSubject(ctx, "no-subject-"+suffix)
+	assert.Error(t, err, "no subject is created")
+	require.NoError(t, store.DeleteSubject(ctx, id))
 }

@@ -914,16 +914,30 @@ func importRBACSubject(ctx context.Context, mgr *interfaces.StorageManager, rec 
 	return importDecoded(ctx, store, rbacUnavailable, "RBAC", "subject", rec, func(subj *common.Subject) error {
 		// Upsert by probing for the record first (see importRBACPermission).
 		if existing, err := store.GetSubject(ctx, subj.Id); err == nil && existing != nil {
-			if err := store.UpdateSubject(ctx, subj); err != nil {
-				return fmt.Errorf("update subject %s: %w", subj.Id, err)
-			}
-			return nil
+			return updateImportedSubject(ctx, store, existing, subj)
 		}
 		if err := store.StoreSubject(ctx, subj); err != nil {
 			return fmt.Errorf("store subject %s: %w", subj.Id, err)
 		}
 		return nil
 	})
+}
+
+// updateImportedSubject makes a subject the destination holds that of the source. An
+// update keeps the stored own query set, so a set that differs is written apart.
+func updateImportedSubject(ctx context.Context, store business.RBACStore, held, subj *common.Subject) error {
+	// Read before the update, which may change the record held.
+	previous := held.QuerySetId
+	if err := store.UpdateSubject(ctx, subj); err != nil {
+		return fmt.Errorf("update subject %s: %w", subj.Id, err)
+	}
+	if previous == subj.QuerySetId {
+		return nil
+	}
+	if err := store.SetSubjectQuerySet(ctx, subj.Id, previous, subj.QuerySetId); err != nil {
+		return fmt.Errorf("set the query set of subject %s: %w", subj.Id, err)
+	}
+	return nil
 }
 
 func importRBACAssignment(ctx context.Context, mgr *interfaces.StorageManager, rec migrate.Record) error {
