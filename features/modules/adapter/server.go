@@ -218,7 +218,7 @@ func moduleGet(ctx context.Context, m modules.Module, req *proto.GetRequest) (*p
 		return &proto.GetResponse{}, nil
 	}
 
-	data, err := yaml.Marshal(state.AsMap())
+	data, err := modules.MarshalConfigYAML(state.AsMap())
 	if err != nil {
 		return nil, fmt.Errorf("marshal config state: %w", err)
 	}
@@ -304,7 +304,7 @@ type mapConfigState struct {
 }
 
 func (c *mapConfigState) AsMap() map[string]interface{} { return c.m }
-func (c *mapConfigState) ToYAML() ([]byte, error)       { return yaml.Marshal(c.m) }
+func (c *mapConfigState) ToYAML() ([]byte, error)       { return modules.MarshalConfigYAML(c.m) }
 func (c *mapConfigState) FromYAML(data []byte) error    { return yaml.Unmarshal(data, &c.m) }
 func (c *mapConfigState) Validate() error               { return nil }
 func (c *mapConfigState) GetManagedFields() []string    { return nil }
