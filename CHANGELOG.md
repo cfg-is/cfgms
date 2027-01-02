@@ -204,6 +204,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the tenants that a role of the account reaches. The query limit still comes from the roles. A
   change takes `rbac:assign-role` with a passkey tap and a justification, is made by a person, and
   is recorded as `subject.query_set_change`. A query set that an account uses is not deleted.
+  `cfg account set-query-set` sets or removes the own set, `cfg account show-query-set` shows it,
+  and `cfg role assigned` names it. The web console shows and changes it in the expanded row of
+  an account.
 - Every controller node answers when a trigger's schedule is due next
   (`schedule.next_execution`), also before its first run, and when it last started a run
   (`schedule.last_execution`); `cfg workflow trigger list` and `show` and the web trigger

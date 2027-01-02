@@ -2660,6 +2660,9 @@ rules are those of [assigning a role](#accounts-and-rbac-roles), and
 and nothing is written. When the set was changed by someone else in between, the answer is
 `409 VERSION_CONFLICT` and nothing changes. The change is recorded as
 `subject.query_set_change`. No other request body sets this value.
+`cfg account set-query-set <username> --query-set <set-id> --justification <text>` calls it,
+and `--remove` in place of `--query-set` sends `""`. `cfg account show-query-set <username>`
+reads the value.
 
 **Required permission:** `rbac:assign-role`  
 **Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each

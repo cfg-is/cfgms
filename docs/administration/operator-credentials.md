@@ -1381,8 +1381,9 @@ was revoked); the retry is `cfg account revoke-set-up <username>`. `--revoke-set
 an account outside the subject's own tenant or your scope, the controller refuses the whole
 request (`403 REVOKE_SET_UP_NOT_PERMITTED`) and revokes nothing, the role included.
 
-`assigned` prints ID, NAME, TENANT and DESCRIPTION for each role; the ID is what `revoke`
-takes. It needs `rbac:list-subject-roles`.
+`assigned` prints ID, NAME, TENANT, QUERY SET, LIMIT/MIN and DESCRIPTION for each role; the
+ID is what `revoke` takes. It needs `rbac:list-subject-roles`. When the account has an
+[own query set](#cfg-query-set--query-sets), a line after the list names it.
 
 ### cfg account bind-cert
 
@@ -1717,7 +1718,16 @@ cfg query-set delete <set-id>
 cfg role set-query-set <role-id> --query-set <set-id> --justification "<text>"
 cfg role set-query-limit <role-id> --per-minute <n> --justification "<text>"
 cfg role assigned --account <username>
+cfg account set-query-set <username> --query-set <set-id> --justification "<text>"
+cfg account set-query-set <username> --remove --justification "<text>"
+cfg account show-query-set <username>
 ```
+
+`cfg account set-query-set` gives an account its own query set, or takes it away with
+`--remove`. Give exactly one of `--query-set` and `--remove`. cfg looks the account up by
+username, which needs `account:get`. The change needs `rbac:assign-role` and a passkey tap,
+and automation cannot do it. `cfg account show-query-set` shows the own set and needs
+`account:get` and `rbac:list-subject-roles`.
 
 `cfg query-set create --help` lists the flags and the YAML file fields (`name`,
 `description`, `tenant_id`, `fact_kinds`, `tables`, `allow_raw`). `allow_raw` allows raw queries,
@@ -1731,7 +1741,9 @@ alone, so a permission change made to the same role at the same time is kept.
 `cfg role set-query-limit` sets the questions one holder of the role may ask in a minute (1 to
 6000); it asks for a passkey tap too, and automation cannot do it. `POST /api/v1/query`
 and `POST /api/v1/query/raw` count the questions and enforce the limit.
-`cfg role assigned` shows the set and limit of each role. For the Tenant Agent role, and what
+`cfg role assigned` shows the set and limit of each role. When the account has an own set, a
+line after the list names it and says that it decides alone, in place of the sets of the
+roles. With `--output json` it prints the roles only. For the Tenant Agent role, and what
 to do for an existing tenant, see [Query limit](../api/rest-api.md#query-limit).
 
 ### Query sets in the web console
@@ -1744,6 +1756,11 @@ before without a kind. The **Roles** tab of **Accounts** shows the query set and
 changes them, with a justification. Each change asks for a passkey tap. The page offers a change
 only to a root-scope account, or to an account whose own permissions include it and that can
 read its own account record.
+
+On the **Accounts** tab, the expanded row of an account shows its own query set. It says either
+"No own set: the sets of the roles count", or names the set that counts alone in place of the
+sets of the roles. **Change own query set** sets or removes it, with a justification and a
+passkey tap. A person who may not read the value does not see this part of the row.
 
 ## Agent software authenticator
 
