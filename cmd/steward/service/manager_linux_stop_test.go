@@ -107,6 +107,22 @@ func TestDisableAndRemoveUnit_KeepsTheStartOfAUnitThatStays(t *testing.T) {
 	}
 }
 
+// A unit that can be neither deleted nor enabled again: the error says both.
+func TestDisableAndRemoveUnit_ReportsAFailedEnable(t *testing.T) {
+	useFakeSystemctl(t, `case "$1" in
+is-enabled) echo enabled ;;
+enable) echo unit is masked; exit 1 ;;
+esac`)
+	unit := filepath.Join(t.TempDir(), "cfgms-steward.service")
+	require.NoError(t, os.MkdirAll(filepath.Join(unit, "kept"), 0700))
+
+	err := disableAndRemoveUnit(unit)
+
+	require.ErrorContains(t, err, "failed to remove systemd unit")
+	assert.ErrorContains(t, err, "systemctl enable "+linuxServiceName+" failed")
+	assert.ErrorContains(t, err, "unit is masked")
+}
+
 func TestDisableAndRemoveUnit_RemovesTheUnit(t *testing.T) {
 	logPath := useSystemctlOfAUnit(t, "enabled")
 	unit := filepath.Join(t.TempDir(), "cfgms-steward.service")

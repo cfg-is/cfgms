@@ -1192,3 +1192,11 @@ func TestHeartbeatLauncherPlacementWire_InvalidUTF8(t *testing.T) {
 	assert.Equal(t, "failed", got.LauncherPlacementState)
 	assert.Equal(t, "schtasks /Run:  access denied", got.LauncherPlacementError)
 }
+
+func TestLocalCapabilitiesAddsOptionalFeatures(t *testing.T) {
+	assert.NotContains(t, LocalCapabilities("steward-1").Features, types.FeatureRemoteRemoval)
+	got := LocalCapabilities("steward-1", types.FeatureRemoteRemoval).Features
+	assert.Equal(t, []string{types.FeatureLockedLibraryRun, types.FeaturePersonRunVerified, types.FeatureRemoteRemoval}, got)
+	assert.Equal(t, "remote_removal_v1", types.FeatureRemoteRemoval)
+	assert.Contains(t, types.NormalizeDeclaredFeatures(got), types.FeatureRemoteRemoval, "the controller keeps the name")
+}
