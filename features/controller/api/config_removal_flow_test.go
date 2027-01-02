@@ -36,6 +36,7 @@ import (
 
 	controllerapi "github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/features/controller/service"
+	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -218,7 +219,10 @@ func (s *flowSteward) waitConfigRemoved(t *testing.T, driver *controllerapi.Laun
 }
 
 func TestConfigRemovalFlow_DeletedConfigurationIsNoLongerEnforced(t *testing.T) {
-	ctrl := startFlowController(t)
+	// This controller makes its own RSA-4096 signing key. With the smaller key of the
+	// other flows the delete below can overtake the config sync of the PUT. Use
+	// startFlowController when this test waits for that sync (Issue #7774).
+	ctrl := startFlowControllerSigned(t, logging.NewNoopLogger(), flowAnyHTTPPort, func(*testing.T, string) string { return "" })
 	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)
 	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
 	steward := connectFlowSteward(t, ctrl.base, ctrl.registerFlowSteward(t, controllerapi.LauncherFlowTenant), driver.PublisherTrustStore())
