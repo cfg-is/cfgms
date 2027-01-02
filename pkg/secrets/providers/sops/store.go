@@ -391,34 +391,41 @@ func (s *SOPSSecretStore) CompareAndSwapIsClusterAtomic() bool {
 // it would block its transition permanently: nothing in this provider ever
 // removes an expired record, so the claim's TTL would be a documented fail-safe
 // that does not exist (Issue #3775).
-func (s *SOPSSecretStore) casCurrentVersion(ctx context.Context, tenantID, key string) (logical int, stored int64, err error) {
+//
+// For a request with ReplaceUnreadable, a record that is absent or can be read has the logical
+// version -1, which no caller can expect, and one that cannot be read has its stored version.
+func (s *SOPSSecretStore) casCurrentVersion(ctx context.Context, req *secretsif.SecretRequest) (logical int, stored int64, err error) {
 	configKey := &cfgconfig.ConfigKey{
-		TenantID:  tenantID,
+		TenantID:  req.TenantID,
 		Namespace: "secrets",
-		Name:      key,
+		Name:      req.Key,
 	}
 
 	existing, err := s.configStore.GetConfig(ctx, configKey)
 	if err != nil {
 		if errors.Is(err, cfgconfig.ErrConfigNotFound) {
+			if req.ReplaceUnreadable {
+				return -1, 0, nil
+			}
 			return 0, 0, nil
 		}
 		return 0, 0, fmt.Errorf("failed to read current secret version: %w", err)
 	}
 
-	plaintext, err := s.decrypt(existing.Data, tenantID, key)
-	if err != nil {
+	secret, err := s.openStoredSecret(existing.Data, req.TenantID, req.Key)
+	switch {
+	case req.ReplaceUnreadable && err != nil:
+		return int(existing.Version), existing.Version, nil
+	case req.ReplaceUnreadable:
+		return -1, existing.Version, nil
+	case err != nil:
 		// The record exists but cannot be authenticated. Surface it rather than
 		// treating an unreadable record as absent, which would let a caller
 		// overwrite something it could not verify.
-		return 0, 0, fmt.Errorf("failed to decrypt current secret for compare-and-swap: %w", err)
-	}
-	var secret secretsif.Secret
-	if err := json.Unmarshal(plaintext, &secret); err != nil {
-		return 0, 0, fmt.Errorf("failed to unmarshal current secret for compare-and-swap: %w", err)
+		return 0, 0, fmt.Errorf("failed to read current secret for compare-and-swap: %w", err)
 	}
 
-	if s.isExpired(&secret) {
+	if s.isExpired(secret) {
 		return 0, existing.Version, nil
 	}
 	return int(existing.Version), existing.Version, nil
@@ -487,7 +494,7 @@ func (s *SOPSSecretStore) CompareAndSwapSecret(ctx context.Context, key string, 
 // write, the write matches nothing and this reports a lost race, exactly as if the
 // read had never happened.
 func (s *SOPSSecretStore) compareAndSwapConditional(ctx context.Context, expectedVersion int, req *secretsif.SecretRequest) (int, bool, error) {
-	logical, stored, err := s.casCurrentVersion(ctx, req.TenantID, req.Key)
+	logical, stored, err := s.casCurrentVersion(ctx, req)
 	if err != nil {
 		return 0, false, err
 	}
@@ -517,7 +524,7 @@ func (s *SOPSSecretStore) compareAndSwapConditional(ctx context.Context, expecte
 // no conditional-write primitive. The caller must already hold the
 // tenant+key-scoped file lock.
 func (s *SOPSSecretStore) compareAndSwapUnderLock(ctx context.Context, expectedVersion int, req *secretsif.SecretRequest) (int, bool, error) {
-	logical, _, err := s.casCurrentVersion(ctx, req.TenantID, req.Key)
+	logical, _, err := s.casCurrentVersion(ctx, req)
 	if err != nil {
 		return 0, false, err
 	}
@@ -843,22 +850,22 @@ func (s *SOPSSecretStore) ListSecrets(ctx context.Context, filter *secretsif.Sec
 		if filter.KeyPrefix != "" && !strings.HasPrefix(config.Key.Name, filter.KeyPrefix) {
 			continue
 		}
-		plaintext, decryptErr := s.decrypt(config.Data, config.Key.TenantID, config.Key.Name)
-		if decryptErr != nil {
-			// A listing skips a record it cannot open rather than failing outright:
-			// one corrupt or foreign-keyed record must not hide every other secret
-			// (e.g. take down all API-key authentication). Direct reads
-			// (getSecretWithTenant) still fail closed on the same condition. The
-			// record name is not logged: it may be a credential hash.
-			logging.ForComponent("secrets").Warn("Skipping secret that failed to decrypt while listing",
-				"tenant_id", logging.SanitizeLogValue(config.Key.TenantID))
-			continue
-		}
-		// Parse secret to get metadata
-		var secret secretsif.Secret
-		if err := json.Unmarshal(plaintext, &secret); err != nil {
-			logging.ForComponent("secrets").Warn("Skipping secret that failed to parse while listing",
-				"tenant_id", logging.SanitizeLogValue(config.Key.TenantID))
+		secret, err := s.openStoredSecret(config.Data, config.Key.TenantID, config.Key.Name)
+		if err != nil {
+			if filter.IncludeUnreadable {
+				metadata = append(metadata, &secretsif.SecretMetadata{
+					Key: config.Key.Name, TenantID: config.Key.TenantID, Version: int(config.Version), Unreadable: true,
+				})
+				continue
+			}
+			// Without IncludeUnreadable a listing skips a record it cannot open rather than
+			// failing outright: one such record must not hide every other secret (e.g. take
+			// down all API-key authentication). Direct reads (getSecretWithTenant) fail
+			// closed on the same condition. The record name is not logged: it may be a
+			// credential hash.
+			logging.ForComponent("secrets").Warn("Skipping a secret that cannot be read while listing",
+				"tenant_id", logging.SanitizeLogValue(config.Key.TenantID),
+				"error", logging.SanitizeLogValue(err.Error()))
 			continue
 		}
 
@@ -872,22 +879,13 @@ func (s *SOPSSecretStore) ListSecrets(ctx context.Context, filter *secretsif.Sec
 		}
 
 		// Skip expired secrets unless IncludeExpired is true
-		if !filter.IncludeExpired && s.isExpired(&secret) {
+		if !filter.IncludeExpired && s.isExpired(secret) {
 			continue
 		}
 
 		// Check metadata filters
-		if len(filter.Metadata) > 0 {
-			match := true
-			for k, v := range filter.Metadata {
-				if secret.Metadata[k] != v {
-					match = false
-					break
-				}
-			}
-			if !match {
-				continue
-			}
+		if !filter.MatchesMetadata(secret.Metadata) {
+			continue
 		}
 
 		metadata = append(metadata, &secretsif.SecretMetadata{
@@ -910,6 +908,19 @@ func (s *SOPSSecretStore) ListSecrets(ctx context.Context, filter *secretsif.Sec
 	}
 
 	return metadata, nil
+}
+
+// openStoredSecret decrypts and parses the stored form of one record.
+func (s *SOPSSecretStore) openStoredSecret(data []byte, tenantID, key string) (*secretsif.Secret, error) {
+	plaintext, err := s.decrypt(data, tenantID, key)
+	if err != nil {
+		return nil, err
+	}
+	var secret secretsif.Secret
+	if err := json.Unmarshal(plaintext, &secret); err != nil {
+		return nil, errors.New("decrypted secret does not parse")
+	}
+	return &secret, nil
 }
 
 // GetSecrets retrieves multiple secrets

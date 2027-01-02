@@ -75,6 +75,17 @@ certificates are revoked. When the old identity can never connect again, the lin
 completed: ban the copy. The device needs a new device key to register as a new steward: run
 `cfgms-steward prepare-image` on it, then start the service with a valid registration token.
 
+**`rotate-credentials` reports that certificates of the steward can still be valid.** Run it again.
+One reason is a record on the steward's certificates that the controller cannot read. The controller
+then revokes the certificates that it knows and replaces the record, so that the next run can
+succeed. When the command fails in this way again, the node that answers could not finish; its error
+log names the cause ([Records of steward certificates](../architecture/controller-operating-model.md#records-of-steward-certificates)).
+
+When the next run reports `STEWARD_CERTIFICATES_NOT_FOUND`, follow the steps above, also the one for
+the policy `reject`. Look at `cfg steward refresh list` under the policy `auto_accept` too: the
+refresh can wait there for your approval although the policy accepts it. Verify the machine that sent
+it before you approve it.
+
 **Limit for file-backed keys.** If the device key is stored in a file
 (`key_protection_level: file`), a copy that has the key can also file a refresh
 request. Approve only after verifying the machine that asked. Hardware-backed keys

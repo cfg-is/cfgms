@@ -32,8 +32,8 @@ var machineProgramData, machineHasProgramData = os.LookupEnv("ProgramData")
 func MachineProgramData() (string, bool) { return machineProgramData, machineHasProgramData }
 
 func TestMain(m *testing.M) {
-	// Each test builds and drops a whole server. At the default rate 14 % of the CPU time
-	// of a run went to the collector (profile in Issue #7714).
+	// Most tests build and drop a whole server, so the collector has much to do. A higher
+	// rate lets the heap grow further between two collections and saves CPU time.
 	debug.SetGCPercent(400)
 
 	os.Exit(runTests(m))

@@ -106,8 +106,8 @@ func startFlowControllerLogged(t *testing.T, logger logging.Logger, httpAddr str
 
 // startFlowControllerSigned is startFlowControllerLogged with provision, which may put a
 // config-signing certificate into the certificate directory it gets, between controller
-// --init and server.New. It returns the serial number of the certificate, which server.New
-// must adopt, or "" for none.
+// --init and server.New. provision returns the serial number of that certificate, which
+// server.New must adopt, or "" for none.
 //
 //duplication:justified cmd/cfg/cmd/approved_key_journey_linux_test.go -- startJourneyController is a _test.go helper of another package, which cannot be imported; this one adds the transport and registration settings a connected steward needs
 func startFlowControllerSigned(t *testing.T, logger logging.Logger, httpAddr string, provision func(t *testing.T, certPath string) string, adjust ...func(*controllerConfig.Config)) *flowController {

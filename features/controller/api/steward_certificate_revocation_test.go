@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -820,6 +821,256 @@ func TestStewardRevocation_StoreFailureIsNeverASuccess(t *testing.T) {
 			})
 		})
 	}
+}
+
+// makeUnreadable stores the record key under an encryption key that the nodes do not have.
+func (f *revocationCluster) makeUnreadable(t *testing.T, secretType, key string) {
+	t.Helper()
+	nodesKey := os.Getenv("CFGMS_SECRETS_KEY_FILE")
+	t.Setenv("CFGMS_SECRETS_KEY_FILE", writeTestSecretsKey(t))
+	cfg := *f.first.server.cfg
+	cfg.HA = nil // the flat-file store of the tests opens on a single node only
+	store, err := NewSecretStore(&cfg)
+	require.NoError(t, err)
+	t.Setenv("CFGMS_SECRETS_KEY_FILE", nodesKey)
+	defer func() { require.NoError(t, store.Close()) }()
+	require.NoError(t, store.StoreSecret(context.Background(), certificateRecordRequest(secretType, key, "", map[string]string{})))
+}
+
+// requireFailedRevocation checks the answer and the audit event of a caller whose revocation
+// failed after it had revoked serials.
+func (f *revocationCluster) requireFailedRevocation(t *testing.T, caller revocationCaller, rec *httptest.ResponseRecorder, serials []string) {
+	t.Helper()
+	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	events := f.env(f.second).auditActions(t, caller.failureAudit)
+	require.Len(t, events, 1)
+	assert.Equal(t, business.AuditResultFailure, events[0].Result)
+	f.requireRevocation(t, true, serials...)
+}
+
+// requireNextActionSucceeds repeats the action of caller after it failed. A move has moved the
+// identity already, so a rotation follows it. A repair needs a new request.
+func (f *revocationCluster) requireNextActionSucceeds(t *testing.T, caller revocationCaller) {
+	t.Helper()
+	if caller.deviceMoves {
+		caller.call = callRotate
+	}
+	if f.repair.repairID != "" {
+		f.repair.repairID = f.env(f.second).requestRepair(t, revSubject, nil).RepairID
+	}
+	rec := caller.call(t, f, f.second)
+	assert.Less(t, rec.Code, http.StatusMultipleChoices, rec.Body.String())
+}
+
+// The record of an older certificate cannot be read. Every known certificate is revoked, the action
+// fails, and the next one succeeds.
+func TestStewardRevocation_UnreadableRecord(t *testing.T) {
+	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
+		older := provisionedSerial(t, f.first, caller.subject)
+		serials := []string{older, provisionedSerial(t, f.first, caller.subject), provisionedSerial(t, f.first, caller.subject)}
+		status := f.record(t, caller.subject).Status
+		f.makeUnreadable(t, stewardCertificateSecretType, stewardCertificateRecordPrefix(caller.subject)+older)
+
+		f.requireFailedRevocation(t, caller, caller.call(t, f, f.second), serials)
+		assert.Equal(t, status, f.record(t, caller.subject).Status)
+		if caller.companion != "" {
+			assert.Equal(t, business.StewardStatusTampered, f.record(t, caller.companion).Status)
+			f.requireRevocation(t, false, f.companion)
+		}
+		assert.Len(t, stewardRecords(t, f.second, caller.subject), len(serials))
+
+		f.requireNextActionSucceeds(t, caller)
+	})
+}
+
+// The entry on the current certificate cannot be read. The next action succeeds once a node knows
+// the current certificate again.
+func TestStewardRevocation_UnreadableEntry(t *testing.T) {
+	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
+		serial := provisionedSerial(t, f.first, caller.subject)
+		status := f.record(t, caller.subject).Status
+		f.entryUnreadable(t, caller.subject)
+
+		f.requireFailedRevocation(t, caller, caller.call(t, f, f.second), []string{serial})
+		assert.Equal(t, status, f.record(t, caller.subject).Status)
+		entry := currentOf(t, f.first, caller.subject)
+		assert.Empty(t, entry.serials())
+		assert.True(t, entry.ApprovalRequired)
+
+		renewed := provisionedSerial(t, f.first, caller.subject)
+		f.requireNextActionSucceeds(t, caller)
+		f.requireRevocation(t, true, renewed)
+	})
+}
+
+// entryUnreadable makes the entry on the current certificate of stewardID one that cannot be read.
+func (f *revocationCluster) entryUnreadable(t *testing.T, stewardID string) {
+	t.Helper()
+	f.makeUnreadable(t, currentStewardCertificateSecretType, currentStewardCertificateKeyPrefix+stewardID)
+}
+
+// A record that can be read and does not say its serial or its type is revoked by its name.
+func TestStewardRevocation_RecordWithoutContent(t *testing.T) {
+	f := newRevocationCluster(t)
+	addActive(t, f)
+	older := provisionedSerial(t, f.first, revSubject)
+	current := provisionedSerial(t, f.first, revSubject)
+	empty := certificateRecordRequest(stewardCertificateSecretType, stewardCertificateRecordPrefix(revSubject)+older, "", map[string]string{})
+	empty.Metadata = nil
+	require.NoError(t, f.first.server.secretStore.StoreSecret(context.Background(), empty))
+
+	assert.ElementsMatch(t, []string{older, current}, rotated(t, rotateOn(f.second, cloneTenant, revSubject)).RevokedSerials)
+	f.requireRevocation(t, true, older, current)
+}
+
+// The entry holds no earlier status, as one that was replaced. The rotation gives the status back that
+// it found itself.
+func TestStewardRotation_StatusComesFromTheRecordWhenTheEntryHasNone(t *testing.T) {
+	f := newRevocationCluster(t)
+	addActive(t, f)
+	ctx := context.Background()
+	rotation, err := f.first.server.beginRotation(ctx, f.record(t, revSubject))
+	require.NoError(t, err)
+	require.NoError(t, rotation.update(ctx, func(entry *currentStewardCertificate) error {
+		entry.StatusBefore = ""
+		return nil
+	}))
+
+	require.NoError(t, rotation.giveBack(ctx))
+	assert.Equal(t, business.StewardStatusActive, f.record(t, revSubject).Status)
+}
+
+// The action is repeated before a node knows the current certificate again.
+func TestStewardRevocation_UnreadableEntryRepeatedAtOnce(t *testing.T) {
+	f := newRevocationCluster(t)
+	addActive(t, f)
+	serial := provisionedSerial(t, f.first, revSubject)
+	f.entryUnreadable(t, revSubject)
+	require.Equal(t, http.StatusInternalServerError, rotateOn(f.second, cloneTenant, revSubject).Code)
+
+	requireNotFoundAnswer(t, rotateOn(f.first, cloneTenant, revSubject))
+	assert.Equal(t, business.StewardStatusActive, f.record(t, revSubject).Status)
+	f.requireRevocation(t, true, serial)
+}
+
+// The new entry has a higher rotation count than any entry before it, so a refresh that noted the
+// count earlier is withheld.
+func TestStewardRevocation_UnreadableEntryGetsAHigherCount(t *testing.T) {
+	f := newRevocationCluster(t)
+	addActive(t, f)
+	ctx := context.Background()
+	for range 2 {
+		provisionedSerial(t, f.first, revSubject)
+		rotated(t, rotateOn(f.second, cloneTenant, revSubject))
+		before := currentOf(t, f.first, revSubject).Rotation
+		f.entryUnreadable(t, revSubject)
+		require.NoError(t, f.second.server.replaceUnreadableEntry(ctx, revSubject))
+		assert.Greater(t, currentOf(t, f.first, revSubject).Rotation, before)
+		assert.ErrorIs(t, f.first.server.checkRotationCount(ctx, revSubject, before), errStewardChangedDuringRefresh)
+	}
+}
+
+// Another node replaces the entry and names a new certificate while an action runs that could not
+// read the entry. The action keeps what the other node wrote.
+func TestStewardRevocation_UnreadableEntryReplacedMeanwhile(t *testing.T) {
+	f := newRevocationCluster(t)
+	addActive(t, f)
+	provisionedSerial(t, f.first, revSubject)
+	f.entryUnreadable(t, revSubject)
+	store := f.second.failRecords()
+	store.prefixes = []string{}
+	var renewed string
+	store.beforeList = func() {
+		assert.Equal(t, http.StatusInternalServerError, rotateOn(f.first, cloneTenant, revSubject).Code)
+		renewed = provisionedSerial(t, f.first, revSubject)
+	}
+
+	_, err := f.second.server.revokeStewardCertificates(context.Background(), revSubject)
+	require.ErrorIs(t, err, errCertificateRecordUnreadable)
+	assert.Equal(t, renewed, currentOf(t, f.first, revSubject).LastIssued)
+	f.requireRevocation(t, true, renewed)
+	assert.Equal(t, []string{renewed}, rotated(t, rotateOn(f.first, cloneTenant, revSubject)).CurrentCertificate.Serials)
+}
+
+// Two rotations find the entry unreadable. The second one replaces nothing once the first has
+// begun, so the status from before both is given back at the end.
+func TestStewardRotation_TwoBeginOnAnUnreadableEntry(t *testing.T) {
+	f := newRevocationCluster(t)
+	addActive(t, f)
+	ctx := context.Background()
+	serial := provisionedSerial(t, f.first, revSubject)
+	f.entryUnreadable(t, revSubject)
+	store := f.second.failRecords()
+	store.prefixes = []string{}
+	var first *stewardRotation
+	store.beforeSwap = func() {
+		var err error
+		first, err = f.first.server.beginRotation(ctx, f.record(t, revSubject))
+		require.NoError(t, err)
+	}
+
+	second, err := f.second.server.beginRotation(ctx, f.record(t, revSubject))
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	assert.Equal(t, business.StewardStatusArchived, f.record(t, revSubject).Status)
+	for _, rotation := range []*stewardRotation{first, second} {
+		_, err := rotation.revoke(ctx)
+		require.ErrorIs(t, err, errCertificateRecordUnreadable)
+	}
+	require.ErrorIs(t, first.giveBack(ctx), errRotationOvertaken)
+	require.NoError(t, second.giveBack(ctx))
+	assert.Equal(t, business.StewardStatusActive, f.record(t, revSubject).Status)
+	f.requireRevocation(t, true, serial)
+}
+
+// A single node takes the newest certificate of its directory as the current one. It does so only
+// when it could read the entry and every record.
+func TestStewardRevocation_UnreadableOnASingleNode(t *testing.T) {
+	for name, record := range map[string][2]string{
+		"entry":                   {currentStewardCertificateSecretType, currentStewardCertificateKeyPrefix + revSubject},
+		"record":                  {stewardCertificateSecretType, stewardCertificateRecordPrefix(revSubject) + "4711"},
+		"record without a serial": {stewardCertificateSecretType, stewardCertificateRecordPrefix(revSubject) + "no-serial"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRevocationCluster(t)
+			f.first.server.cfg.HA = nil
+			addActive(t, f)
+			serial := provisionedSerial(t, f.first, revSubject)
+			f.makeUnreadable(t, record[0], record[1])
+
+			rec := rotateOn(f.first, cloneTenant, revSubject)
+			assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			assert.Equal(t, business.StewardStatusActive, f.record(t, revSubject).Status)
+			f.requireRevocation(t, true, serial)
+
+			rec = rotateOn(f.first, cloneTenant, revSubject)
+			if name == "record without a serial" {
+				assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+				return
+			}
+			assert.Equal(t, certificateRevokedBefore, rotated(t, rec).CurrentCertificate.State)
+		})
+	}
+}
+
+// The store takes no write of the new record, so the next action fails as well.
+func TestStewardRevocation_UnreadableRecordStays(t *testing.T) {
+	f := newRevocationCluster(t)
+	addActive(t, f)
+	older := provisionedSerial(t, f.first, revSubject)
+	current := provisionedSerial(t, f.first, revSubject)
+	f.makeUnreadable(t, stewardCertificateSecretType, stewardCertificateRecordPrefix(revSubject)+older)
+	store := f.second.failRecords()
+	store.writesOnly, store.prefixes = true, []string{stewardCertificateKeyPrefix}
+
+	for range 2 {
+		rec := rotateOn(f.second, cloneTenant, revSubject)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+		f.requireRevocation(t, true, older, current)
+	}
+	store.prefixes = []string{}
+	require.Equal(t, http.StatusInternalServerError, rotateOn(f.second, cloneTenant, revSubject).Code)
+	rotated(t, rotateOn(f.second, cloneTenant, revSubject))
 }
 
 func TestStewardRevocation_RenewalAfterTheOtherNodeReadTheEntry(t *testing.T) {
