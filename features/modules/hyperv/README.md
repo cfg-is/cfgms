@@ -469,7 +469,13 @@ The module then takes the VM for one on another host and makes nothing until the
 removed by hand.
 
 The record follows the disk: after a rename (`old_name`) it still names the file, and
-after a storage move that CFGMS made it names the file at the new place. A VM that
+after a storage move that CFGMS made it names the file at the new place. When `ha_role`
+is added to a VM on a Cluster Shared Volume, the host that has the VM takes the record
+to the [shared volume](#cluster-visible-provisioning-record-for-ha_role-vms-2447-adr-009-a14-option-a)
+before it registers the cluster role. When `ha_role` is removed, the record stays there
+and the module no longer reads it: a rebuild at the same `vhd_path` is then refused,
+before the VM is removed. So rebuild such a VM while `ha_role` is still declared, or use
+another `vhd_path` and remove a seed disk file that is left. A VM that
 never had a `source` block has no provisioning record, so its create is refused by any
 file at `vhd_path`.
 
@@ -531,7 +537,10 @@ attempt; surface-and-wait is the only behavior on an unattributable in-progress
 record.
 
 Routing is automatic and scoped: only `ha_role`+CSV VMs use the CSV store; every
-other VM keeps the configured host-local store, unchanged. The record is written
+other VM keeps the configured host-local store, unchanged. When `ha_role` is added to
+a VM that exists, the host that has the VM takes the record from its host-local store to
+the CSV before it registers the role, unless a record of another node is there. The
+record is written
 crash-safely (temp file + atomic rename) so a failover reading it mid-write never
 observes a truncated record. Reads of the **cluster-visible** record are
 **fail-loud** — if it cannot be read, creation does not proceed while the cluster
