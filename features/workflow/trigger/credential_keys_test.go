@@ -189,6 +189,8 @@ func TestAuditUndoLost_WriteStaysAndIsReported(t *testing.T) {
 	require.Len(t, auditor.events, 1)
 	assert.Equal(t, SetupAuditFailure, auditor.events[0].Result)
 	assert.Equal(t, "audit_failed_not_undone", auditor.events[0].Reason)
+	assert.True(t, auditor.events[0].Settled, "the change stays")
+	assert.NotNil(t, auditor.events[0].Previous)
 	assert.False(t, scheduledFor(t, a, "w-1"), "the old trigger is not registered again")
 	a.mutex.RLock()
 	assert.Equal(t, TriggerStatusError, a.triggers["w-1"].Status, "the copy is left for the next reconcile")
@@ -315,6 +317,8 @@ func TestRegisterUndoLost_WriteStaysAndIsReported(t *testing.T) {
 	last := auditor.events[len(auditor.events)-1]
 	assert.Equal(t, SetupAuditFailure, last.Result)
 	assert.Equal(t, "register_failed_not_undone", last.Reason)
+	assert.True(t, last.Settled, "the change stays")
+	assert.NotNil(t, last.Previous)
 	for _, ev := range auditor.events {
 		assert.NotEqual(t, SetupAuditSuccess, ev.Result, "the update is not audited as done")
 	}

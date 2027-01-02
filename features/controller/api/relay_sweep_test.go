@@ -170,7 +170,7 @@ var relaySweepRequired200MSP = []string{
 	"/api/v1/accounts", "/api/v1/api-keys", "/api/v1/audit/entries", "/api/v1/clusters",
 	"/api/v1/configs", "/api/v1/credential-requests", "/api/v1/enrolment-tokens", "/api/v1/fleet/health",
 	"/api/v1/monitoring/anomalies", "/api/v1/monitoring/config", "/api/v1/monitoring/health",
-	"/api/v1/osquery/catalog", "/api/v1/rbac/permissions", "/api/v1/rbac/roles",
+	"/api/v1/rbac/permissions", "/api/v1/rbac/roles",
 	"/api/v1/reports/compliance/status", "/api/v1/reports/dashboard/alerts", "/api/v1/reports/dashboard/overview",
 	"/api/v1/reports/dashboard/trends", "/api/v1/reports/drift/summary", "/api/v1/reports/templates",
 	"/api/v1/stewards", "/api/v1/stewards/connections/all", "/api/v1/stewards/{id}", "/api/v1/stewards/{id}/config/effective",

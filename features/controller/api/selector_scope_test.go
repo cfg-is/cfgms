@@ -102,6 +102,10 @@ func newSelFixture(t *testing.T) *selFixture {
 	require.NoError(t, server.persistAccount(ctx, acct, "test"))
 	server.cacheAccount(acct)
 	f.accountID = acct.ID
+	// The account may ask a live fact kind, more often than any test here asks.
+	askingKinds(t, server, acct.TenantID, "sel-ask", 6000, "uptime")
+	rec := assignVia(t, server, asRootCaller(), acct.ID, "sel-ask")
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 
 	server.certManager = newTLSTestCertManager(t)
 	server.blobStore = newFSBlobStore(t)
@@ -166,7 +170,7 @@ func (s *selJobStore) CreateBatchJob(ctx context.Context, job *business.BatchJob
 func (f *selFixture) principal(tenantID string) *Principal {
 	p := &Principal{
 		ID: f.accountID, Assurance: session.AssuranceStrong, CertSerial: "selector-test",
-		AccountBound: true, TenantID: tenantID, ImplicitAdmin: true,
+		AccountBound: true, TenantID: tenantID, ImplicitAdmin: true, Channel: AuthChannelWebCookie,
 	}
 	if tenantID == "" {
 		p.GlobalScope, p.RootScoped = true, true
@@ -246,8 +250,8 @@ func (f *selFixture) call(t *testing.T, route string, c selCall) selOutcome {
 	case "osquery":
 		dispatcher := &stubOsqueryDispatcher{}
 		s.SetOsqueryDispatcher(dispatcher)
-		out := f.serve(t, c, http.MethodPost, "/api/v1/osquery/query",
-			osqueryQueryRequest{CatalogID: "host_info", Selector: c.selector}, s.handleOsqueryQuery)
+		out := f.serve(t, c, http.MethodPost, "/api/v1/query",
+			fleetQueryRequest{Kind: "uptime", Selector: c.selector}, s.handleFleetQuery)
 		dispatcher.mu.Lock()
 		defer dispatcher.mu.Unlock()
 		for _, d := range dispatcher.calls {
@@ -796,9 +800,18 @@ func TestSelectorScope_RunRecordKeepsTheNamedTenant(t *testing.T) {
 func TestSelectorScope_NoTenantManagerAcceptsOwnTenantOnly(t *testing.T) {
 	t.Parallel()
 	f := newSelFixture(t)
+	// Without a tenant manager a role of the root tenant cannot be shown to reach msp-a,
+	// so the question is asked by an account of msp-a.
+	askingKinds(t, f.server, "msp-a", "sel-ask-msp", 6000, "uptime")
+	mspAsker := askingAccount(t, f.server, "sel-asker-msp", "msp-a", "sel-ask-msp")
 	f.server.tenantManager = nil
+	fixtureAccount := f.accountID
 	for _, route := range selAllRoutes {
 		t.Run(route, func(t *testing.T) {
+			f.accountID = fixtureAccount
+			if route == "osquery" {
+				f.accountID = mspAsker.ID
+			}
 			f.requireMatched(t, route, selCall{tenant: "msp-a", selector: "msp-a/all"}, selMSP)
 			for _, selector := range []string{
 				"client-1/all", "msp-a/client-1/all", "root/msp-a/all", "msp-b/all", "msp-a//all",
@@ -818,7 +831,16 @@ func TestSelectorScope_ExactTenantLockRefusesDescendant(t *testing.T) {
 	for _, route := range selAllRoutes {
 		t.Run(route, func(t *testing.T) {
 			for _, selector := range []string{"client-1/all", "msp-a/client-1/all"} {
-				f.requireRefused(t, route, selCall{tenant: "msp-a", selector: selector, ctx: locked})
+				c := selCall{tenant: "msp-a", selector: selector, ctx: locked}
+				if route == "osquery" {
+					// The lock marks a script, which cannot ask about the fleet at all.
+					out := f.call(t, route, c)
+					require.Equal(t, http.StatusForbidden, out.status, "%v", out.body)
+					assert.Equal(t, "SCRIPT_CANNOT_ASK", out.code())
+					assert.Empty(t, out.targets)
+					continue
+				}
+				f.requireRefused(t, route, c)
 			}
 		})
 	}

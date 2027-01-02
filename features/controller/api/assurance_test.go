@@ -102,7 +102,7 @@ func TestPermissionAssurance_CatastrophicForwardDeclarations(t *testing.T) {
 		"publisher-trust:add",
 		"registration:approve-by-cidr", // Issue #2969: bulk CIDR approval
 		"tenant:approve-delete",        // Issue #3182: ADR-027 dual-control deletion approval
-		"osquery:execute",              // Issue #3569: catalog queries may reach sensitive host state
+		"osquery:execute",              // Issue #3569: a query may reach sensitive host state
 		"signing-credential:request",   // Issue #3687: mints a CSR-signing credential
 		"trigger:manage",               // Issue #6488: a trigger runs a workflow later, so it takes the same tap as running one
 		"trigger:create",               // ADR-036 Amendment 3: only a person with a tap creates a trigger
