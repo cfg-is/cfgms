@@ -166,6 +166,12 @@ type hypervModule struct {
 	// move-record check and the dispatch+mark are one atomic step (#5365).
 	storageMoveLocks keyedMutex
 
+	// setVMLocks serialises setVM per VM name: the monitor's targeted reconciles
+	// run beside the convergence loop on this one instance. The second one waits,
+	// and does not take the record of a create that still runs on this host for
+	// one that was cut off.
+	setVMLocks keyedMutex
+
 	// checkpointDesired maps a VM name to the authored `checkpoints` block last
 	// seen for it, so getVM's compliance echo is policy-aware (#2627). It is
 	// keyed by VM name and mutex-guarded because the factory caches ONE module
