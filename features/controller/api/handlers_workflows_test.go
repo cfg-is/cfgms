@@ -33,16 +33,18 @@ import (
 func newTestWorkflowHandler(t *testing.T) (*WorkflowHandler, cfgconfig.ConfigStore) {
 	t.Helper()
 
-	storageManager := pkgtesting.SetupTestStorage(t)
-	configStore := storageManager.GetConfigStore()
+	configStore := pkgtesting.SetupTestStorage(t).GetConfigStore()
+	return newWorkflowHandlerOn(configStore), configStore
+}
 
+// newWorkflowHandlerOn returns a handler whose workflows are in configStore.
+func newWorkflowHandlerOn(configStore cfgconfig.ConfigStore) *WorkflowHandler {
 	logger := logging.NewNoopLogger()
 	// Runs are held to the version's permission list in the same store, as in production.
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil,
 		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(configStore)))
 
-	handler := withStartCheck(NewWorkflowHandler(engine, configStore, nil, logger))
-	return handler, configStore
+	return withStartCheck(NewWorkflowHandler(engine, configStore, nil, logger))
 }
 
 // withStartCheck wires the one start check (Server.authorizeRunStart) on a handler built

@@ -33,6 +33,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -180,6 +181,7 @@ func buildTestServerWithConfig(t *testing.T, seedRoot bool, mutate func(*config.
 		nil,      // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
+	recordStorage(t, server, storageManager)
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -260,6 +262,7 @@ func setupRouteTestServer(t *testing.T) *Server {
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
+	recordStorage(t, server, storageManager)
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1094,6 +1097,7 @@ func setupTestServerWithLogger(t *testing.T, logger logging.Logger) *Server {
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
+	recordStorage(t, server, storageManager)
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -2384,6 +2388,28 @@ const testRootTenantID = "root"
 // testTenantStores maps a test server's tenant manager to the store behind it, so
 // a test can write a tenant shape the manager itself refuses.
 var testTenantStores sync.Map // *tenant.Manager -> tenant.Store
+
+// testServerStorages maps a test server to the storage manager behind it while the
+// server's test runs.
+var testServerStorages sync.Map // *Server -> *interfaces.StorageManager
+
+// recordStorage names storage as the storage manager behind server for storageOf.
+func recordStorage(t *testing.T, server *Server, storage *interfaces.StorageManager) {
+	t.Helper()
+	testServerStorages.Store(server, storage)
+	t.Cleanup(func() { testServerStorages.Delete(server) })
+}
+
+// storageOf returns the storage manager behind server, so that a fixture can give the
+// server one more store of it, as the composition root does. A server whose builder
+// does not call recordStorage gets a new storage.
+func storageOf(t *testing.T, server *Server) *interfaces.StorageManager {
+	t.Helper()
+	if storage, ok := testServerStorages.Load(server); ok {
+		return storage.(*interfaces.StorageManager)
+	}
+	return pkgtesting.SetupTestStorage(t)
+}
 
 // seedLegacyTopLevelTenant writes a second tenant with no parent straight to the
 // store, the shape of a deployment seeded before the single-root rule (Issue

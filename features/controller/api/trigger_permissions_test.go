@@ -19,7 +19,6 @@ import (
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // permissionIndependenceFixture serves the real workflow routes and the real trigger
@@ -36,12 +35,12 @@ func newPermissionIndependenceFixture(t *testing.T) *permissionIndependenceFixtu
 	server := setupTestServer(t)
 	prepareSelectedTenantServer(t, server)
 
-	triggerStore := pkgtesting.SetupTestStorage(t).GetTriggerStore()
+	triggerStore := storageOf(t, server).GetTriggerStore()
 	require.NotNil(t, triggerStore)
 	mgr := trigger.NewControllerTriggerManager(nil, &recordingWorkflowTrigger{})
 	mgr.SetPersistence(triggerStore, server.secretStore)
 
-	h, _ := newTestWorkflowHandler(t)
+	h := newWorkflowHandlerOn(storageOf(t, server).GetConfigStore())
 	h.triggerAPI = trigger.NewAPIHandler(mgr)
 	h.triggerManager = mgr
 	h.SetRequirePermFn(server.requirePermission)
