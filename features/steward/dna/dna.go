@@ -102,7 +102,8 @@ func WithPDCEmulatorResolver(r PDCEmulatorResolver) CollectorOption {
 //
 // Facts are read on three schedules. The operating system version, the kernel
 // and the domain membership are light reads made on every Collect and
-// RawAttributes. Software, security and network facts are re-read at most once
+// RawAttributes; the Windows firewall profiles are read on every Collect.
+// Software, security and network facts are re-read about once
 // per slow-collection interval, and processor, memory, motherboard and boot time
 // once per hardware interval; both re-reads run in a background goroutine that
 // Collect starts, so no caller waits for them. Disks are read once.
@@ -217,7 +218,8 @@ const lightReadTimeout = 10 * time.Second
 const lightMaxAgeIntervals = 2
 
 // bootTimeTolerance is the smallest change of the boot instant that replaces the
-// held one. A smaller difference is a correction of the clock, not a new boot.
+// held one. A new boot ends the process, so any change is a correction of the
+// clock; a small one is ignored.
 const bootTimeTolerance = 5 * time.Minute
 
 // The attribute keys each light read owns.
@@ -357,6 +359,9 @@ func (c *Collector) Collect(ctx context.Context) (*commonpb.DNA, error) {
 
 	attributes := c.gatherAttributes(ctx)
 
+	// Read the firewall profiles; on Windows this waits up to 10 seconds for WMI
+	firewall := c.collectFirewallProfiles(ctx)
+
 	// Source-selection gate (ADR-017 Amendment 3, Issue #3565): a single
 	// deterministic per-cycle decision — osquery if active and healthy, gatherer
 	// otherwise. The source and its label are set together, never split:
@@ -391,6 +396,9 @@ func (c *Collector) Collect(ctx context.Context) (*commonpb.DNA, error) {
 	// supplied the other host facts.
 	c.firstSoftware.Do(func() { c.keepSoftware(c.collectInstalledSoftware(ctx)) })
 	hostFragments = c.appendSoftwareFragment(hostFragments, &hostEnvelopes)
+
+	// The firewall profiles too, as read in this collection.
+	hostFragments = c.appendFirewallFragment(hostFragments, &hostEnvelopes, firewall)
 
 	// Build the sorted manifest and compute the aggregate root for partial-sync.
 	var manifest []*commonpb.ManifestEntry
@@ -927,7 +935,7 @@ func (c *Collector) refreshHardware(ctx context.Context) {
 		}
 	}
 	boot := c.readBootTime(readCtx, hw)
-	// Cancelled means Stop: the next run of another process reads anew.
+	// Cancelled means Stop: no later run uses this read.
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return
 	}
@@ -1052,6 +1060,35 @@ func (c *Collector) appendSoftwareFragment(
 	return append(fragments, fragment)
 }
 
+// appendFirewallFragment adds the host:firewall fragment of obs, which is nil
+// when the platform has no firewall profiles.
+func (c *Collector) appendFirewallFragment(
+	fragments []*commonpb.Fragment, envelopes *map[string]*commonpb.FragmentEnvelope, obs *firewallObservation,
+) []*commonpb.Fragment {
+	if obs == nil {
+		return fragments
+	}
+	fragment, envelope, err := firewallFragment(*obs)
+	if err != nil {
+		c.logger.Error("Failed to build the firewall fragment",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return fragments
+	}
+	if *envelopes == nil {
+		*envelopes = make(map[string]*commonpb.FragmentEnvelope)
+	}
+	(*envelopes)[fragment.FragmentId] = envelope
+	return append(fragments, fragment)
+}
+
+// networkCollector returns the given network collector, or that of the platform.
+func (c *Collector) networkCollector() NetworkCollector {
+	if c.network != nil {
+		return c.network
+	}
+	return NewNetworkCollector()
+}
+
 // collectNetworkInfo copies the cached network facts into attributes, reading
 // them first if no caller has yet.
 func (c *Collector) collectNetworkInfo(_ context.Context, attributes map[string]string) {
@@ -1102,10 +1139,7 @@ func (c *Collector) keepNetwork(read map[string]string) {
 // readNetwork collects network configuration information using platform-specific collectors.
 func (c *Collector) readNetwork(ctx context.Context) map[string]string {
 	attributes := make(map[string]string)
-	netCollector := c.network
-	if netCollector == nil {
-		netCollector = NewNetworkCollector()
-	}
+	netCollector := c.networkCollector()
 
 	for _, read := range []struct {
 		name    string
@@ -1122,6 +1156,22 @@ func (c *Collector) readNetwork(ctx context.Context) map[string]string {
 		}
 	}
 	return attributes
+}
+
+// collectFirewallProfiles reads the firewall profiles for the host:firewall
+// fragment. It returns nil when the network collector has no such profiles.
+func (c *Collector) collectFirewallProfiles(ctx context.Context) *firewallObservation {
+	source, ok := c.networkCollector().(firewallProfilesSource)
+	if !ok {
+		return nil
+	}
+	profiles, err := source.FirewallProfiles(ctx)
+	if err != nil {
+		c.logger.Error("Failed to read the firewall profiles",
+			"error", logging.SanitizeLogValue(err.Error()))
+		profiles = unknownFirewallProfiles()
+	}
+	return &firewallObservation{profiles: profiles, readAt: time.Now()}
 }
 
 // collectDirectoryRoleInfo collects ad_pdc_emulator on the baseline fast path, so

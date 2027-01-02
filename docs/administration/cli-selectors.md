@@ -47,7 +47,7 @@ different keys can repeat.
 
 Every route and command that takes a selector refuses one that does not parse. The
 message names the repeated term, except where the route answers with a fixed text: the
-steward list with `?q=` (the web search box), an osquery query, the set-up of a
+steward list with `?q=` (the web search box), a question about the fleet, the set-up of a
 workflow trigger, and the step of a script run that reads its targets.
 
 ---
@@ -77,6 +77,25 @@ connects or the entry expires.
 The controller applies the same rule to the API routes, a config push and a script
 step of a workflow included; see
 [Targets of an action](../api/rest-api.md#action-targets).
+
+A selector on DNA, such as `os:linux`, cannot decide a steward whose stored DNA the
+controller needs and cannot read. Such a steward is left out. When the answer of the
+controller reports that, `cfg` prints a warning to stderr:
+
+```
+Warning: 2 stewards were left out because their stored DNA cannot be read: steward-a, steward-b
+```
+
+When the controller cannot read the tags it keeps for a steward, a `tag:` term matches the steward
+only by a tag in its DNA, and a `dna.tags:` term does not match it. A steward that does not match,
+but matches every term that is not on tags, has a warning of its own:
+
+```
+Warning: 1 steward was left out because its tags cannot be read: steward-c
+```
+
+`cfg steward list` shows `(DNA unreadable)` in the HOSTNAME column of a steward with unread DNA. See
+[Stewards a selector could not decide](../api/rest-api.md#undecided-stewards).
 
 ---
 
@@ -184,7 +203,7 @@ answer is `503`. No steward is matched and nothing runs.
 stewards the caller may not read, and a path that does not resolve matches no
 steward. A command that resolves its selector first therefore reports that it
 matched no stewards. An API request that acts on stewards (a batch job, an
-upgrade, an osquery query, an ad-hoc command, a config push, an operator-payload
+upgrade, a question about the fleet, an ad-hoc command, a config push, an operator-payload
 signature) needs an active crossing into the MSP the path names, or into a
 tenant below it that is the named tenant or above it. Without one, a root caller
 subject to the tenant-crossing boundary gets the crossing challenge for that

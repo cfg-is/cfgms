@@ -36,8 +36,9 @@ var ErrPublicationCallsNotBound = errors.New("a called workflow is not bound")
 var ErrPublicationRevoked = errors.New("what the signer set up was revoked")
 
 // ErrPublicationCheckUnavailable is wrapped, beside ErrPublicationInvalid, when the
-// revocation record or the signer account could not be read: the Publication does not
-// verify, and nothing was found wrong with it.
+// revocation record or the signer account could not be read, or it could not be decided
+// whether the signing credential is permitted: the Publication does not verify, and its
+// signature was not found wrong.
 var ErrPublicationCheckUnavailable = errors.New("the publication could not be checked")
 
 // PublicationSigner is the signer account as the controller holds it right now: the live
@@ -48,7 +49,8 @@ type PublicationSigner interface {
 	// VerifyAssertion checks the stored assertion against envelope under the account's
 	// registered credential key, including origin, rpIdHash, user presence and user
 	// verification. It fails when the credential is no longer registered to the account
-	// or its type is no longer permitted.
+	// or its type is no longer permitted. The error wraps ErrPublicationCheckUnavailable
+	// when it could not be decided whether that credential is permitted.
 	VerifyAssertion(envelope operatorpayload.Envelope, p *Publication) error
 }
 
@@ -181,7 +183,7 @@ func verifyPublicationSigner(ctx context.Context, env operatorpayload.Envelope, 
 		return fmt.Errorf("%w: signer account is unavailable", ErrPublicationInvalid)
 	}
 	if err := signer.VerifyAssertion(env, p); err != nil {
-		return fmt.Errorf("%w: %v", ErrPublicationInvalid, err)
+		return fmt.Errorf("%w: %w", ErrPublicationInvalid, err)
 	}
 	return nil
 }

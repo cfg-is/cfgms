@@ -84,7 +84,7 @@ VM resource configuration fields (`vm:<name>`):
 |-------|------|----------|-------------|
 | `memory_mb` | integer | Yes (create) | Startup memory in MiB |
 | `cpu_count` | integer | Yes (create) | Number of virtual processors |
-| `vhd_path` | string | Yes (create) | Absolute Windows path to VHD/VHDX |
+| `vhd_path` | string | Yes (create) | Absolute Windows path to VHD/VHDX. A file that is already there stops the create of a VM. For the exceptions see [An existing file at `vhd_path`](#an-existing-file-at-vhd_path). |
 | `switch_name` | string or list | Yes (create) | The VM's full desired network. One switch name (back-compat) or a list of switch names (multi-NIC). Converged declaratively. |
 | `generation` | integer | No | VM generation (`1` or `2`; omit for default `2`) |
 | `state` | string | No | Desired state: `running`, `stopped`, or `absent` |
@@ -101,7 +101,7 @@ The `source` block (present only when provisioning a VM from install media):
 | `source.unattend` | string | No | Reference to a stored unattended-install profile as a `profile://<name>` URI. Omit to use the built-in default profile for the media kind (`debian-cloudinit-base` for a linux cloud image, `debian-12-base` for a linux ISO, `windows-server-default` for windows). |
 | `source.edition` | string | No | Windows only: the exact image name the autounattend `ImageInstall` step selects (the `/IMAGE/NAME` value, e.g. `Windows Server 2025 SERVERSTANDARD`). Omit to use the built-in default. |
 | `source.completion` | object | No | How the module detects provisioning succeeded. `completion.mode` accepts only `steward-registration` (the v1 value); `completion.timeout` is a Go duration string (e.g. `60m`) bounding the wait. |
-| `source.on_existing` | string | No | Behaviour when the VM already exists. `never` (default) leaves an existing VM untouched; `recreate` is an explicit opt-in to destroy and re-provision. |
+| `source.on_existing` | string | No | Behaviour when the VM already exists. `never` (default) leaves an existing VM untouched; `recreate` is an explicit opt-in to destroy and re-provision. It replaces a disk at `vhd_path` only when the provisioning record names it. See [An existing file at `vhd_path`](#an-existing-file-at-vhd_path). |
 
 ## Usage examples
 
@@ -400,7 +400,78 @@ important safety property of the feature:
 
 To distinguish "my own incomplete provisioning attempt" from "a real existing
 VM", the module keeps a per-VM **provisioning record** (the state machine below).
-Nothing is destroyed automatically, ever.
+The module destroys a VM only when the declaration asks for it (`state: absent` or
+`on_existing: recreate`).
+
+### An existing file at `vhd_path`
+
+The create of a VM does not overwrite or remove a virtual disk file that can hold
+data. The one exception is `on_existing: recreate`, for the disk of the VM that it
+replaces. Before the module makes anything from `source`, it looks at each path that
+the create needs:
+
+| File | Needed for |
+|------|----------|
+| `vhd_path` | every VM |
+| `<name of vhd_path>.fixed.vhd`, next to the disk. It is removed when the disk is made from it. | a raw cloud image |
+| `cfgms-seed-<vm-name>.vhdx`, in `seed_dir` or next to the disk | a linux source. A recreate also looks for the one of the old VM. |
+
+A file at one of these paths that is not covered below stops the create. The error
+names the file, and no VM, no seed disk and no cluster role is made. To go on, use
+another `vhd_path`, or move or remove the file by hand; the next convergence cycle
+then creates the VM. A seed disk file has to be moved or removed: with `seed_dir` set,
+its path does not depend on `vhd_path`. The create also leaves a file alone that
+appears after this first look, but what the create has made by then stays. When the
+volume of a path is not available, the create stops as well.
+
+So the create is also refused for:
+
+- a disk that `state: absent` has left. `state: absent` removes the VM and keeps its
+  disk, so a new declaration at the same `vhd_path` is refused;
+- the disk of a VM that was started and then removed outside CFGMS, also during the
+  install. An `ha_role` VM whose cluster role is still registered counts as one on
+  another host: the module makes nothing and reports no error.
+
+**Do not keep a file of your own at the seed disk path.** The seed disk can hold a join
+token, so its clean-up goes by the file name: when the install completes, on
+`state: absent`, and 24 hours after the last change of the provisioning record,
+whatever is at that path is deleted.
+
+Two kinds of files are replaced:
+
+- **A file that this VM's own create made and that holds no data of a guest**: the
+  half-made disk of a failed attempt from which no VM was started, the temporary file
+  and the seed disk. The provisioning record claims each of these files before it is
+  made. Afterwards it notes the creation time of the file, and for the disk and the
+  temporary file also the last write time and the size. A file that does not have
+  these values is not replaced. When the module could not note them, for example
+  because the steward stopped, the claim is good only for a file that was created
+  within two minutes and last written within ten minutes of it. (Windows can give a new
+  file the creation time of one that was just removed from its path; that time counts
+  too.) The claim on the disk ends before CFGMS starts the VM, when the module sees the
+  VM running, and after a storage move.
+- **The old disk, with `on_existing: recreate`**: the file at `vhd_path`, when the
+  provisioning record names it and it is the first disk of the VM that is removed. Any
+  other file that stops the create is found *before* the VM is removed. When a rebuild
+  stops after the VM was removed, the next convergence cycle goes on with it while
+  `on_existing` is still `recreate`. When the steward itself stops while it removes the
+  VM, the old disk is refused afterwards.
+
+A provisioning record that an earlier build wrote names no disk and no seed disk. A
+rebuild of such a VM at the same `vhd_path` is refused; use another `vhd_path`, and
+remove a seed disk file that is left.
+
+For an `ha_role` VM on a Cluster Shared Volume the hosts share the record. A host
+replaces the half-made disk of another host only when the attempt there has failed
+before its VM was made, and it does not go on with a rebuild that another host began.
+When a rebuild stops after the VM was removed, the cluster role can still be registered.
+The module then takes the VM for one on another host and makes nothing until the role is
+removed by hand.
+
+The record follows the disk: after a rename (`old_name`) it still names the file, and
+after a storage move that CFGMS made it names the file at the new place. A VM that
+never had a `source` block has no provisioning record, so its create is refused by any
+file at `vhd_path`.
 
 ### Provisioning state machine
 
@@ -419,7 +490,7 @@ existing-but-unhealthy real VM ────────────────�
 
 | State | Meaning |
 |-------|---------|
-| `absent` | No VM exists by this name; `source` will provision it. |
+| `absent` | No VM exists by this name; `source` will provision it. The record of a create is in this state while the VM and its disk are made. |
 | `creating` | VM, disks, and NICs created; install ISO + seed VHDX attached; secure-boot template selected (Gen2). |
 | `installing` | VM powered on; the unattended OS install is running inside the guest. |
 | `finalizing` | Install judged complete; the seed VHDX is detached so the answer file is gone on subsequent boots; the guest's first boot installs and enrolls the steward. |
@@ -464,8 +535,8 @@ other VM keeps the configured host-local store, unchanged. The record is written
 crash-safely (temp file + atomic rename) so a failover reading it mid-write never
 observes a truncated record. Reads of the **cluster-visible** record are
 **fail-loud** — if it cannot be read, creation does not proceed while the cluster
-record state is unknown; host-local record reads keep their historical
-swallow-on-error behavior. (Cluster-visible ≠ controller-visible: the
+record state is unknown. A host-local record that cannot be read stops the creation
+too, because the record decides which existing files may be replaced. (Cluster-visible ≠ controller-visible: the
 controller-side completion reconciler still reads its own store — that wiring is a
 separate, pre-existing concern.)
 
@@ -483,6 +554,8 @@ a FAT32 volume labelled `CFGMS_SEED` created next to the VM's primary VHD
 - The seed VHDX works on **both Gen1 and Gen2** VMs (no floppy needed). For Gen2,
   the secure-boot template is selected by `os_family` (`MicrosoftWindows` for
   windows, `MicrosoftUEFICertificateAuthority` for linux); Gen1 has no secure boot.
+- The create replaces a file at the seed path only when it is this VM's own; the
+  clean-up of the seed goes by the file name. See [An existing file at `vhd_path`](#an-existing-file-at-vhd_path).
 - **The install ISO is never repacked or re-signed.** It is attached as-is from
   its host path. Repacking signed UEFI boot media breaks the boot chain.
 

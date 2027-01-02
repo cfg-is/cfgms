@@ -175,6 +175,10 @@ func (s DatabaseSchemas) CreateAuditEntriesTable(ctx context.Context, db schemaE
 	if _, err := db.ExecContext(ctx, createTableQuery); err != nil {
 		return fmt.Errorf("failed to create audit_entries table: %w", err)
 	}
+	// Migration 026.
+	if _, err := db.ExecContext(ctx, `ALTER TABLE audit_entries ADD COLUMN IF NOT EXISTS ip_address_text TEXT`); err != nil {
+		return fmt.Errorf("failed to add audit_entries.ip_address_text: %w", err)
+	}
 
 	// Create indexes for efficient audit queries and tenant isolation
 	indexes := []string{
@@ -2079,6 +2083,34 @@ func (s DatabaseSchemas) CreateSessionProofIDsTable(ctx context.Context, db sche
 	return nil
 }
 
+// CreateStewardTagTables creates the tables of business.StewardTagStore (Issue #7477):
+// cfgms_steward_tags, the operator-assigned tags of each steward, and
+// cfgms_steward_tag_carryovers, the sources already carried over. Neither has a tenant
+// column or row-level security: an entry is keyed by steward ID, and code that shows or
+// changes one for a user authorizes that user for the steward first. Each table has its primary key
+// and no secondary index. Migration 025 documents this schema.
+func (s DatabaseSchemas) CreateStewardTagTables(ctx context.Context, db schemaExecutor) error {
+	db = lockSafe(db)
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS cfgms_steward_tags (
+			steward_id TEXT NOT NULL PRIMARY KEY,
+			tags       JSONB NOT NULL DEFAULT '[]',
+			changed_at TIMESTAMPTZ NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS cfgms_steward_tag_carryovers (
+			source     TEXT NOT NULL PRIMARY KEY,
+			steward_id TEXT NOT NULL,
+			carried_at TIMESTAMPTZ NOT NULL
+		);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("failed to create steward tag tables: %w", err)
+		}
+	}
+	return nil
+}
+
 // DropAllTables drops all tables (for testing or clean reinstall)
 func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) error {
 	// Drop in reverse dependency order (foreign keys need to be dropped first)
@@ -2124,6 +2156,8 @@ func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) e
 		"DROP TABLE IF EXISTS cfgms_workflow_approvals;",
 		"DROP TABLE IF EXISTS cfgms_report_templates;",
 		"DROP TABLE IF EXISTS cfgms_workflow_executions;",
+		"DROP TABLE IF EXISTS cfgms_steward_tags;",
+		"DROP TABLE IF EXISTS cfgms_steward_tag_carryovers;",
 		// Issue #3401: omitted here, so pending-registration rows survived
 		// setupTestDatabase and every re-run of the store's tests failed with
 		// "already exists" on the second and later runs.

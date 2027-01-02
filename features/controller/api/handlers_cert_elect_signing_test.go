@@ -37,7 +37,6 @@ type electFixture struct {
 // signing certificate before the shared store existed, then imported them.
 func newElectFixture(t *testing.T) *electFixture {
 	t.Helper()
-	setTestSecretsEnv(t)
 	secrets := testutil.NewMemSecretStore()
 	cursor, err := cert.NewFileSigningCursorStore(t.TempDir())
 	require.NoError(t, err)

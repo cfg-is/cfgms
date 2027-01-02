@@ -791,7 +791,7 @@ func TestCollectorStop_BeforeCollectStartsNoRun(t *testing.T) {
 	assert.True(t, c.SlowCollectedAt().IsZero())
 }
 
-// --- Fact schedule tests (Issue #7511) ---
+// --- Fact schedule tests (Issue #7423) ---
 
 // settableSoftware is a real SoftwareCollector that replays the snapshot, with
 // an operating system version that a test can change between reads.

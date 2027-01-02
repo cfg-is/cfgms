@@ -146,6 +146,10 @@ var psDispatchTable = map[string]psVerbSpec{
 	psPrepCloudBootDisk: {"PrepCloudBootDisk", psModeFresh, []psParamSpec{
 		psStr("ImagePath"), psStr("VhdPath"), psIntParam("ResizeBytes"),
 	}},
+	// Fresh process: the copy of a large image takes minutes.
+	psPrepRawImage:   {"PrepRawImage", psModeFresh, []psParamSpec{psStr("ImagePath"), psStr("TempPath")}},
+	psStatDiskFile:   {"StatDiskFile", psModeHost, []psParamSpec{psStr("Path")}},
+	psRemoveDiskFile: {"RemoveDiskFile", psModeHost, []psParamSpec{psStr("Path"), psStr("Created")}},
 	// Persistent host (like Cfgms-CreateVM): New-VM does not mount the disk.
 	psCreateVMFromDisk: {"CreateVMFromDisk", psModeHost, []psParamSpec{
 		psStr("Name"), psIntParam("MemoryMB"), psIntParam("CPU"), psStr("VHDPath"),

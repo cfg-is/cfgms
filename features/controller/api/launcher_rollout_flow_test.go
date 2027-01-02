@@ -62,7 +62,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/modules/trust"
 	"github.com/cfgis/cfgms/pkg/registration"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	"github.com/cfgis/cfgms/pkg/testutil"
 	"github.com/cfgis/cfgms/pkg/version"
 )
 
@@ -96,26 +95,41 @@ func startFlowController(t *testing.T) *flowController {
 }
 
 // startFlowControllerLogged is startFlowController with the controller logging to
-// logger and its HTTPS API listening on httpAddr (a loopback host:port). With a
-// concrete port the controller's external URL carries it: the controller builds
-// the steward binary download URL of a steward upgrade from its external URL,
-// and the steward downloads from exactly that URL.
+// logger and its HTTPS API listening on httpAddr (a loopback host:port). adjust changes
+// the configuration before controller --init. With a concrete port the controller's
+// external URL carries it: the controller builds the steward binary download URL of a
+// steward upgrade from its external URL, and the steward downloads from exactly that URL.
+func startFlowControllerLogged(t *testing.T, logger logging.Logger, httpAddr string, adjust ...func(*controllerConfig.Config)) *flowController {
+	t.Helper()
+	return startFlowControllerSigned(t, logger, httpAddr, provisionFlowSigningCertificate, adjust...)
+}
+
+// startFlowControllerSigned is startFlowControllerLogged with provision, which may put a
+// config-signing certificate into the certificate directory it gets, between controller
+// --init and server.New. provision returns the serial number of that certificate, which
+// server.New must adopt, or "" for none.
 //
 //duplication:justified cmd/cfg/cmd/approved_key_journey_linux_test.go -- startJourneyController is a _test.go helper of another package, which cannot be imported; this one adds the transport and registration settings a connected steward needs
-func startFlowControllerLogged(t *testing.T, logger logging.Logger, httpAddr string) *flowController {
+func startFlowControllerSigned(t *testing.T, logger logging.Logger, httpAddr string, provision func(t *testing.T, certPath string) string, adjust ...func(*controllerConfig.Config)) *flowController {
 	t.Helper()
 	externalURL := "https://127.0.0.1"
 	if _, port, err := net.SplitHostPort(httpAddr); err == nil && port != "0" {
 		externalURL = "https://" + httpAddr
 	}
-	testutil.SetupSecretsEnvForTest(t)
 	// On Windows the controller keeps its CA, certificates and admin bundle inside
 	// the fixed base directory %ProgramData%\cfgms and refuses any other location
-	// (initialization.AdoptControllerDataTree), so the base directory is moved under
-	// a temp dir, as TestBootstrapBundle_BoundCertAuthenticatesAfterRestart does.
-	t.Setenv("ProgramData", t.TempDir())
-	root := initialization.ControllerBaseDir()
-	require.NoError(t, os.MkdirAll(root, 0o700))
+	// (initialization.AdoptControllerDataTree). TestMain moves ProgramData under a
+	// temp dir, and each controller gets a directory of its own inside the base
+	// directory.
+	base := initialization.ControllerBaseDir()
+	require.NoError(t, os.MkdirAll(base, 0o700))
+	root, err := os.MkdirTemp(base, "flow-")
+	require.NoError(t, err)
+	// On Windows a file of the stopped controller can stay open for a moment.
+	t.Cleanup(func() {
+		assert.Eventually(t, func() bool { return os.RemoveAll(root) == nil }, 30*time.Second, 50*time.Millisecond,
+			"remove the controller's directory")
+	})
 	certPath := filepath.Join(root, "certs")
 	require.NoError(t, os.MkdirAll(certPath, 0o700))
 	cfg := &controllerConfig.Config{
@@ -153,11 +167,23 @@ func startFlowControllerLogged(t *testing.T, logger logging.Logger, httpAddr str
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = metrics.Close() })
 	cfg.MetricsListenAddr = metrics.Addr().String()
+	for _, a := range adjust {
+		a(cfg)
+	}
 
 	_, err = initialization.Run(cfg, logger)
 	require.NoError(t, err, "controller --init")
+	serial := provision(t, certPath)
 	ctrl, err := server.New(cfg, logger)
 	require.NoError(t, err, "controller server.New")
+	if serial != "" {
+		cursor, err := cert.NewFileSigningCursorStore(certPath)
+		require.NoError(t, err)
+		signing, err := cursor.LoadCursor(context.Background())
+		require.NoError(t, err)
+		require.NotNil(t, signing, "the controller has a signing identity")
+		require.Equal(t, serial, signing.CurrentSerial, "the controller signs with the provisioned certificate")
+	}
 	ctrl.GetAPIServer().SetMetricsListener(metrics)
 	started := make(chan error, 1)
 	go func() { started <- ctrl.Start() }()
@@ -172,6 +198,21 @@ func startFlowControllerLogged(t *testing.T, logger logging.Logger, httpAddr str
 	_, httpPort, err := net.SplitHostPort(ctrl.GetHTTPListenAddr())
 	require.NoError(t, err)
 	return &flowController{ctrl: ctrl, base: "https://127.0.0.1:" + httpPort}
+}
+
+// provisionFlowSigningCertificate gives the initialized controller below certPath a
+// config-signing certificate over an RSA-2048 key, issued by its own CA. server.New
+// adopts a certificate that is there (cert.Manager.AdoptLocalSigningIdentity) and makes
+// one over an RSA-4096 key when there is none. It returns the serial number.
+func provisionFlowSigningCertificate(t *testing.T, certPath string) string {
+	t.Helper()
+	certs, err := cert.NewManager(&cert.ManagerConfig{StoragePath: certPath, LoadExistingCA: true})
+	require.NoError(t, err)
+	signing, err := certs.GenerateSigningCertificate(&cert.SigningCertConfig{
+		CommonName: "cfgms-config-signer", ValidityDays: 1095, KeySize: 2048,
+	})
+	require.NoError(t, err)
+	return signing.SerialNumber
 }
 
 // freeLoopbackUDPAddr reserves a loopback UDP port for the QUIC transport. The
@@ -279,6 +320,38 @@ type flowSteward struct {
 	stateDir string
 }
 
+// newFlowStewardClient builds the steward's TransportClient from its registration the
+// way cmd/steward does, dialling the transport at transportAddr, and does not connect
+// it. adjust changes the client's configuration before it is built.
+func newFlowStewardClient(t *testing.T, base, transportAddr string, reg *stewardregistration.RegistrationResponse, adjust ...func(*client.TransportConfig)) *client.TransportClient {
+	t.Helper()
+	// The mTLS identity the registration returned, as the steward keeps it on disk.
+	tlsDir := t.TempDir()
+	for name, pem := range map[string]string{"ca.crt": reg.CACert, "client.crt": reg.ClientCert, "client.key": reg.ClientKeyPEM} {
+		require.NoError(t, os.WriteFile(filepath.Join(tlsDir, name), []byte(pem), 0o600))
+	}
+
+	cfg := &client.TransportConfig{
+		ControllerURL:          transportAddr,
+		ControllerHTTPSBaseURL: base,
+		TLSCertPath:            tlsDir,
+		CACertPEM:              reg.CACert,
+		ClientCertPEM:          reg.ClientCert,
+		ServerCertPEM:          reg.ServerCert,
+		SigningCertPEM:         reg.SigningCert,
+		CertStoreDir:           t.TempDir(),
+		Logger:                 logging.NewNoopLogger(),
+	}
+	for _, a := range adjust {
+		a(cfg)
+	}
+	c, err := client.NewTransportClient(cfg)
+	require.NoError(t, err, "steward NewTransportClient")
+	c.SetStewardID(reg.StewardID)
+	c.SetTenantID(reg.TenantID)
+	return c
+}
+
 // connectFlowSteward builds the steward's TransportClient from its registration the way
 // cmd/steward does, as a launcher-managed steward running launcher flowRunningLauncher,
 // and connects it.
@@ -315,35 +388,17 @@ func connectFlowStewardVia(t *testing.T, base, transportAddr string, reg *stewar
 	require.NoError(t, os.WriteFile(s.paths.LauncherPath, running, 0o755)) //nolint:gosec // test: the fixed path holds an executable
 	s.runningSHA = sha256Hex(running)
 
-	// The mTLS identity the registration returned, as the steward keeps it on disk.
-	tlsDir := t.TempDir()
-	for name, pem := range map[string]string{"ca.crt": reg.CACert, "client.crt": reg.ClientCert, "client.key": reg.ClientKeyPEM} {
-		require.NoError(t, os.WriteFile(filepath.Join(tlsDir, name), []byte(pem), 0o600))
-	}
-
-	cfg := &client.TransportConfig{
-		ControllerURL:              transportAddr,
-		ControllerHTTPSBaseURL:     base,
-		TLSCertPath:                tlsDir,
-		CACertPEM:                  reg.CACert,
-		ClientCertPEM:              reg.ClientCert,
-		ServerCertPEM:              reg.ServerCert,
-		SigningCertPEM:             reg.SigningCert,
-		CertStoreDir:               s.stateDir,
-		UpgradePublisherTrustStore: publisher,
-		LauncherUpdatePaths:        &s.paths,
-		LauncherGuardSpawner:       s.spawner,
-		// Bounds the first dial; the controller is already up.
-		InitialConnectTimeout: 30 * time.Second,
-		Logger:                s.log,
-	}
-	for _, a := range adjust {
-		a(cfg)
-	}
-	c, err := client.NewTransportClient(cfg)
-	require.NoError(t, err, "steward NewTransportClient")
-	c.SetStewardID(reg.StewardID)
-	c.SetTenantID(reg.TenantID)
+	c := newFlowStewardClient(t, base, transportAddr, reg, append([]func(*client.TransportConfig){
+		func(cfg *client.TransportConfig) {
+			cfg.CertStoreDir = s.stateDir
+			cfg.UpgradePublisherTrustStore = publisher
+			cfg.LauncherUpdatePaths = &s.paths
+			cfg.LauncherGuardSpawner = s.spawner
+			// Bounds the first dial; the controller is already up.
+			cfg.InitialConnectTimeout = 30 * time.Second
+			cfg.Logger = s.log
+		},
+	}, adjust...)...)
 
 	// Connect's context is the steward's run context: the control stream lives on it.
 	runCtx, stop := context.WithCancel(context.Background())

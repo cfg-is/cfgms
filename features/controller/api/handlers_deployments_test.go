@@ -17,7 +17,6 @@ import (
 
 	common "github.com/cfgis/cfgms/api/proto/common"
 	ctrlproto "github.com/cfgis/cfgms/api/proto/controller"
-	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/features/rbac"
 	"github.com/cfgis/cfgms/features/tenant"
@@ -58,9 +57,7 @@ func setupDeploymentServer(t *testing.T) (*Server, business.PushStore) {
 // seed push records directly.
 func setupDeploymentServerWithPushStore(t *testing.T, wrap func(business.PushStore) business.PushStore) (*Server, business.PushStore) {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 	logger := logging.NewNoopLogger()
 

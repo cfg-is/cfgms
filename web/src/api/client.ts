@@ -194,6 +194,61 @@ export function replayRequest(path: string, init: RequestInit): Promise<Response
 // (regardless of success/failure) so waiters can attempt one more retry.
 let stepUpCeremonyDone: Promise<void> | null = null
 
+/** Response headers naming the stewards a fleet selection left out as undecided, one for each reason. */
+const stewardsUndecidedHeaders = ['X-Stewards-Undecided', 'X-Stewards-Undecided-Tags']
+
+/** What cannot be read of a steward that a fleet selection left out. */
+export type UndecidedReason = 'dna_unreadable' | 'tags_unreadable'
+
+/** Stewards a fleet selection left out because what decides the selector cannot be read. */
+export interface UndecidedStewards {
+  reason: UndecidedReason
+  /** Number of all of them. */
+  count: number
+  /** The IDs the controller listed, which can be fewer than count. */
+  stewardIds: string[]
+}
+
+/** Reads a header value; null when it is absent, malformed or gives a reason not known here. */
+function parseUndecidedStewards(value: string | null): UndecidedStewards | null {
+  if (value === null) return null
+  try {
+    const body = JSON.parse(value) as Record<string, unknown> | null
+    const count = body?.count
+    const ids = body?.steward_ids
+    const reason = body?.reason
+    if ((reason !== 'dna_unreadable' && reason !== 'tags_unreadable') || !Array.isArray(ids)) return null
+    if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count < ids.length) return null
+    return { reason, count, stewardIds: ids.filter((id): id is string => typeof id === 'string') }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * isAction is true when the request had an unsafe method. That covers a fleet question and
+ * a selector resolve too: both are sent for one answer that is then not complete.
+ */
+type StewardsUndecidedListener = (undecided: UndecidedStewards[], isAction: boolean) => void
+let stewardsUndecidedListener: StewardsUndecidedListener | null = null
+
+/** Register the central undecided-stewards listener (or clear it with null). The app shell owns this. */
+export function onStewardsUndecided(listener: StewardsUndecidedListener | null): void {
+  stewardsUndecidedListener = listener
+}
+
+/**
+ * Tells the listener about the stewards an answer names as undecided, one report for each
+ * reason, and returns the answer. It is synchronous: apiFetch callers see the same timing with or without it.
+ */
+function noteUndecidedStewards(response: Response, method: string): Response {
+  const undecided = stewardsUndecidedHeaders
+    .map((header) => parseUndecidedStewards(response.headers?.get(header) ?? null))
+    .filter((report) => report !== null)
+  if (undecided.length > 0) stewardsUndecidedListener?.(undecided, UNSAFE_METHODS.has(method))
+  return response
+}
+
 /**
  * Fetch wrapper for all cookie-authenticated API calls.
  * Same-origin credentials, automatic CSRF header on unsafe methods,
@@ -223,7 +278,7 @@ export async function apiFetch(
       // Crossing challenge: the session is intact, so session-expired never fires.
       if (tenantCrossingPromptDone !== null) {
         await tenantCrossingPromptDone
-        return replayRequest(path, { ...init, headers })
+        return noteUndecidedStewards(await replayRequest(path, { ...init, headers }), method)
       }
       if (tenantCrossingListener !== null) {
         // Claim the slot before the first await so concurrent 401s see it.
@@ -234,7 +289,7 @@ export async function apiFetch(
           if (challenge === null) return response
           const retryResponse = await tenantCrossingListener({ path, init, ...challenge })
           // Cap: whatever the listener resolved is returned, never re-prompted.
-          return retryResponse ?? response
+          return noteUndecidedStewards(retryResponse ?? response, method)
         } finally {
           tenantCrossingPromptDone = null
           promptDone()
@@ -258,7 +313,7 @@ export async function apiFetch(
           const freshCsrf = readCookie(csrfCookieSession)
           if (freshCsrf !== null) dedupeHeaders.set(csrfHeader, freshCsrf)
         }
-        return fetch(path, { ...init, headers: dedupeHeaders, credentials: 'same-origin' })
+        return noteUndecidedStewards(await fetch(path, { ...init, headers: dedupeHeaders, credentials: 'same-origin' }), method)
       }
 
       if (stepUpRequiredListener !== null) {
@@ -274,7 +329,7 @@ export async function apiFetch(
           })
           // Cap: return whatever the listener resolved (including a failed 401) —
           // never re-enter the step-up handler for this apiFetch call.
-          return retryResponse ?? response
+          return noteUndecidedStewards(retryResponse ?? response, method)
         } finally {
           // Signal waiters before clearing the slot so they see the resolved promise.
           stepUpCeremonyDone = null
@@ -291,7 +346,7 @@ export async function apiFetch(
   // Non-401 response: the session cookie is valid (or there is no session guard on
   // this endpoint). Signal to AuthProvider that the probe resolved successfully.
   sessionConfirmedListener?.()
-  return response
+  return noteUndecidedStewards(response, method)
 }
 
 /**

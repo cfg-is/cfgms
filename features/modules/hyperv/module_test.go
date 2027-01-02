@@ -73,6 +73,8 @@ func (t *testPSTransport) ExecutePS(_ context.Context, psCommand string, psArgs 
 	err := t.execErr
 	if callIdx < len(t.perCallOutputs) {
 		out = t.perCallOutputs[callIdx]
+	} else if psCommand == psStatDiskFile {
+		out = `{"exists":false}` // a host without files at the paths of a create
 	}
 	if callIdx < len(t.perCallErrors) {
 		err = t.perCallErrors[callIdx]

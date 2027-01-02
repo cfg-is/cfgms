@@ -120,10 +120,7 @@ func newTestRegistrationStore(t *testing.T) registration.Store {
 func newHandleRegisterServer(t *testing.T, tokenStore registration.Store, certMgr *cert.Manager, loggers ...logging.Logger) (*Server, *audit.Manager) {
 	t.Helper()
 
-	// Isolate secrets storage per test to prevent shared-path contention on Windows CI.
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 	// Default config binds 0.0.0.0:4433; set ExternalAddress so getTransportAddress() succeeds.
 	if cfg.Transport != nil {
@@ -176,6 +173,7 @@ func newHandleRegisterServer(t *testing.T, tokenStore registration.Store, certMg
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
+	recordStorage(t, server, storageManager)
 	server.SetPendingStore(storageManager.GetPendingRegistrationStore())
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2245,7 +2243,7 @@ func TestHandleRegister_ApprovePath_TransportAddressError(t *testing.T) {
 func newHandleRegisterServerWithStewardStore(t *testing.T, tokenStore registration.Store, certMgr *cert.Manager) (*Server, business.StewardStore) {
 	t.Helper()
 	server, _ := newHandleRegisterServer(t, tokenStore, certMgr)
-	ss := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	ss := storageOf(t, server).GetStewardStore()
 	require.NotNil(t, ss, "test storage must provide a StewardStore")
 	server.SetStewardStore(ss)
 	return server, ss
@@ -4236,8 +4234,7 @@ func TestLockedAdmission_RequiresValidToken(t *testing.T) {
 
 func mustClientCertPEM(t *testing.T, mgr *cert.Manager, cn string) []byte {
 	t.Helper()
-	c, err := mgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: cn, ValidityDays: 1})
-	require.NoError(t, err)
+	c := issueTestClientCert(t, mgr, &cert.ClientCertConfig{CommonName: cn, ValidityDays: 1})
 	return c.CertificatePEM
 }
 

@@ -413,7 +413,7 @@ func TestScriptPublish_UnwiredWriterAnswers503(t *testing.T) {
 // string cap passes.
 func TestScriptPublish_RootAdminThroughRouterWritesRootLibraryOnly(t *testing.T) {
 	f := newScriptPublishFixture(t)
-	cert := makeSelfSignedAdminCert(t)
+	cert := makeSelfSignedAdminCert(t, f.srv)
 	content := "#!/bin/bash\n" + strings.Repeat("# padding line to make the script large\n", 6000) + "echo hi\n"
 	require.Greater(t, len(content), 200<<10)
 	body := string(rawJSON(t, publishInput("bigone", "1.0.0", content)))
@@ -479,7 +479,7 @@ func scriptOfSize(t *testing.T, n int) string {
 // INVALID_SCRIPT, not a middleware refusal.
 func TestScriptPublish_ContentLimitThroughRouter(t *testing.T) {
 	f := newScriptPublishFixture(t)
-	cert := makeSelfSignedAdminCert(t)
+	cert := makeSelfSignedAdminCert(t, f.srv)
 
 	atLimit := scriptOfSize(t, 1<<20)
 	rec := f.rootPublishThroughRouter(t, cert, string(rawJSON(t, publishInput("atlimit", "1.0.0", atLimit))), true)

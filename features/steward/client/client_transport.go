@@ -223,6 +223,9 @@ type TransportClient struct {
 	// controllerHTTPSBaseURL is the controller HTTPS REST base for the desired_version
 	// self-fetch path (Issue #2833). Empty disables self-fetch (degrade safe).
 	controllerHTTPSBaseURL string
+	// connectReports tells the controller over HTTPS why a connection attempt
+	// failed (connect_report.go). Nil on a client not built by NewTransportClient.
+	connectReports *connectReporter
 
 	// Control plane provider (gRPC, Story #516)
 	controlPlane controlplaneInterfaces.ControlPlaneProvider
@@ -454,8 +457,12 @@ type TransportClient struct {
 	lastPublishedDNA        map[string]string    // full DNA from the last PublishDNAUpdate call (used as config-apply fallback)
 	currentDNAFragments     []*commonpb.Fragment // fragments from last fragment-collection (Issue #2906)
 	currentDNAAggregateRoot string               // AggregateRoot of currentDNAFragments (Issue #2906)
-	moduleFragmentIDs       map[string]bool      // ids in currentDNAFragments that the last read of the executor gave
+	moduleFragmentIDs       map[string]bool      // ids that the last read of the executor gave, also of some that were left out of currentDNAFragments
 	currentDNAHostOnly      bool                 // currentDNAFragments was collected as a report-only client
+
+	// fragmentsLeftOut holds the ids, as one string, that boundStoredFragments left
+	// out the last time.
+	fragmentsLeftOut atomic.Value
 
 	// dnaCollectMu makes each read of the collector and the store of its fragments
 	// one step. Without it, a collection that read the host before the slow facts
@@ -490,6 +497,11 @@ type TransportClient struct {
 	moduleChanged  chan struct{}
 	factSenderStop chan struct{}
 	factTiming     factTiming
+	// factSends is the history that the clients of this process share. Without one
+	// the senders of this client use ownFactSends, which is held by value so that a
+	// directly-constructed TransportClient has one too.
+	factSends    *FactSendHistory
+	ownFactSends FactSendHistory
 	// dnaCollector is the DNA collection implementation used by the fact sender.
 	// Injectable for testing; production code uses dna.NewCollector.
 	dnaCollector DNACollector
@@ -885,6 +897,10 @@ type TransportConfig struct {
 	// real dna.Collector via main.go after registration.
 	DNACollector DNACollector
 
+	// FactSends holds the sends that the limit of the fact sender counts. The clients
+	// of one steward process share it. When nil, the client counts only its own sends.
+	FactSends *FactSendHistory
+
 	// ObserveSweepN sets the Tier-2 observe sweep cadence: every Nth convergence
 	// cycle the steward publishes an EventObserveSweepRequest so the controller can
 	// push back the resolved observe-module set (Issue #3104, ADR-024 Amendment 1 §3).
@@ -1027,6 +1043,7 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		runEnded:                        make(chan time.Time, 1),
 		moduleChanged:                   make(chan struct{}, 1),
 		dnaCollector:                    cfg.DNACollector,
+		factSends:                       cfg.FactSends,
 		transportAddress:                cfg.ControllerURL,
 		controllerHTTPSBaseURL:          cfg.ControllerHTTPSBaseURL,
 		certPath:                        cfg.TLSCertPath,
@@ -1066,6 +1083,7 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		logger:              cfg.Logger,
 	}
 	c.applyReportOnlyConfig(cfg)
+	c.connectReports = newConnectReporter(c)
 
 	c.configApplyMu.share(cfg.CertStoreDir)
 	return c, nil
@@ -1383,6 +1401,8 @@ func (c *TransportClient) newControlPlaneProvider(ctx context.Context, stewardID
 
 	provider := grpcCP.New(grpcCP.ModeClient, grpcCP.WithHostAttributes(c.hostAttributes),
 		grpcCP.WithOnIdentityRejected(c.fireIdentityRejected),
+		// Why a connection attempt failed goes to the controller over HTTPS.
+		grpcCP.WithOnConnectFailure(c.connectReports.report),
 		// The first message of every stream, the first and each reconnect, is the
 		// capability declaration, derived from what this build handles. The
 		// controller never replies and nothing here waits for it, so an older
@@ -2056,7 +2076,7 @@ func (c *TransportClient) startRevocationManifestRefresh(ctx context.Context, re
 			"error", logging.SanitizeLogValue(urlErr.Error()))
 		return
 	}
-	httpClient, clientErr := c.buildHTTPClientForUpgrade()
+	httpClient, clientErr := c.buildControllerHTTPClient()
 	if clientErr != nil {
 		c.logger.Warn("Revocation manifest fetch disabled: cannot build mTLS HTTP client",
 			"error", logging.SanitizeLogValue(clientErr.Error()))
@@ -2346,7 +2366,7 @@ func (c *TransportClient) sendPartialDNA(ctx context.Context, session dataplaneI
 		"command_id", logging.SanitizeLogValue(cmd.ID),
 		"fragment_count", len(selected))
 	// Drain and encode accumulated drift-diff records for this sync.
-	driftBytes := c.encodeDriftDiffs()
+	driftBytes := c.encodeDriftDiffs(driftRecordBudget(selected))
 	deltaTransfer := &dpTypes.DNATransfer{
 		ID:             fmt.Sprintf("dna_delta_%d", time.Now().UnixNano()),
 		StewardID:      sid,
@@ -2382,10 +2402,10 @@ func (c *TransportClient) syncDNAFull(ctx context.Context, session dataplaneInte
 	if err != nil {
 		return err
 	}
-	fragBytes := c.storedHostFragmentBytes(ctx)
+	frags, fragBytes := c.storedHostFragmentBytes(ctx)
 
 	// Drain and encode accumulated drift-diff records for this sync.
-	driftBytes := c.encodeDriftDiffs()
+	driftBytes := c.encodeDriftDiffs(driftRecordBudget(frags))
 	transfer := &dpTypes.DNATransfer{
 		ID:             fmt.Sprintf("dna_full_%d", time.Now().UnixNano()),
 		StewardID:      sid,
@@ -2457,17 +2477,16 @@ func (c *TransportClient) currentDNAForFullSync(ctx context.Context) (map[string
 // controller sees a root mismatch on every heartbeat. When no set is stored yet
 // it refreshes once; with still nothing stored the sync carries no fragments.
 // Bulk-lane fragments never enter currentDNAFragments, so they are never sent.
-func (c *TransportClient) storedHostFragmentBytes(ctx context.Context) [][]byte {
-	frags := c.storedHostFragments()
+func (c *TransportClient) storedHostFragmentBytes(ctx context.Context) (frags []*commonpb.Fragment, fragBytes [][]byte) {
+	frags = c.storedHostFragments()
 	if len(frags) == 0 {
 		if err := c.RefreshCurrentDNA(ctx); err != nil {
 			c.logger.Warn("sync_dna: fragment refresh failed, sending no fragments",
 				"error", logging.SanitizeLogValue(err.Error()))
-			return nil
+			return nil, nil
 		}
 		frags = c.storedHostFragments()
 	}
-	var fragBytes [][]byte
 	for _, frag := range frags {
 		b, mErr := proto.Marshal(frag)
 		if mErr != nil {
@@ -2478,7 +2497,7 @@ func (c *TransportClient) storedHostFragmentBytes(ctx context.Context) [][]byte 
 		}
 		fragBytes = append(fragBytes, b)
 	}
-	return fragBytes
+	return frags, fragBytes
 }
 
 // storedHostFragments returns a copy of the stored host fragment slice.
@@ -2604,7 +2623,7 @@ func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, ver
 	c.applyConfigSettings(executor, goConfig)
 
 	// Marshal to YAML for executor.
-	configYAML, err := yaml.Marshal(goConfig)
+	configYAML, err := modules.MarshalConfigYAML(goConfig)
 	if err != nil {
 		c.logger.Error("Failed to marshal config to YAML",
 			"command_id", logging.SanitizeLogValue(commandID),
@@ -2650,7 +2669,7 @@ func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, ver
 		return fmt.Errorf("config application failed: %w", err)
 	}
 
-	c.restartMonitors(applyCtx, executor, goConfig.Resources)
+	c.restartMonitors(applyCtx, executor, configYAML)
 
 	// Publish configuration status report.
 	report.StewardID = sid
@@ -2677,11 +2696,21 @@ func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, ver
 // (Issue #2435), after a full stop of the ones a previous config started. A run
 // that re-applies the config in force must not call it. A client that became
 // report-only during the apply gets no monitors: EnterReportOnly stopped them.
-func (c *TransportClient) restartMonitors(ctx context.Context, executor *execution.Executor, resources []stewardconfig.ResourceConfig) {
+//
+// configYAML is what ApplyConfiguration got, so the run that a monitor event
+// starts passes a module the same values and types as the normal run. When it
+// cannot be read, the monitors are stopped and none start.
+func (c *TransportClient) restartMonitors(ctx context.Context, executor *execution.Executor, configYAML []byte) {
 	if c.reportOnly.Load() {
 		return
 	}
-	if err := executor.StartMonitors(ctx, resources); err != nil {
+	var cfg stewardconfig.StewardConfig
+	if err := yaml.Unmarshal(configYAML, &cfg); err != nil {
+		c.logger.Warn("Failed to read the config for the module monitors", "error", logging.SanitizeLogValue(err.Error()))
+		executor.StopMonitors()
+		return
+	}
+	if err := executor.StartMonitors(ctx, cfg.Resources); err != nil {
 		c.logger.Warn("Failed to start module monitors after config sync", "error", logging.SanitizeLogValue(err.Error()))
 	}
 	// The switch can fall between the check above and the start.
@@ -3001,48 +3030,27 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 // report-only client sends only what it collected as one; for an older set the error
 // is errBecameReportOnly.
 func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[string]string, configHash, syncFingerprint string) error {
-	_, err := c.publishDNAUpdate(ctx, dnaAttrs, configHash, syncFingerprint)
+	// Always inject the running binary version so the controller fleet view is
+	// always current. Copies, so the caller's map stays as it is. (Issue #2260)
+	_, err := c.publishDNAUpdate(ctx, c.enrichDNAAttrs(dnaAttrs), configHash, syncFingerprint)
 	return err
 }
 
-// publishDNAUpdate is PublishDNAUpdate that also reports whether there was
-// something to send. That is true for a send that failed too.
+// publishDNAUpdate is PublishDNAUpdate for enriched attributes that also reports
+// whether there was something to send. That is true for a send that failed too. With
+// nil attributes the stored ones stay.
 func (c *TransportClient) publishDNAUpdate(ctx context.Context, dnaAttrs map[string]string, configHash, syncFingerprint string) (sent bool, err error) {
-	// Always inject the running binary version so the controller fleet view is
-	// always current. Copy to avoid mutating the caller's map. (Issue #2260)
-	enriched := c.enrichDNAAttrs(dnaAttrs)
-	dnaAttrs = enriched
-
-	// Always update local DNA state first so the hash is available for heartbeats
-	// even when the control plane is temporarily unavailable. currentDNAAttrs and
-	// currentDNAHash track the freshest collected state; lastPublishedDNA is kept
-	// for the config-apply fallback at syncConfigNow. Fragment delta drives the
-	// periodic publish decision; lastPublishedFragments tracks what was last sent.
-	// A non-empty configHash means config was applied — that always triggers a
-	// publish regardless of fragment delta. (Issue #3330)
-	c.dnaMu.Lock()
-	currentFrags := make([]*commonpb.Fragment, len(c.currentDNAFragments))
-	copy(currentFrags, c.currentDNAFragments)
-	hostOnly := c.currentDNAHostOnly
-	fragDelta := computeFragmentDelta(c.lastPublishedFragments, currentFrags)
 	defer func() {
 		if err != nil {
 			c.forgetPublishedFragments()
 		}
 	}()
-	newHash := dna.ComputeHash(dnaAttrs)
-	c.lastPublishedDNA = copyStringMap(dnaAttrs)
-	c.currentDNAAttrs = copyStringMap(dnaAttrs)
-	c.currentDNAHash = newHash
-	if len(fragDelta) > 0 {
-		c.lastPublishedFragments = currentFrags
-	}
-	c.dnaMu.Unlock()
+	step := c.takePublishStep(dnaAttrs)
 
-	// Skip periodic-refresh publishes when no fragment changed.
+	// A read that changed no fragment publishes nothing.
 	// Config-apply publishes (configHash != "") always proceed so the controller
 	// records the applied config hash even when DNA fragments are stable.
-	if len(fragDelta) == 0 && configHash == "" {
+	if step.changed == 0 && configHash == "" {
 		c.logger.Debug("No DNA fragment changes detected, skipping control plane publish")
 		return false, nil
 	}
@@ -3057,18 +3065,18 @@ func (c *TransportClient) publishDNAUpdate(ctx context.Context, dnaAttrs map[str
 	}
 
 	details := map[string]interface{}{
-		"dna_hash":         newHash,
+		"dna_hash":         step.hash,
 		"config_hash":      configHash,
 		"sync_fingerprint": syncFingerprint,
 		"is_delta":         true,
-		"total_count":      len(currentFrags),
+		"total_count":      len(step.fragments),
 	}
 
 	// Only include the fragment payload when there are fragments to send.
 	// Config-apply events with no current fragments omit "dna" so the controller
 	// does not process an empty fragment set. (Issue #3330)
-	if len(currentFrags) > 0 {
-		dnaPayload, err := marshalFragmentsToJSONString(currentFrags)
+	if len(step.fragments) > 0 {
+		dnaPayload, err := marshalFragmentsToJSONString(step.fragments)
 		if err != nil {
 			return true, fmt.Errorf("failed to marshal fragment payload: %w", err)
 		}
@@ -3084,15 +3092,48 @@ func (c *TransportClient) publishDNAUpdate(ctx context.Context, dnaAttrs map[str
 		Details:   details,
 	}
 
-	if err := c.publishDNAEvent(ctx, event, hostOnly || len(currentFrags) == 0); err != nil {
+	if err := c.publishDNAEvent(ctx, event, step.hostOnly || len(step.fragments) == 0); err != nil {
 		return true, fmt.Errorf("failed to publish DNA fragment update: %w", err)
 	}
 
 	c.logger.Info("Published DNA fragment update",
-		"changed_count", len(fragDelta),
-		"total_count", len(currentFrags),
-		"dna_hash", newHash)
+		"changed_count", step.changed,
+		"total_count", len(step.fragments),
+		"dna_hash", step.hash)
 	return true, nil
+}
+
+// dnaPublishStep is what one publish decides on: the fragments to send and how many
+// of them differ from what was last published.
+type dnaPublishStep struct {
+	fragments []*commonpb.Fragment
+	hostOnly  bool
+	changed   int
+	hash      string
+}
+
+// takePublishStep stores the attributes, also when nothing is sent after it, so the
+// hash is there for heartbeats while the control plane is unavailable. currentDNAAttrs
+// and currentDNAHash hold the newest collected state; lastPublishedDNA is kept for the
+// config-apply fallback at syncConfigNow. Changed fragments count as published from
+// here on; publishDNAUpdate takes that back after an error. With nil attributes the
+// stored ones stay.
+func (c *TransportClient) takePublishStep(dnaAttrs map[string]string) dnaPublishStep {
+	c.dnaMu.Lock()
+	defer c.dnaMu.Unlock()
+	fragments := make([]*commonpb.Fragment, len(c.currentDNAFragments))
+	copy(fragments, c.currentDNAFragments)
+	changed := len(computeFragmentDelta(c.lastPublishedFragments, fragments))
+	if changed > 0 {
+		c.lastPublishedFragments = fragments
+	}
+	if dnaAttrs == nil {
+		dnaAttrs = c.currentDNAAttrs
+	}
+	c.lastPublishedDNA = copyStringMap(dnaAttrs)
+	c.currentDNAAttrs = copyStringMap(dnaAttrs)
+	c.currentDNAHash = dna.ComputeHash(dnaAttrs)
+	return dnaPublishStep{fragments: fragments, hostOnly: c.currentDNAHostOnly, changed: changed, hash: c.currentDNAHash}
 }
 
 // publishDNAEvent sends event, or queues it. From a report-only client only an event
@@ -3569,14 +3610,15 @@ func manifestOf(fragments []*commonpb.Fragment) []*commonpb.ManifestEntry {
 // setCurrentDNAFragments replaces the steward's fragment state. Fragments whose
 // id starts with a known per-object kind go to the bulk lane (currentBulkFragments,
 // BulkRoot); the rest are host fragments whose aggregate root is computed exactly
-// as before, so it is byte-identical for input without bulk fragments.
+// as before, so it is byte-identical for input without bulk fragments. Host fragments
+// that do not fit in one message are left out (boundStoredFragments).
 func (c *TransportClient) setCurrentDNAFragments(fragments []*commonpb.Fragment) {
 	c.storeDNAFragments(fragments, false)
 }
 
-// setCurrentHostDNAFragments is setCurrentDNAFragments for the collector refresh
-// paths: the collector only produces host fragments, so the bulk lane built by
-// the last observe sweep is left untouched instead of being wiped every refresh.
+// setCurrentHostDNAFragments is setCurrentDNAFragments for the reads of the
+// collector: the collector produces no bulk fragments, so the bulk lane built by
+// the last observe sweep is left untouched instead of being wiped at every read.
 func (c *TransportClient) setCurrentHostDNAFragments(fragments []*commonpb.Fragment) {
 	c.storeDNAFragments(fragments, true)
 }
@@ -3593,6 +3635,8 @@ func (c *TransportClient) storeDNAFragments(fragments []*commonpb.Fragment, keep
 		}
 	}
 	c.dnaMu.RUnlock()
+	host, report := c.boundStoredFragments(host)
+	report()
 
 	root, err := pkgdna.AggregateRoot(manifestOf(host))
 	if err != nil {
@@ -3642,10 +3686,7 @@ func (c *TransportClient) publishModuleChange(ctx context.Context) (sent bool, e
 	if !c.refreshModuleFragments(ctx) {
 		return false, nil
 	}
-	c.dnaMu.RLock()
-	attrs := copyStringMap(c.currentDNAAttrs)
-	c.dnaMu.RUnlock()
-	return c.publishDNAUpdate(ctx, attrs, "", "")
+	return c.publishDNAUpdate(ctx, nil, "", "")
 }
 
 // refreshModuleFragments replaces the fragments of the last executor read by those
@@ -3663,12 +3704,15 @@ func (c *TransportClient) refreshModuleFragments(ctx context.Context) bool {
 		return false
 	}
 
+	report := func() {}
+	defer func() { report() }() // after the unlock of dnaMu
 	c.dnaMu.Lock()
 	defer c.dnaMu.Unlock()
 	if len(c.currentDNAFragments) == 0 {
 		return false
 	}
 	next, ids := c.withModuleFragments(fresh)
+	next, report = c.boundStoredFragments(next)
 	root, err := pkgdna.AggregateRoot(manifestOf(next))
 	if err != nil {
 		c.logger.Warn("Module fragments not stored; the next convergence run reads them again",
@@ -3739,7 +3783,7 @@ func (c *TransportClient) collectAndPublishDNA(ctx context.Context, collector DN
 		// Nothing attribute-based to publish; the fragment state is updated.
 		return false, nil
 	}
-	return c.publishDNAUpdate(ctx, attrs, "", "")
+	return c.publishDNAUpdate(ctx, c.enrichDNAAttrs(attrs), "", "")
 }
 
 // collectCurrentDNA collects attributes and fragments from collector and stores
@@ -3831,6 +3875,8 @@ func (c *TransportClient) SetShutdownFunc(runCtx context.Context, fn func()) {
 // Disconnect closes all gRPC connections to the controller. The first call
 // then runs the SetOnDisconnect hook, if one is set, without holding c.mu.
 func (c *TransportClient) Disconnect(ctx context.Context) error {
+	// Before c.mu is taken: a report in progress reads the client under it.
+	c.connectReports.stop()
 	hook := c.disconnectLocked(ctx)
 	// After c.mu is released: it waits for running module calls.
 	c.closeModuleProcesses(ctx)
@@ -5094,8 +5140,9 @@ func (rejectAllVerifier) SupportsAlgorithm(signature.Algorithm) bool { return fa
 // queued locally for delivery when the connection is restored (Issue #419).
 //
 // Returns nil when the event was either published or queued successfully.
-// Returns an error only when the control plane is unavailable AND no offline
-// queue is configured.
+// Returns an error when the control plane is unavailable AND no offline queue is
+// configured, or when the connected control plane finds the event larger than the
+// controller takes: such an event is not queued.
 func (c *TransportClient) publishEventWithQueue(ctx context.Context, event *cpTypes.Event) error {
 	c.mu.RLock()
 	cp := c.controlPlane
@@ -5103,8 +5150,12 @@ func (c *TransportClient) publishEventWithQueue(ctx context.Context, event *cpTy
 	c.mu.RUnlock()
 
 	if cp != nil {
-		if err := cp.PublishEvent(ctx, event); err == nil {
+		err := cp.PublishEvent(ctx, event)
+		if err == nil {
 			return nil
+		}
+		if errors.Is(err, controlplaneInterfaces.ErrMessageTooLarge) {
+			return err // no later delivery can succeed
 		}
 		// Fall through to queue the event.
 		c.logger.Warn("Failed to publish event to controller, queuing for later delivery",
@@ -5139,6 +5190,7 @@ func (c *TransportClient) drainOfflineQueue(ctx context.Context) {
 	c.mu.RLock()
 	q := c.offlineQueue
 	cp := c.controlPlane
+	reportOnly := c.reportOnly.Load()
 	c.mu.RUnlock()
 
 	if q == nil || q.Len() == 0 {
@@ -5148,16 +5200,25 @@ func (c *TransportClient) drainOfflineQueue(ctx context.Context) {
 	depth := q.Len()
 	c.logger.Info("Draining offline event queue after reconnect", "depth", depth)
 
-	reportOnly := c.reportOnly.Load()
+	dropped := 0
 	delivered := q.Drain(func(event *cpTypes.Event) error {
 		if c.reportOnly.Load() != reportOnly {
 			return errBecameReportOnly
 		}
-		return cp.PublishEvent(ctx, event)
+		err := cp.PublishEvent(ctx, event)
+		if errors.Is(err, controlplaneInterfaces.ErrMessageTooLarge) {
+			// It would hold back every event behind it until it expires.
+			c.logger.Warn("Queued event dropped: the controller does not take a message of this size",
+				"event_id", logging.SanitizeLogValue(event.ID), "event_type", event.Type,
+				"error", logging.SanitizeLogValue(err.Error()))
+			dropped++
+			return nil
+		}
+		return err
 	})
 
 	c.logger.Info("Offline queue drain complete",
-		"delivered", delivered, "remaining", q.Len())
+		"delivered", delivered-dropped, "dropped", dropped, "remaining", q.Len())
 }
 
 // heartbeatJitterMax bounds the uniform per-tick heartbeat jitter.
@@ -5354,7 +5415,7 @@ func (c *TransportClient) triggerObserveSweep(ctx context.Context) {
 	attrs := copyStringMap(c.currentDNAAttrs)
 	c.dnaMu.RUnlock()
 
-	dnaJSON, err := json.Marshal(attrs)
+	dnaJSON, err := marshalBaseline(attrs)
 	if err != nil {
 		c.logger.Warn("Tier-2 observe sweep: failed to marshal baseline DNA", "error", logging.SanitizeLogValue(err.Error()))
 		return
@@ -5617,7 +5678,10 @@ func parseObserveModuleSpecs(raw interface{}) ([]cpTypes.ObserveModuleSpec, erro
 // Records dropped because the accumulator filled between syncs are reported here
 // rather than in the drift handler: the drop is only meaningful relative to a sync
 // cycle, and reporting at append time would let a drifting fleet spam the log.
-func (c *TransportClient) encodeDriftDiffs() [][]byte {
+//
+// maxBytes is the room in the transfer: records that do not fit would make the
+// controller refuse the fragments too.
+func (c *TransportClient) encodeDriftDiffs(maxBytes int) [][]byte {
 	pending, dropped := c.driftDiffs.Drain()
 	if dropped > 0 {
 		c.logger.Warn("drift-diff records dropped: accumulator reached capacity between DNA syncs",
@@ -5637,7 +5701,12 @@ func (c *TransportClient) encodeDriftDiffs() [][]byte {
 		}
 		out = append(out, b)
 	}
-	return out
+	kept := boundDriftRecords(out, maxBytes)
+	if left := len(out) - len(kept); left > 0 {
+		c.logger.Warn("drift-diff records left out: larger than the controller takes in one DNA sync",
+			"left_out", left, "record_count", len(out))
+	}
+	return kept
 }
 
 // newModuleInstaller builds the required-module installer of executor from the

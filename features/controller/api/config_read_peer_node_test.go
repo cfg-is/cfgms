@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -28,7 +30,8 @@ import (
 )
 
 // Issue #7477: every node of a cluster answers the configuration reads of a steward, also a
-// node that knows the steward only from its durable record.
+// node that knows the steward only from its durable record. Such a node answers 500 when it
+// cannot know which layers apply, for example a tag role on a node with no tag store.
 
 const configPeerSteward = "steward-config-peer"
 
@@ -178,19 +181,11 @@ func TestStewardConfigAndRebootWindow_ServedFromDurableRecord(t *testing.T) {
 	requireNoEntry(t, nodeB)
 }
 
-// Each node of a cluster has a tag store of its own, so node B does not know the tag that was
-// set through node A. It does not answer with a configuration that lacks the role the tag
-// selects.
-func TestStewardConfigAndRebootWindow_TagsOfThePeerNodeAreNotKnown(t *testing.T) {
+// A node without a tag store cannot know the tags of a steward it has no entry for. It does
+// not answer with a configuration that lacks the role the tag selects.
+func TestStewardConfigAndRebootWindow_PeerNodeWithoutATagStoreCannotKnowTheTags(t *testing.T) {
 	nodeA, nodeB := setupConfigPeerNodes(t)
-	own, err := tagstore.NewFromDSN(filepath.Join(t.TempDir(), "tags-b.db"), logging.NewNoopLogger())
-	require.NoError(t, err)
-	require.NoError(t, own.Initialize(ctxkeys.WithSystem(context.Background())))
-	t.Cleanup(func() { _ = own.Close() })
-	nodeB.controllerService.SetTagStore(own)
-	for _, node := range []*Server{nodeA, nodeB} {
-		node.controllerService.SetTagsNodeLocal(true)
-	}
+	nodeB.controllerService.SetTagStore(nil)
 
 	for _, route := range configPeerRoutes {
 		t.Run(route, func(t *testing.T) {
@@ -220,27 +215,127 @@ func TestStewardConfigAndRebootWindow_RecordOnlyStewardKeepsTheTenantBoundary(t 
 	requireNoEntry(t, nodeB)
 }
 
-// The access check takes a steward whose record it cannot read for unknown, and /config and
-// /config/effective then decide for the caller's own tenant. The configuration of the
-// steward's tenant, which the service resolves from its own read, is not given on the
-// strength of that.
-func TestStewardConfig_AccessCheckCouldNotReadTheRecord(t *testing.T) {
-	_, nodeB := setupConfigPeerNodes(t)
-	nodeB.SetStewardStore(unreadableStewardStore{StewardStore: nodeB.stewardStore})
-
-	for _, route := range []string{"/config", "/config/effective"} {
-		t.Run(route, func(t *testing.T) {
-			// Authentication gives a root caller the root tenant as its own.
-			req := requestAsPrincipal(t, http.MethodGet,
-				"/api/v1/stewards/"+configPeerSteward+route, configPeerSteward, rootScopedPrincipal("root-operator"), nil)
-			req = req.WithContext(context.WithValue(req.Context(), ctxkeys.TenantID, testRootTenantID))
-			rec := httptest.NewRecorder()
-			configPeerHandler(nodeB, route)(rec, req)
-			requireErrorCode(t, rec, http.StatusInternalServerError, "INTERNAL_ERROR")
-			assert.NotContains(t, rec.Body.String(), "own-document")
-		})
+// Each route that reads or writes the configuration of a steward answers 500 to every caller
+// when the recorded tenant of the steward cannot be read, on a node with an entry for the
+// steward and on one without. A write then stores no document, deletes none and records no
+// delivery.
+func TestStewardConfigRoutes_RecordedTenantCannotBeRead(t *testing.T) {
+	nodeWithEntry, nodeWithout := setupConfigPeerNodes(t)
+	for name, node := range map[string]*Server{"node with an entry": nodeWithEntry, "node without an entry": nodeWithout} {
+		t.Run(name, func(t *testing.T) { requireConfigRoutesRefuseWithoutTenant(t, node) })
 	}
-	requireErrorCode(t, getConfigPeerRoute(t, nodeB, "client-1", "/reboot-window"), http.StatusInternalServerError, "INTERNAL_ERROR")
+}
+
+func requireConfigRoutesRefuseWithoutTenant(t *testing.T, node *Server) {
+	t.Helper()
+	ctx := ctxkeys.WithSystem(context.Background())
+	commands := pkgtesting.SetupTestStorage(t).GetCommandStore()
+	node.SetCommandStore(commands)
+	unreadable := unreadableStewardStore{StewardStore: node.stewardStore}
+	node.SetStewardStore(unreadable)
+	node.controllerService.SetStewardStore(unreadable)
+
+	document := configPeerDocument("new-document")
+	document.Steward.ID = configPeerSteward
+	put, err := json.Marshal(document)
+	require.NoError(t, err)
+	window := []byte("schedules:\n  - freq: weekly\n    days: [monday]\n    start: \"05:00\"\n    end: \"06:00\"\n")
+	routes := []struct {
+		method, route string
+		handle        http.HandlerFunc
+		body          []byte
+	}{
+		{http.MethodGet, "/config", node.handleGetStewardConfig, nil},
+		{http.MethodGet, "/config/effective", node.handleGetEffectiveConfig, nil},
+		{http.MethodGet, "/reboot-window", node.handleGetStewardRebootWindow, nil},
+		{http.MethodPut, "/reboot-window", node.handlePutStewardRebootWindow, window},
+		{http.MethodPut, "/config", node.handleUpdateStewardConfig, put},
+		{http.MethodDelete, "/config", node.handleDeleteStewardConfig, nil},
+		{http.MethodPost, "/config/validate", node.handleValidateConfig, []byte(`{"config":{}}`)},
+	}
+	before, err := node.configService.GetConfigStore().ListConfigs(ctx, &cfgconfig.ConfigFilter{})
+	require.NoError(t, err)
+	require.NotEmpty(t, before)
+
+	for name, caller := range map[string]*Principal{
+		"caller of the steward's tenant": tenantPrincipal("client-1"),
+		"caller of another tenant":       tenantPrincipal("msp-b"),
+		"caller of the root tenant":      rootScopedPrincipal("root-operator"),
+	} {
+		for _, route := range routes {
+			t.Run(route.method+" "+route.route+" "+name, func(t *testing.T) {
+				req := requestAsPrincipal(t, route.method, "/api/v1/stewards/"+configPeerSteward+route.route, configPeerSteward, caller, route.body)
+				if caller.TenantID == "" {
+					// Authentication gives a root caller the root tenant as its own.
+					req = req.WithContext(context.WithValue(req.Context(), ctxkeys.TenantID, testRootTenantID))
+				}
+				rec := httptest.NewRecorder()
+				route.handle(rec, req)
+				requireErrorCode(t, rec, http.StatusInternalServerError, "INTERNAL_ERROR")
+				assert.NotContains(t, rec.Body.String(), "own-document")
+			})
+		}
+	}
+
+	after, err := node.configService.GetConfigStore().ListConfigs(ctx, &cfgconfig.ConfigFilter{})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, before, after)
+	deliveries, err := commands.ListCommandsByDevice(ctx, configPeerSteward)
+	require.NoError(t, err)
+	assert.Empty(t, deliveries)
+}
+
+// A steward ID that the controller has no record of is validated for the tenant of the
+// caller: a configuration can be checked before the steward connects.
+func TestValidateStewardConfig_StewardWithoutARecord(t *testing.T) {
+	_, nodeB := setupConfigPeerNodes(t)
+	rec := httptest.NewRecorder()
+	nodeB.handleValidateConfig(rec, requestAsPrincipal(t, http.MethodPost, "/api/v1/stewards/steward-new/config/validate",
+		"steward-new", tenantPrincipal("msp-b"), []byte(`{"config":{}}`)))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+
+// readOnceStewardStore is the real steward store that answers one record read and fails the
+// later ones.
+type readOnceStewardStore struct {
+	business.StewardStore
+	reads atomic.Int32
+}
+
+func (s *readOnceStewardStore) GetSteward(ctx context.Context, id string) (*business.StewardRecord, error) {
+	if s.reads.Add(1) > 1 {
+		return nil, errors.New("steward read failed")
+	}
+	return s.StewardStore.GetSteward(ctx, id)
+}
+
+// The config sync of a tag change is recorded under the tenant that the change was authorized
+// for, without a second read of the steward's record.
+func TestStewardTagChange_SyncIsRecordedUnderTheAuthorizedTenant(t *testing.T) {
+	_, nodeB := setupConfigPeerNodes(t)
+	nodeB.SetTagStore(nodeB.controllerService.TagStore())
+	_, commands := newSyncRecorder(t, nodeB)
+	stewards := nodeB.stewardStore
+
+	for _, change := range []struct {
+		method string
+		handle http.HandlerFunc
+	}{
+		{http.MethodPost, nodeB.handleAddStewardTags},
+		{http.MethodDelete, nodeB.handleDeleteStewardTags},
+	} {
+		nodeB.SetStewardStore(&readOnceStewardStore{StewardStore: stewards})
+		rec := httptest.NewRecorder()
+		change.handle(rec, requestAsPrincipal(t, change.method, "/api/v1/stewards/"+configPeerSteward+"/tags",
+			configPeerSteward, tenantPrincipal("client-1"), []byte(`{"tags":["lobby"]}`)))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+
+	records := syncConfigRecords(t, commands, configPeerSteward)
+	require.Len(t, records, 2)
+	for _, record := range records {
+		assert.Equal(t, "client-1", record.TenantID)
+	}
 }
 
 // The steward was moved from the root tenant to client-1 after the access check read its

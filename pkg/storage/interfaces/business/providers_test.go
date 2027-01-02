@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/providers/database"
 	"github.com/cfgis/cfgms/pkg/storage/providers/flatfile"
@@ -378,6 +379,82 @@ func TestStewardStoreContract_HealthReasons(t *testing.T) {
 	})
 	t.Run("database", func(t *testing.T) {
 		assertHealthReasonsRoundTrip(t, newContractDatabaseStewardStoreOrSkip(t))
+	})
+}
+
+// assertRecordConnectionFailure is the RecordConnectionFailure contract: it replaces the
+// reason set of a registered steward with no heartbeat, At round trips, every other state
+// refuses it without a write, and an unknown steward reports ErrStewardNotFound.
+func assertRecordConnectionFailure(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	tenant := "tenant-cf-" + suffix
+	register := func(name string) string {
+		id := "steward-cf-" + name + "-" + suffix
+		require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, tenant, "dev-cf-"+name+"-"+suffix)))
+		return id
+	}
+	failure := func(code string, at time.Time) business.HealthReasonRecord {
+		return business.HealthReasonRecord{Component: "control_connection", Code: code, Message: "message of " + code, At: at}
+	}
+	first := failure("connection.no_answer", time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC))
+	second := failure("connection.refused", first.At.Add(time.Minute))
+
+	id := register("never")
+	require.NoError(t, store.SetHealthReasons(ctx, id, []business.HealthReasonRecord{{Component: "disk", Code: "disk.low"}}))
+	before, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+
+	for _, reason := range []business.HealthReasonRecord{first, second} {
+		applied, err := store.RecordConnectionFailure(ctx, id, reason)
+		require.NoError(t, err)
+		assert.True(t, applied)
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, []business.HealthReasonRecord{reason}, got.HealthReasons)
+		assert.Equal(t, before.Status, got.Status)
+		assert.Equal(t, before.LastSeen, got.LastSeen)
+		assert.True(t, got.LastHeartbeatAt.IsZero())
+	}
+
+	refused := map[string]string{}
+	heard := register("heard")
+	require.NoError(t, store.UpdateHeartbeat(ctx, heard, ""))
+	refused["heartbeat recorded"] = heard
+	for _, status := range []business.StewardStatus{
+		business.StewardStatusActive, business.StewardStatusLost,
+		business.StewardStatusTampered, business.StewardStatusDeregistered, business.StewardStatusRevoked,
+	} {
+		other := register(string(status))
+		require.NoError(t, store.UpdateStewardStatus(ctx, other, status))
+		refused[string(status)] = other
+	}
+	for name, refusedID := range refused {
+		was, err := store.GetSteward(ctx, refusedID)
+		require.NoError(t, err)
+		applied, err := store.RecordConnectionFailure(ctx, refusedID, first)
+		require.NoError(t, err, name)
+		assert.False(t, applied, name)
+		now, err := store.GetSteward(ctx, refusedID)
+		require.NoError(t, err)
+		assert.Equal(t, was.HealthReasons, now.HealthReasons, name)
+	}
+
+	applied, err := store.RecordConnectionFailure(ctx, "steward-cf-unknown-"+suffix, first)
+	assert.ErrorIs(t, err, business.ErrStewardNotFound)
+	assert.False(t, applied)
+}
+
+func TestStewardStoreContract_RecordConnectionFailure(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) {
+		assertRecordConnectionFailure(t, newContractFlatFileStewardStore(t))
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		assertRecordConnectionFailure(t, newContractSQLiteStewardStore(t))
+	})
+	t.Run("database", func(t *testing.T) {
+		assertRecordConnectionFailure(t, newContractDatabaseStewardStoreOrSkip(t))
 	})
 }
 
@@ -1071,6 +1148,93 @@ func TestAuditStoreContract_AppendChainedEntry(t *testing.T) {
 	})
 }
 
+// auditAddresses are the texts that a caller can give and what an entry holds then.
+var auditAddresses = []struct{ given, address, detail string }{
+	{"192.0.2.10", "192.0.2.10", ""},
+	{"::ffff:192.0.2.11", "192.0.2.11", ""},
+	{"2001:db8::1", "2001:db8::1", ""},
+	{"2001:0DB8:0000:0000:0000:0000:0000:0002", "2001:db8::2", ""},
+	{"2001:db8:0:1:1:1:1:1", "2001:db8:0:1:1:1:1:1", ""},
+	{"::192.0.2.12", "::c000:20c", ""},
+	{"", "", ""},
+	{"fe80::1%eth0", "fe80::1", "fe80::1%eth0"},
+	{"proxy.example.com", "", "proxy.example.com"},
+}
+
+// forEachAuditStore runs the test with every provider of an audit store.
+func forEachAuditStore(t *testing.T, test func(*testing.T, business.AuditStore)) {
+	t.Helper()
+	t.Run("flatfile", func(t *testing.T) { test(t, newContractFlatFileAuditStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { test(t, newContractSQLiteAuditStore(t)) })
+	t.Run("database", func(t *testing.T) { test(t, newContractDatabaseAuditStoreOrSkip(t)) })
+}
+
+// TestAuditStoreContract_Address writes the text of an address on each write path and reads
+// the same text, also one that the audit manager does not write: an entry can come from
+// another store.
+func TestAuditStoreContract_Address(t *testing.T) {
+	forEachAuditStore(t, func(t *testing.T, store business.AuditStore) {
+		ctx := context.Background()
+		tenant := fmt.Sprintf("audit-address-%d", time.Now().UnixNano())
+		for path, write := range map[string]func(*business.AuditEntry) error{
+			"entry": func(e *business.AuditEntry) error { return store.StoreAuditEntry(ctx, e) },
+			"batch": func(e *business.AuditEntry) error {
+				return store.StoreAuditBatch(ctx, []*business.AuditEntry{e})
+			},
+			"chain": func(e *business.AuditEntry) error {
+				return store.AppendChainedEntry(ctx, tenant+"-chain", e, contractChecksum)
+			},
+		} {
+			for i, tc := range auditAddresses {
+				entry := contractAuditEntry(fmt.Sprintf("%s-%s-%d", tenant, path, i), "contract_address", "res")
+				entry.TenantID, entry.IPAddress = tenant+"-"+path, tc.given
+				if path != "chain" {
+					entry.SequenceNumber, entry.Checksum = uint64(i+1), contractChecksum(entry)
+				}
+				require.NoError(t, write(entry), "%s %q", path, tc.given)
+				got, err := store.GetAuditEntry(ctx, entry.ID)
+				require.NoError(t, err)
+				assert.Equal(t, tc.given, got.IPAddress, path)
+			}
+		}
+	})
+}
+
+// TestAuditManager_AddressKeepsTheChain records events with an address through the audit
+// manager, reads them back and checks the chain of their checksums.
+func TestAuditManager_AddressKeepsTheChain(t *testing.T) {
+	forEachAuditStore(t, func(t *testing.T, store business.AuditStore) {
+		ctx := context.Background()
+		tenant := fmt.Sprintf("audit-chain-%d", time.Now().UnixNano())
+		manager, err := audit.NewManager(store, "contract-test")
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, manager.Stop(ctx)) })
+		changes := []map[string]interface{}{nil, {}, {"name": "value"}}
+		for i, tc := range auditAddresses {
+			event := audit.AuthorizationEvent(
+				tenant, "contract-user", "resource", strconv.Itoa(i), "read", business.AuditResultSuccess,
+			).Request("", "GET", "/", tc.given, "agent").Detail("text", "<a> & é").
+				Detail("values", map[string]interface{}{"b": []string{"x"}, "a": 1.5, "none": nil})
+			if i > 0 { // the first entry has no changes at all
+				event = event.Changes(nil, changes[i%len(changes)], nil)
+			}
+			require.NoError(t, manager.RecordEventDurable(ctx, event), tc.given)
+		}
+
+		entries, err := manager.QueryEntries(ctx, &business.AuditFilter{TenantID: tenant})
+		require.NoError(t, err)
+		require.Len(t, entries, len(auditAddresses))
+		for _, entry := range entries {
+			i, err := strconv.Atoi(entry.ResourceID)
+			require.NoError(t, err)
+			assert.Equal(t, auditAddresses[i].address, entry.IPAddress)
+			detail, _ := entry.Details["ip_address_text"].(string)
+			assert.Equal(t, auditAddresses[i].detail, detail)
+		}
+		assert.Empty(t, manager.VerifyChain(entries))
+	})
+}
+
 // TestTriggerStoreContract_ConfigUpgrade runs the shared TriggerConfigUpgradeStore
 // contract against every provider that has a trigger store.
 func TestTriggerStoreContract_ConfigUpgrade(t *testing.T) {
@@ -1174,4 +1338,150 @@ func TestWorkflowExecutionStoreContract_Cleanup(t *testing.T) {
 		require.NoError(t, err)
 		business.WorkflowExecutionCleanupStoreContract(t, store)
 	})
+}
+
+// assertImportKeepsTimes checks that ImportSteward stores the times of the record, also for a
+// record that exists, and that RegisterSteward sets the registration time itself.
+func assertImportKeepsTimes(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	tenant := "tenant-imp-" + suffix
+	registered := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Millisecond)
+	seen := registered.Add(time.Hour)
+	heartbeat := registered.Add(30 * time.Minute)
+
+	rec := func(name string) *business.StewardRecord {
+		r := contractStewardRec("steward-"+name+"-"+suffix, tenant, "dev-"+name+"-"+suffix)
+		r.Status = business.StewardStatusRegistered
+		r.RegisteredAt = registered
+		r.LastSeen = seen
+		return r
+	}
+	read := func(id string) *business.StewardRecord {
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		return got
+	}
+
+	waiting := rec("waiting")
+	require.NoError(t, store.ImportSteward(ctx, waiting))
+	got := read(waiting.ID)
+	assert.True(t, registered.Equal(got.RegisteredAt), "registered_at: %s", got.RegisteredAt)
+	assert.True(t, seen.Equal(got.LastSeen), "last_seen: %s", got.LastSeen)
+	assert.True(t, got.LastHeartbeatAt.IsZero(), "last_heartbeat_at: %s", got.LastHeartbeatAt)
+	assert.True(t, got.NeverConnected())
+
+	connected := rec("connected")
+	connected.LastHeartbeatAt = heartbeat
+	require.NoError(t, store.ImportSteward(ctx, connected))
+	got = read(connected.ID)
+	assert.True(t, heartbeat.Equal(got.LastHeartbeatAt), "last_heartbeat_at: %s", got.LastHeartbeatAt)
+	assert.False(t, got.NeverConnected())
+
+	// A record that exists takes the status and the times, and nothing else.
+	again := rec("waiting")
+	again.Hostname = "other-host"
+	again.Status = business.StewardStatusLost
+	again.RegisteredAt = registered.Add(time.Minute)
+	again.LastSeen = seen.Add(time.Minute)
+	again.LastHeartbeatAt = heartbeat
+	require.NoError(t, store.ImportSteward(ctx, again))
+	got = read(waiting.ID)
+	assert.Equal(t, business.StewardStatusLost, got.Status)
+	assert.Equal(t, waiting.Hostname, got.Hostname)
+	assert.True(t, again.RegisteredAt.Equal(got.RegisteredAt), "registered_at: %s", got.RegisteredAt)
+	assert.True(t, again.LastSeen.Equal(got.LastSeen), "last_seen: %s", got.LastSeen)
+	assert.True(t, heartbeat.Equal(got.LastHeartbeatAt), "last_heartbeat_at: %s", got.LastHeartbeatAt)
+	// An empty status is stored as registered; no heartbeat time leaves the stored one.
+	again = rec("waiting")
+	again.Status = ""
+	require.NoError(t, store.ImportSteward(ctx, again))
+	got = read(waiting.ID)
+	assert.Equal(t, business.StewardStatusRegistered, got.Status)
+	assert.True(t, heartbeat.Equal(got.LastHeartbeatAt), "last_heartbeat_at: %s", got.LastHeartbeatAt)
+	assert.False(t, got.NeverConnected())
+
+	conflict := rec("conflict")
+	conflict.DeviceID = waiting.DeviceID
+	assert.ErrorIs(t, store.ImportSteward(ctx, conflict), business.ErrStewardDeviceIDConflict)
+	assert.Error(t, store.ImportSteward(ctx, nil))
+	assert.Error(t, store.ImportSteward(ctx, &business.StewardRecord{TenantID: tenant}))
+
+	live := rec("live")
+	require.NoError(t, store.RegisterSteward(ctx, live))
+	got = read(live.ID)
+	assert.True(t, got.RegisteredAt.After(seen), "RegisterSteward must set registered_at: %s", got.RegisteredAt)
+	assert.True(t, got.LastSeen.After(seen), "RegisterSteward must set last_seen: %s", got.LastSeen)
+	assert.True(t, registered.Equal(live.RegisteredAt), "the caller's record must not change")
+}
+
+// assertRegisterHasNoHeartbeat checks that RegisterSteward of the SQL providers stores no
+// heartbeat time, whatever the record holds.
+func assertRegisterHasNoHeartbeat(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	rec := contractStewardRec("steward-nohb-"+suffix, "tenant-nohb-"+suffix, "dev-nohb-"+suffix)
+	rec.LastHeartbeatAt = time.Now().UTC()
+	require.NoError(t, store.RegisterSteward(ctx, rec))
+	got, err := store.GetSteward(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.True(t, got.LastHeartbeatAt.IsZero(), "last_heartbeat_at: %s", got.LastHeartbeatAt)
+}
+
+func TestStewardStoreContract_RegisterHasNoHeartbeat(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { assertRegisterHasNoHeartbeat(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertRegisterHasNoHeartbeat(t, newContractDatabaseStewardStoreOrSkip(t)) })
+}
+
+func TestStewardStoreContract_ImportKeepsTimes(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertImportKeepsTimes(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertImportKeepsTimes(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertImportKeepsTimes(t, newContractDatabaseStewardStoreOrSkip(t)) })
+}
+
+// assertImportDeviceIDPair checks that ImportSteward takes a deregistered and a live steward
+// with one tenant and device ID, whichever comes first, and refuses a second live one. The
+// IDs hold the status, so the deregistered one sorts first: the device lookup cannot pass
+// on the ID order alone.
+func assertImportDeviceIDPair(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	for _, order := range [][]business.StewardStatus{
+		{business.StewardStatusDeregistered, business.StewardStatusLost},
+		{business.StewardStatusLost, business.StewardStatusDeregistered},
+	} {
+		t.Run(string(order[0])+" first", func(t *testing.T) {
+			suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+			tenant, device := "tenant-pair-"+suffix, "dev-pair-"+suffix
+			rec := func(name string, status business.StewardStatus) *business.StewardRecord {
+				r := contractStewardRec("steward-"+name+"-"+suffix, tenant, device)
+				r.Status = status
+				return r
+			}
+			for _, status := range order {
+				require.NoError(t, store.ImportSteward(ctx, rec(string(status), status)), "import the %s steward", status)
+			}
+			for _, status := range order {
+				got, err := store.GetSteward(ctx, rec(string(status), status).ID)
+				require.NoError(t, err)
+				assert.Equal(t, status, got.Status)
+				assert.Equal(t, device, got.DeviceID)
+			}
+			got, err := store.GetStewardByDeviceIDForTenant(ctx, device, tenant)
+			require.NoError(t, err)
+			assert.Equal(t, business.StewardStatusLost, got.Status, "the device lookup returns the live record")
+
+			second := rec("second", business.StewardStatusRegistered)
+			assert.ErrorIs(t, store.ImportSteward(ctx, second), business.ErrStewardDeviceIDConflict)
+		})
+	}
+}
+
+// TestStewardStoreContract_ImportDeviceIDPair runs assertImportDeviceIDPair on every provider.
+func TestStewardStoreContract_ImportDeviceIDPair(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertImportDeviceIDPair(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertImportDeviceIDPair(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertImportDeviceIDPair(t, newContractDatabaseStewardStoreOrSkip(t)) })
 }

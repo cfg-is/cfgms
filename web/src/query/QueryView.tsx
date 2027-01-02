@@ -5,20 +5,24 @@
  * Fleet query page (Issue #6542) — the /query route, built to
  * docs/design/mockups/fleet-query.html. The person picks a fact kind, adds
  * filters, names the devices and asks. The controller answers from stored facts
- * or from the connected devices, by the kind. An answer can be narrowed: the next
- * question goes to the ids of its devices that have rows.
+ * or from the connected devices, by the kind and the platform. An account that may send raw
+ * queries can write one in SQL in place of the kind and the filters. An answer can
+ * be narrowed: the next question goes to the ids of its devices that have rows.
  *
  * Security A9.1: host names, cells and reasons render as JSX text, never as HTML.
  */
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { Link } from 'react-router'
 import SelectorInput from '../shell/SelectorInput.tsx'
 import { formatLastSeen, parseLastSeen } from '../fleet/health.ts'
+import '../workflow/Workflow.css'
+import RawFields from './RawFields.tsx'
 import {
   useFleetQuestion,
   useQueryKinds,
   type Answer,
   type DeviceAnswer,
+  type FactKind,
   type Failure,
   type Outcome,
   type Question,
@@ -40,9 +44,30 @@ const operatorLabels = new Map([
   ['less', 'less than'],
 ])
 
+/** The operators that only a column with an order takes. */
+const orderOperators = new Set(['greater', 'less'])
+
+/** The operators a filter on this column may have. */
+function operatorsFor(kind: FactKind | undefined, column: string, operators: string[]): string[] {
+  return kind?.orders.has(column) ? operators : operators.filter((op) => !orderOperators.has(op))
+}
+
+/** The filter with an operator its column takes: the first one in place of one it does not. */
+function fitted(kind: FactKind | undefined, filter: QueryFilter, operators: string[]): QueryFilter {
+  const allowed = operatorsFor(kind, filter.column, operators)
+  return allowed.includes(filter.op) ? filter : { ...filter, op: allowed[0] ?? '' }
+}
+
 const sourceLabels = new Map([
   ['stored', 'Stored facts'],
   ['live', 'Live'],
+  ['mixed', 'Live and stored facts'],
+])
+
+const sourceHints = new Map([
+  ['stored', 'Answered from stored facts.'],
+  ['live', 'Answered live by the connected devices.'],
+  ['mixed', 'Answered live or from stored facts, by platform.'],
 ])
 
 /** The devices listed under the table. An 'answered' one is listed when it has no rows. */
@@ -63,10 +88,17 @@ const queryStyles = `
 .fq-form{display:flex;flex-direction:column;gap:14px;padding:var(--space-4);}
 .fq-field{display:flex;flex-direction:column;gap:5px;min-width:0;}
 .fq-lbl{font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--text-faint);}
-.fq-form select,.fq-form input{font:inherit;font-family:var(--font-mono);font-size:13px;color:var(--text-primary);background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--radius);padding:8px 11px;min-width:0;}
-.fq-form select:focus-visible,.fq-form input:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+.fq-form select,.fq-form input,.fq-form textarea{font:inherit;font-family:var(--font-mono);font-size:13px;color:var(--text-primary);background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--radius);padding:8px 11px;min-width:0;}
+.fq-form select:focus-visible,.fq-form input:focus-visible,.fq-form textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
 .fq-form .fq-kind{max-width:320px;}
-.fq-hint{font-size:var(--text-sm);color:var(--text-faint);}
+.fq-form textarea{resize:vertical;min-height:92px;line-height:1.5;}
+.fq-mode{border:0;margin:0;padding:0;}
+.fq-mode label{display:inline-flex;gap:6px;align-items:center;font-size:var(--text-sm);}
+.fq-mode input{margin:0;padding:0;}
+.fq-tables{list-style:none;margin:0;padding:0;max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--radius);}
+.fq-tables li{display:flex;flex-direction:column;gap:2px;padding:6px 11px;font-family:var(--font-mono);font-size:12px;overflow-wrap:anywhere;}
+.fq-tables li + li{border-top:1px solid var(--border);}
+.fq-hint,.fq-form .search-hint{font-size:var(--text-sm);color:var(--text-faint);}
 .fq-filter{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,160px) minmax(0,2fr) auto;gap:8px;align-items:center;}
 .fq-btn-row{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;}
 .fq-msg{font-size:var(--text-sm);color:var(--state-crit);padding:9px 12px;border:1px solid var(--state-crit);background:var(--state-crit-bg);border-radius:var(--radius-sm);overflow-wrap:anywhere;}
@@ -81,6 +113,8 @@ const queryStyles = `
 .fq-tbl td{font-family:var(--font-mono);color:var(--text-primary);max-width:320px;overflow-wrap:anywhere;}
 .fq-tbl tbody tr:nth-child(even){background:var(--bg-primary);}
 .fq-dev{display:block;min-width:140px;}
+.fq-dev a{color:var(--accent);}
+.fq-tbl .fq-age{white-space:nowrap;}
 .fq-id{display:block;font-family:var(--font-mono);font-size:10.5px;color:var(--text-faint);overflow-wrap:anywhere;}
 .fq-group{border-top:1px solid var(--border);padding:10px 16px;}
 .fq-group h3{display:flex;margin:0 0 6px;font-size:var(--text-sm);}
@@ -88,10 +122,11 @@ const queryStyles = `
 .fq-group li{display:flex;flex-wrap:wrap;gap:4px 14px;padding:6px 0;font-size:12.5px;color:var(--text-secondary);overflow-wrap:anywhere;}
 .fq-group li + li{border-top:1px solid var(--border);}
 .fq-pad{padding:10px 16px;}
+.fq-note{margin:0;padding:0 16px 10px;overflow-wrap:anywhere;}
 @media (max-width:780px){
   .fq-filter{grid-template-columns:1fr;}
   .fq-form .fq-kind{max-width:none;}
-  .fq-runbar .wf-btn-primary{width:100%;}
+  .fq-runbar .wf-btn{width:100%;}
 }
 `
 
@@ -121,27 +156,38 @@ function Device({ device, showTenant }: { device: DeviceAnswer; showTenant: bool
   )
 }
 
+/** "2 rows could not be compared", or '' when all were. */
+function notCompared(n: number): string {
+  return n === 0 ? '' : `${plural(n, 'row')} could not be compared`
+}
+
 function detail(device: DeviceAnswer, askedAt: string): string {
+  const left = notCompared(device.notCompared)
+  const tail = left === '' ? '' : ` · ${left}`
   if (device.outcome === 'not_reached') {
     const seen =
       parseLastSeen(device.lastSeen) === null ? 'no check-in recorded' : `last seen ${age(device.lastSeen, askedAt)}`
-    return device.reason === '' ? seen : `${seen} · ${device.reason}`
+    return (device.reason === '' ? seen : `${seen} · ${device.reason}`) + tail
   }
-  if (device.outcome === 'answered') return `facts: ${age(device.observedAt, askedAt)}`
+  if (device.outcome === 'answered') {
+    const facts = `facts: ${age(device.observedAt, askedAt)}`
+    return left === '' ? facts : `no matching rows; ${left} · ${facts}`
+  }
   if (device.outcome === 'partial') {
     const facts = device.rows.length === 0 ? ` · facts: ${age(device.observedAt, askedAt)}` : ''
-    return `${plural(device.rows.length, 'row')} · ${device.reason}${facts}`
+    return `${plural(device.rows.length, 'row')} · ${device.reason}${tail}${facts}`
   }
-  return device.reason
+  return device.reason === '' ? left : `${device.reason}${tail}`
 }
 
 /** One group of devices under the table, with a bounded number in the page at a time. */
-function Group({ title, tone, devices, askedAt, showTenant }: {
+function Group({ title, tone, devices, askedAt, showTenant, showSource }: {
   title: string
   tone: string
   devices: DeviceAnswer[]
   askedAt: string
   showTenant: boolean
+  showSource: boolean
 }) {
   const [limit, setLimit] = useState(rowStep)
   return (
@@ -155,6 +201,7 @@ function Group({ title, tone, devices, askedAt, showTenant }: {
         {devices.slice(0, limit).map((device, i) => (
           <li key={i}>
             <Device device={device} showTenant={showTenant} />
+            {showSource && <span>{device.source || '—'}</span>}
             <span>{detail(device, askedAt)}</span>
           </li>
         ))}
@@ -180,6 +227,7 @@ function ShowMore({ shown, total, what, more }: { shown: number; total: number; 
 
 function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolean }) {
   const [limit, setLimit] = useState(rowStep)
+  const mixed = answer.source === 'mixed'
   const rows = answer.devices.flatMap((device) => device.rows.map((row) => ({ device, row })))
 
   return (
@@ -203,9 +251,11 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
                 <tr key={i}>
                   <td>
                     <Device device={device} showTenant={showTenant} />
+                    {mixed && <span className="pill neutral">{device.source || '—'}</span>}
                     {device.outcome === 'partial' && <span className="pill warn">partial</span>}
+                    {device.notCompared > 0 && <span className="fq-id">{notCompared(device.notCompared)}</span>}
                   </td>
-                  <td>{age(device.observedAt, answer.askedAt)}</td>
+                  <td className="fq-age">{age(device.observedAt, answer.askedAt)}</td>
                   {answer.columns.map((c) => (
                     <td key={c}>{row.get(c) || '—'}</td>
                   ))}
@@ -229,6 +279,8 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
             devices={devices}
             askedAt={answer.askedAt}
             showTenant={showTenant}
+            // These groups have facts of a device, so a mixed answer says where they are from.
+            showSource={mixed && (outcome === 'answered' || outcome === 'partial')}
           />
         )
       })}
@@ -266,6 +318,123 @@ function FailureMessage({ failure }: { failure: Failure }) {
   )
 }
 
+/** The fields of a question over a fact kind: the kind and the filters on its columns. */
+function KindFields({ kinds, kind, operators, filters, onKind, onFilters }: {
+  kinds: FactKind[]
+  kind: FactKind
+  operators: string[]
+  filters: QueryFilter[]
+  onKind: (name: string) => void
+  onFilters: (update: (all: QueryFilter[]) => QueryFilter[]) => void
+}) {
+  function change(index: number, part: Partial<QueryFilter>) {
+    onFilters((all) => all.map((f, i) => (i === index ? fitted(kind, { ...f, ...part }, operators) : f)))
+  }
+
+  return (
+    <>
+      <div className="fq-field">
+        <label className="fq-lbl" htmlFor="fq-kind">
+          Fact kind
+        </label>
+        <select id="fq-kind" className="fq-kind" value={kind.name} onChange={(e) => onKind(e.target.value)}>
+          {kinds.map((k) => (
+            <option key={k.name} value={k.name}>
+              {k.name}
+            </option>
+          ))}
+        </select>
+        <span className="fq-hint">
+          {kind.description} {sourceHints.get(kind.source)}
+        </span>
+      </div>
+
+      <div className="fq-field" role="group" aria-label="Filters">
+        <span className="fq-lbl">Filters</span>
+        {filters.map((filter, i) => {
+          const versionHint =
+            orderOperators.has(filter.op) && ['version', 'release'].includes(kind.orders.get(filter.column) ?? '')
+              ? `fq-version-hint-${i}`
+              : undefined
+          return (
+            <Fragment key={i}>
+              <div className="fq-filter">
+                <select
+                  aria-label={`Filter ${i + 1} column`}
+                  value={filter.column}
+                  onChange={(e) => change(i, { column: e.target.value })}
+                >
+                  {kind.columns.map((c) => (
+                    <option key={c}>{c}</option>
+                  ))}
+                </select>
+                <select
+                  aria-label={`Filter ${i + 1} operator`}
+                  value={filter.op}
+                  onChange={(e) => change(i, { op: e.target.value })}
+                >
+                  {operatorsFor(kind, filter.column, operators).map((op) => (
+                    <option key={op} value={op}>
+                      {operatorLabels.get(op) ?? op}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  aria-label={`Filter ${i + 1} value`}
+                  maxLength={256}
+                  aria-describedby={versionHint}
+                  value={filter.value}
+                  onChange={(e) => change(i, { value: e.target.value })}
+                />
+                <button
+                  type="button"
+                  className="wf-btn-sm"
+                  aria-label={`Remove filter ${i + 1}`}
+                  onClick={() => onFilters((all) => all.filter((_, j) => j !== i))}
+                >
+                  Remove
+                </button>
+              </div>
+              {versionHint !== undefined && (
+                <span className="fq-hint" id={versionHint}>
+                  a version, such as 10.0.19045
+                </span>
+              )}
+            </Fragment>
+          )
+        })}
+        <div className="fq-btn-row">
+          <button
+            type="button"
+            className="wf-btn-sm"
+            disabled={filters.length >= maxFilters || kind.columns.length === 0 || operators.length === 0}
+            onClick={() =>
+              onFilters((all) => [...all, { column: kind.columns[0] ?? '', op: operators[0] ?? '', value: '' }])
+            }
+          >
+            Add filter
+          </button>
+        </div>
+      </div>
+    </>
+  )
+}
+
+/** The choice between a question over a fact kind and a raw query. */
+function ModeChoice({ raw, onChange }: { raw: boolean; onChange: (raw: boolean) => void }) {
+  return (
+    <fieldset className="fq-mode fq-btn-row" aria-label="Kind of question">
+      {[false, true].map((value) => (
+        <label key={String(value)}>
+          <input type="radio" name="fq-mode" checked={raw === value} onChange={() => onChange(value)} />
+          {value ? 'Raw query' : 'By kind'}
+        </label>
+      ))}
+    </fieldset>
+  )
+}
+
 export default function QueryView() {
   const { state: kindsState, retry } = useQueryKinds()
   const { state, ask } = useFleetQuestion()
@@ -274,27 +443,38 @@ export default function QueryView() {
   const [selector, setSelector] = useState('')
   const [narrowed, setNarrowed] = useState<string[] | null>(null)
   const [selectorMissing, setSelectorMissing] = useState(false)
+  const [rawChosen, setRawChosen] = useState(false)
+  const [sql, setSql] = useState('')
+  const [sqlMissing, setSqlMissing] = useState(false)
 
   const ready = kindsState.phase === 'ready' ? kindsState : null
   const kind = ready?.kinds.find((k) => k.name === chosen) ?? ready?.kinds[0]
+  // Without a kind to ask, an account that may send raw queries has only those.
+  const rawMode = ready?.raw === true && (rawChosen || kind === undefined)
+  const canChoose = ready?.raw === true && kind !== undefined
   const asking = state.phase === 'asking'
+  // A refusal is shown with the fields of the question that was refused.
+  const failure = state.phase === 'failed' && 'sql' in state.question === rawMode ? state : null
   const answer = state.phase === 'done' ? state.answer : null
   const withRows = [...new Set(answer?.devices.filter((d) => d.rows.length > 0 && d.deviceId).map((d) => d.deviceId))]
   const showTenant = new Set(answer?.devices.map((d) => d.tenantId)).size > 1
 
   function chooseKind(name: string) {
-    const columns = ready?.kinds.find((k) => k.name === name)?.columns ?? []
+    const next = ready?.kinds.find((k) => k.name === name)
+    const columns = next?.columns ?? []
+    const operators = ready?.operators ?? []
     setChosen(name)
-    setFilters((all) => all.filter((f) => columns.includes(f.column)))
-  }
-
-  function change(index: number, part: Partial<QueryFilter>) {
-    setFilters((all) => all.map((f, i) => (i === index ? { ...f, ...part } : f)))
+    setFilters((all) => all.filter((f) => columns.includes(f.column)).map((f) => fitted(next, f, operators)))
   }
 
   function submit() {
-    if (kind === undefined) return
-    const question = { kind: kind.name, filters }
+    if (asking) return
+    if (rawMode && sql.trim() === '') {
+      setSqlMissing(true)
+      return
+    }
+    // Without raw mode there is a kind to ask.
+    const question = rawMode ? { sql } : { kind: kind?.name ?? '', filters }
     if (narrowed !== null) {
       void ask({ ...question, devices: narrowed })
     } else if (selector.trim() === '') {
@@ -315,7 +495,7 @@ export default function QueryView() {
         <h1>Fleet query</h1>
         <p>
           Ask a question about the fleet. The controller answers from the facts it holds or asks the connected
-          devices, by the kind of fact. Each question needs your passkey and is audited.
+          devices, by the kind of fact and the platform of the device. Each question needs your passkey and is audited.
         </p>
       </div>
 
@@ -342,7 +522,7 @@ export default function QueryView() {
             {kindsState.message !== '' && <p>{kindsState.message}</p>}
           </div>
         )}
-        {ready !== null && kind !== undefined && (
+        {ready !== null && (
           <form
             onSubmit={(e) => {
               e.preventDefault()
@@ -350,82 +530,34 @@ export default function QueryView() {
             }}
           >
             <div className="fq-form">
-              <div className="fq-field">
-                <label className="fq-lbl" htmlFor="fq-kind">
-                  Fact kind
-                </label>
-                <select id="fq-kind" className="fq-kind" value={kind.name} onChange={(e) => chooseKind(e.target.value)}>
-                  {ready.kinds.map((k) => (
-                    <option key={k.name} value={k.name}>
-                      {k.name}
-                    </option>
-                  ))}
-                </select>
-                <span className="fq-hint">
-                  {kind.description}{' '}
-                  {kind.source === 'live'
-                    ? 'Answered live by the connected devices.'
-                    : 'Answered from stored facts.'}
-                </span>
-              </div>
-
-              <div className="fq-field" role="group" aria-label="Filters">
-                <span className="fq-lbl">Filters</span>
-                {filters.map((filter, i) => (
-                  <div className="fq-filter" key={i}>
-                    <select
-                      aria-label={`Filter ${i + 1} column`}
-                      value={filter.column}
-                      onChange={(e) => change(i, { column: e.target.value })}
-                    >
-                      {kind.columns.map((c) => (
-                        <option key={c}>{c}</option>
-                      ))}
-                    </select>
-                    <select
-                      aria-label={`Filter ${i + 1} operator`}
-                      value={filter.op}
-                      onChange={(e) => change(i, { op: e.target.value })}
-                    >
-                      {ready.operators.map((op) => (
-                        <option key={op} value={op}>
-                          {operatorLabels.get(op) ?? op}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      aria-label={`Filter ${i + 1} value`}
-                      maxLength={256}
-                      value={filter.value}
-                      onChange={(e) => change(i, { value: e.target.value })}
-                    />
-                    <button
-                      type="button"
-                      className="wf-btn-sm"
-                      aria-label={`Remove filter ${i + 1}`}
-                      onClick={() => setFilters((all) => all.filter((_, j) => j !== i))}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                ))}
-                <div className="fq-btn-row">
-                  <button
-                    type="button"
-                    className="wf-btn-sm"
-                    disabled={filters.length >= maxFilters || kind.columns.length === 0 || ready.operators.length === 0}
-                    onClick={() =>
-                      setFilters((all) => [
-                        ...all,
-                        { column: kind.columns[0] ?? '', op: ready.operators[0] ?? '', value: '' },
-                      ])
-                    }
-                  >
-                    Add filter
-                  </button>
-                </div>
-              </div>
+              {canChoose && <ModeChoice raw={rawMode} onChange={setRawChosen} />}
+              {kind === undefined || rawMode ? (
+                <RawFields
+                  sql={sql}
+                  onChange={(v) => {
+                    setSql(v)
+                    setSqlMissing(false)
+                  }}
+                  onAsk={submit}
+                  tables={ready.rawTables}
+                >
+                  {sqlMissing && (
+                    <span className="fq-msg" role="alert">
+                      A query is required
+                    </span>
+                  )}
+                  {failure !== null && <FailureMessage failure={failure} />}
+                </RawFields>
+              ) : (
+                <KindFields
+                  kinds={ready.kinds}
+                  kind={kind}
+                  operators={ready.operators}
+                  filters={filters}
+                  onKind={chooseKind}
+                  onFilters={setFilters}
+                />
+              )}
 
               <div className="fq-field">
                 <span className="fq-lbl">Devices</span>
@@ -455,11 +587,11 @@ export default function QueryView() {
                 )}
               </div>
 
-              {state.phase === 'failed' && <FailureMessage failure={state} />}
+              {!rawMode && failure !== null && <FailureMessage failure={failure} />}
             </div>
             <div className="fq-runbar">
               <span className="fq-hint">Questions only read. You confirm with your passkey.</span>
-              <button type="submit" className="wf-btn-primary" disabled={asking}>
+              <button type="submit" className="wf-btn" disabled={asking}>
                 {asking ? 'Asking…' : 'Ask'}
               </button>
             </div>
@@ -482,13 +614,25 @@ export default function QueryView() {
                   {parseLastSeen(state.answer.askedAt) === null
                     ? 'at an unknown time'
                     : new Date(state.answer.askedAt).toLocaleTimeString()}{' '}
-                  · {state.question.kind} · {target(state.question)}
+                  · {'sql' in state.question ? 'raw query' : state.question.kind} · {target(state.question)}
                 </span>
               </>
             )}
           </div>
           {state.phase === 'done' && (
             <>
+              {state.answer.notCompared > 0 && (
+                <p className="fq-hint fq-note">
+                  {notCompared(state.answer.notCompared)}: {state.answer.notCompared === 1 ? 'its' : 'their'}{' '}
+                  version or number has no order that is known.{' '}
+                  {state.answer.notCompared === 1 ? 'It is' : 'They are'} not shown.
+                </p>
+              )}
+              {state.answer.notes.map((note, i) => (
+                <p className="fq-hint fq-note" key={i}>
+                  {note}
+                </p>
+              ))}
               {state.answer.devices.length === 0 && (
                 <div className="notice">
                   <h3>No devices matched</h3>

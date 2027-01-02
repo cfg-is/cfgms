@@ -3,9 +3,9 @@
 
 package cmd
 
-// Questions about the fleet: cfg query kinds and cfg query <kind>. A question names a
-// fact kind and filters; the controller picks the source and answers with one entry for
-// each device.
+// Questions about the fleet: cfg query kinds, cfg query <kind> and cfg query raw. A
+// question names a fact kind and filters, or is a raw query in SQL; the controller picks
+// the source and answers with one entry for each device.
 
 import (
 	"bytes"
@@ -47,9 +47,11 @@ var queryCmd = &cobra.Command{
 	Use:   "query <kind>",
 	Short: "Ask a question about the fleet",
 	Long: `Ask a question about the fleet: a kind of fact with filters. 'cfg query kinds' lists the
-kinds your roles allow in your own tenant and their columns. The controller picks the source by the kind:
-stored facts come from the DNA and tags it holds, and no device is contacted; live facts
-are asked of the connected devices.
+kinds your roles allow in your own tenant and their columns. The controller picks the
+source by the kind: stored facts come from the DNA and tags it holds, and no device is
+contacted; live facts are asked of the connected devices. A mixed kind, such as software, is
+live on some platforms and stored on others. Notes of the controller follow the first line.
+'cfg query raw' asks a query in SQL.
 
 Name the devices with exactly one of:
 
@@ -60,6 +62,8 @@ Name the devices with exactly one of:
 
 --where ` + whereForm + ` keeps the rows that match and is repeatable. The operators are
 ` + queryOperators + `.
+greater and less take a column of numbers or versions, and compare versions part by part
+(1.10 is greater than 1.9).
 
 The first line is the summary of the answer. One table holds the rows of all devices,
 with the age of the facts of each device. The blocks after it list the devices that
@@ -67,17 +71,36 @@ answered in part or with no matching rows, and those that gave no facts.
 
 Examples:
   cfg query os --selector all --where "name contains linux"
-  cfg query services --selector tenant:acme --json > a.json
+  cfg query services --selector acme/all --json > a.json
   cfg query processes --within a.json --where "name equals sshd"`,
 	Args: cobra.ExactArgs(1),
 	RunE: runQuery,
 }
 
+var queryRawCmd = &cobra.Command{
+	Use:   "raw <sql>",
+	Short: "Ask a raw query in SQL about the fleet",
+	Long: `Ask the connected devices one SELECT over the tables that your roles allow in raw
+queries. 'cfg query kinds' lists those of your own tenant and their columns. - in place of the SQL reads
+it from standard input.
+
+Name the devices with exactly one of --selector, --device and --within, as for
+'cfg query <kind>'. A raw query takes no --where: write the condition in the SQL. The
+output is that of 'cfg query <kind>'.
+
+Examples:
+  cfg query raw "SELECT name, version FROM os_version" --selector all
+  cfg query raw - --within a.json < query.sql`,
+	Args: cobra.ExactArgs(1),
+	RunE: runQueryRaw,
+}
+
 var queryKindsCmd = &cobra.Command{
 	Use:   "kinds",
 	Short: "List the kinds of fact you may ask for",
-	Long: `List the kinds of fact your roles allow in your own tenant, with the source of each, the platforms of each
-live kind, its columns and the filter operators.
+	Long: `List the kinds of fact your roles allow in your own tenant, with the source of each, the
+platforms of each live and mixed kind, its columns and the filter operators. Then say
+whether raw queries are allowed there and, when they are, list their tables with platforms and columns.
 
 Example:
   cfg query kinds`,
@@ -86,18 +109,22 @@ Example:
 }
 
 func init() {
-	for _, c := range []*cobra.Command{queryCmd, queryKindsCmd} {
+	for _, c := range []*cobra.Command{queryCmd, queryRawCmd, queryKindsCmd} {
 		c.Flags().StringVar(&queryURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
 		c.Flags().BoolVar(&queryTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
 		c.Flags().StringVar(&queryServerName, "server-name", "", "Override TLS server name for certificate verification")
 		c.Flags().BoolVar(&queryJSON, "json", false, "Print the answer of the controller as JSON")
 	}
-	queryCmd.Flags().StringVar(&querySelector, "selector", "", "Fleet selector choosing the devices")
-	queryCmd.Flags().StringArrayVar(&queryDevices, "device", nil, "Device id (repeatable)")
-	queryCmd.Flags().StringVar(&queryWithin, "within", "", "Ask the devices with rows of a saved answer; - reads standard input")
-	queryCmd.Flags().StringArrayVar(&queryWhere, "where", nil, "Filter as "+whereForm+" (repeatable)")
+	for _, c := range []*cobra.Command{queryCmd, queryRawCmd} {
+		c.Flags().StringVar(&querySelector, "selector", "", "Fleet selector choosing the devices")
+		c.Flags().StringArrayVar(&queryDevices, "device", nil, "Device id (repeatable)")
+		c.Flags().StringVar(&queryWithin, "within", "", "Ask the devices with rows of a saved answer; - reads standard input")
+		c.Flags().StringArrayVar(&queryWhere, "where", nil, "Filter as "+whereForm+" (repeatable)")
+	}
+	// A raw query takes --where only to say why it is refused.
+	_ = queryRawCmd.Flags().MarkHidden("where")
 
-	queryCmd.AddCommand(queryKindsCmd)
+	queryCmd.AddCommand(queryRawCmd, queryKindsCmd)
 	rootCmd.AddCommand(queryCmd)
 }
 
@@ -140,6 +167,9 @@ func printQueryKinds(out io.Writer, kinds *FleetKinds) error {
 			columns := make([]string, len(k.Columns))
 			for i, c := range k.Columns {
 				columns[i] = c.Name
+				if c.Order != "" {
+					columns[i] += " (" + c.Order + ")"
+				}
 			}
 			platforms := "-"
 			if len(k.Platforms) > 0 {
@@ -152,8 +182,26 @@ func printQueryKinds(out io.Writer, kinds *FleetKinds) error {
 			return err
 		}
 	}
-	_, err := fmt.Fprintf(out, "Operators: %s\n", escapeControl(strings.Join(kinds.Operators, ", ")))
-	return err
+	if _, err := fmt.Fprintf(out, "Operators: %s\n", escapeControl(strings.Join(kinds.Operators, ", "))); err != nil {
+		return err
+	}
+	return printRawTables(out, kinds)
+}
+
+// printRawTables says whether raw queries are allowed and lists their tables.
+func printRawTables(out io.Writer, kinds *FleetKinds) error {
+	if !kinds.Raw {
+		_, err := fmt.Fprintln(out, "Raw queries: not allowed")
+		return err
+	}
+	_, _ = fmt.Fprintln(out, "Raw queries: allowed")
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "TABLE\tPLATFORMS\tCOLUMNS")
+	for _, t := range kinds.RawTables {
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", escapeControl(t.Name),
+			escapeControl(strings.Join(t.Platforms, ", ")), escapeControl(strings.Join(t.Columns, ", ")))
+	}
+	return w.Flush()
 }
 
 // parseWhere splits "<column> <operator> <value>" at the first two runs of spaces. The
@@ -168,8 +216,8 @@ func parseWhere(expr string) (FleetFilter, error) {
 	return FleetFilter{Column: column, Op: op, Value: strings.TrimLeft(value, " ")}, nil
 }
 
-// readSavedAnswer reads the text of a saved answer from path, or from standard input for -.
-func readSavedAnswer(cmd *cobra.Command, path string) ([]byte, error) {
+// readInput reads the text of the file at path, or of standard input for -, as UTF-8.
+func readInput(cmd *cobra.Command, path string) ([]byte, error) {
 	var raw []byte
 	var err error
 	if path == "-" {
@@ -181,17 +229,14 @@ func readSavedAnswer(cmd *cobra.Command, path string) ([]byte, error) {
 		// Windows PowerShell 5.1 writes redirected output as UTF-16 with a byte order mark.
 		raw, _, err = transform.Bytes(xunicode.BOMOverride(transform.Nop), raw)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("--within: cannot read the answer: %w", err)
-	}
-	return raw, nil
+	return raw, err
 }
 
 // devicesWithRows reads a saved answer and returns the ids of its devices with rows.
 func devicesWithRows(cmd *cobra.Command, path string) ([]string, error) {
-	raw, err := readSavedAnswer(cmd, path)
+	raw, err := readInput(cmd, path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("--within: cannot read the answer: %w", err)
 	}
 	notAnAnswer := fmt.Errorf("--within %s: this is not an answer that 'cfg query <kind> --json' saved", escapeControl(path))
 	var answer FleetAnswer
@@ -213,9 +258,8 @@ func devicesWithRows(cmd *cobra.Command, path string) ([]string, error) {
 	return ids, nil
 }
 
-// queryRequest builds the question of the flags.
-func queryRequest(cmd *cobra.Command, kind string) (FleetQueryRequest, error) {
-	req := FleetQueryRequest{Kind: kind}
+// checkOneTarget refuses anything but exactly one target flag.
+func checkOneTarget(cmd *cobra.Command) error {
 	targets := 0
 	for _, name := range []string{"selector", "device", "within"} {
 		if cmd.Flags().Changed(name) {
@@ -223,7 +267,16 @@ func queryRequest(cmd *cobra.Command, kind string) (FleetQueryRequest, error) {
 		}
 	}
 	if targets != 1 {
-		return req, errors.New("name the devices with exactly one of --selector, --device and --within")
+		return errors.New("name the devices with exactly one of --selector, --device and --within")
+	}
+	return nil
+}
+
+// queryRequest builds the question of the flags.
+func queryRequest(cmd *cobra.Command, kind string) (FleetQueryRequest, error) {
+	req := FleetQueryRequest{Kind: kind}
+	if err := checkOneTarget(cmd); err != nil {
+		return req, err
 	}
 	for _, expr := range queryWhere {
 		filter, err := parseWhere(expr)
@@ -232,15 +285,40 @@ func queryRequest(cmd *cobra.Command, kind string) (FleetQueryRequest, error) {
 		}
 		req.Filters = append(req.Filters, filter)
 	}
-	return req, setQueryTarget(cmd, &req)
+	return req, setQueryTarget(cmd, &req.FleetTarget)
 }
 
-// setQueryTarget fills the devices or the selector of req from the one target flag given.
-func setQueryTarget(cmd *cobra.Command, req *FleetQueryRequest) error {
+// rawQueryRequest builds the raw query of text, which is the SQL or - for standard input.
+func rawQueryRequest(cmd *cobra.Command, text string) (FleetRawQueryRequest, error) {
+	req := FleetRawQueryRequest{SQL: text}
+	if cmd.Flags().Changed("where") {
+		return req, errors.New("--where does not apply to a raw query: write the condition in the WHERE clause of the SQL")
+	}
+	if err := checkOneTarget(cmd); err != nil {
+		return req, err
+	}
+	if text == "-" {
+		if queryWithin == "-" {
+			return req, errors.New("standard input is read once: give the SQL or the answer of --within in another way")
+		}
+		sql, err := readInput(cmd, text)
+		if err != nil {
+			return req, fmt.Errorf("cannot read the SQL: %w", err)
+		}
+		req.SQL = string(sql)
+	}
+	if strings.TrimSpace(req.SQL) == "" {
+		return req, errors.New("the SQL must not be empty")
+	}
+	return req, setQueryTarget(cmd, &req.FleetTarget)
+}
+
+// setQueryTarget fills the devices or the selector of target from the one target flag given.
+func setQueryTarget(cmd *cobra.Command, target *FleetTarget) error {
 	switch {
 	case cmd.Flags().Changed("within"):
 		ids, err := devicesWithRows(cmd, queryWithin)
-		req.Devices = ids
+		target.Devices = ids
 		return err
 	case cmd.Flags().Changed("device"):
 		for _, id := range queryDevices {
@@ -248,12 +326,12 @@ func setQueryTarget(cmd *cobra.Command, req *FleetQueryRequest) error {
 				return errors.New("--device must not be empty")
 			}
 		}
-		req.Devices = queryDevices
+		target.Devices = queryDevices
 	default:
 		if strings.TrimSpace(querySelector) == "" {
 			return errors.New("--selector must not be empty")
 		}
-		req.Selector = querySelector
+		target.Selector = querySelector
 	}
 	return nil
 }
@@ -263,11 +341,26 @@ func runQuery(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	return askFleet(cmd, req, (*APIClient).FleetQuery)
+}
+
+func runQueryRaw(cmd *cobra.Command, args []string) error {
+	req, err := rawQueryRequest(cmd, args[0])
+	if err != nil {
+		return err
+	}
+	return askFleet(cmd, req, (*APIClient).FleetRawQuery)
+}
+
+// askFleet sends one question with ask and prints the answer.
+func askFleet[Q any](cmd *cobra.Command, question Q,
+	ask func(*APIClient, context.Context, Q) (*FleetAnswer, json.RawMessage, error),
+) error {
 	client, err := getQueryClient()
 	if err != nil {
 		return err
 	}
-	answer, raw, err := client.FleetQuery(context.Background(), req)
+	answer, raw, err := ask(client, context.Background(), question)
 	if err != nil {
 		return err
 	}
@@ -312,6 +405,9 @@ const (
 	outcomeFailed       = "failed"
 	outcomeRefused      = "refused"
 )
+
+// sourceMixed is the source of an answer whose devices do not all have the same one.
+const sourceMixed = "mixed"
 
 func countOf(n int, one, many string) string {
 	if n == 1 {
@@ -411,6 +507,23 @@ func cellText(s, empty string) string {
 	return escapeControl(s)
 }
 
+// notComparedText says how many rows of a device greater or less could not compare.
+func notComparedText(n int) string {
+	return countOf(n, "row", "rows") + " could not be compared"
+}
+
+// notComparedLine is the sentence of the summary about the rows that were not compared.
+func notComparedLine(n int) string {
+	if n == 1 {
+		return notComparedText(n) + ", because its version or number is in no known order. It is not shown."
+	}
+	return notComparedText(n) + ", because their version or number is in no known order. They are not shown."
+}
+
+// groupNotCompared is the block of the answered devices that have rows and also rows that
+// were not compared.
+const groupNotCompared = "not_compared"
+
 // queryGroup is one block after the table: the devices of one outcome.
 type queryGroup struct {
 	title, outcome string
@@ -428,9 +541,22 @@ func queryGroups(askedAt time.Time) []queryGroup {
 		}
 		return reason(d) + " (facts: " + age(d) + ")"
 	}
+	// withNotCompared adds the rows of a device that were not compared to its detail.
+	withNotCompared := func(detail string, d FleetDevice) string {
+		if d.NotCompared <= 0 {
+			return detail
+		}
+		return detail + "; " + notComparedText(d.NotCompared)
+	}
 	return []queryGroup{
-		{"PARTIAL", outcomePartial, reasonAndAge},
-		{"ANSWERED, NO MATCHING ROWS", outcomeAnswered, age},
+		{"PARTIAL", outcomePartial, func(d FleetDevice) string { return withNotCompared(reasonAndAge(d), d) }},
+		{"ANSWERED, ROWS NOT COMPARED", groupNotCompared, func(d FleetDevice) string { return notComparedText(d.NotCompared) }},
+		{"ANSWERED, NO MATCHING ROWS", outcomeAnswered, func(d FleetDevice) string {
+			if d.NotCompared <= 0 {
+				return age(d)
+			}
+			return withNotCompared(age(d)+"; no matching rows", d)
+		}},
 		{"NOT REACHED", outcomeNotReached, func(d FleetDevice) string {
 			if d.Reason == "" {
 				return lastSeenText(d.LastSeen, askedAt)
@@ -444,26 +570,35 @@ func queryGroups(askedAt time.Time) []queryGroup {
 	}
 }
 
-// groupOf is the block of a device, "" for an answered device with rows: the table says
-// all about it. An outcome this command does not know is failed, as the controller
+// groupOf is the block of a device, "" for an answered device with rows and all of them
+// compared: the table says all about it. An outcome this command does not know is failed, as the controller
 // counts it.
 func groupOf(d FleetDevice) string {
 	switch d.Outcome {
 	case outcomeAnswered:
-		if len(d.Rows) > 0 {
-			return ""
+		if len(d.Rows) == 0 {
+			return outcomeAnswered
 		}
-		return outcomeAnswered
+		if d.NotCompared > 0 {
+			return groupNotCompared
+		}
+		return ""
 	case outcomePartial, outcomeNotReached, outcomeNotAvailable, outcomeNoData, outcomeRefused:
 		return d.Outcome
 	}
 	return outcomeFailed
 }
 
-// printQueryAnswer prints the summary, one table of all rows and one block for each
+// printQueryAnswer prints the summary, the rows that were not compared, the notes of the controller, one table of all rows and one block for each
 // group of devices that the table does not say all about.
 func printQueryAnswer(out io.Writer, a *FleetAnswer) error {
 	_, _ = fmt.Fprintln(out, querySummaryLine(a))
+	if n := a.Summary.NotCompared; n > 0 {
+		_, _ = fmt.Fprintln(out, notComparedLine(n))
+	}
+	for _, note := range a.Notes {
+		_, _ = fmt.Fprintln(out, escapeControl(note))
+	}
 	if err := printQueryRows(out, a); err != nil {
 		return err
 	}
@@ -472,14 +607,16 @@ func printQueryAnswer(out io.Writer, a *FleetAnswer) error {
 		members[groupOf(d)] = append(members[groupOf(d)], d)
 	}
 	for _, g := range queryGroups(a.AskedAt) {
-		if err := printQueryGroup(out, g, members[g.outcome]); err != nil {
+		// These groups have facts of a device, so a mixed answer says where they are from.
+		withSource := a.Source == sourceMixed && (g.outcome == outcomeAnswered || g.outcome == outcomePartial)
+		if err := printQueryGroup(out, g, members[g.outcome], withSource); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func printQueryGroup(out io.Writer, g queryGroup, members []FleetDevice) error {
+func printQueryGroup(out io.Writer, g queryGroup, members []FleetDevice, withSource bool) error {
 	if len(members) == 0 {
 		return nil
 	}
@@ -487,6 +624,9 @@ func printQueryGroup(out io.Writer, g queryGroup, members []FleetDevice) error {
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	for _, d := range members {
 		line := "  " + cellText(d.Hostname, "-") + "\t" + cellText(d.DeviceID, "-")
+		if withSource {
+			line += "\t" + cellText(d.Source, "-")
+		}
 		if detail := g.detail(d); detail != "" {
 			line += "\t" + detail
 		}
@@ -496,12 +636,16 @@ func printQueryGroup(out io.Writer, g queryGroup, members []FleetDevice) error {
 }
 
 // printQueryRows prints the rows of all devices as one table, with the columns in the
-// order of the controller.
+// order of the controller. In a mixed answer each row also has the source of its device.
 func printQueryRows(out io.Writer, a *FleetAnswer) error {
+	mixed := a.Source == sourceMixed
 	var rows [][]string
 	for _, d := range a.Devices {
 		for _, row := range d.Rows {
 			cells := []string{cellText(d.Hostname, "-"), cellText(d.DeviceID, "-"), factAge(d.ObservedAt, a.AskedAt)}
+			if mixed {
+				cells = append(cells, cellText(d.Source, "-"))
+			}
 			for _, column := range a.Columns {
 				cells = append(cells, escapeControl(row[column]))
 			}
@@ -514,6 +658,9 @@ func printQueryRows(out io.Writer, a *FleetAnswer) error {
 	_, _ = fmt.Fprintln(out)
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	header := []string{"DEVICE", "ID", "AGE"}
+	if mixed {
+		header = append(header, "SOURCE")
+	}
 	for _, column := range a.Columns {
 		header = append(header, escapeControl(column))
 	}

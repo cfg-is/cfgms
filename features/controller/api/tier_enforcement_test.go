@@ -162,13 +162,12 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/accounts/test-user/certs/bind", "cert-binding:bind"},
 	{"POST", "/api/v1/accounts/test-user/certs/revoke/testserial", "cert-binding:revoke"},
 	{"POST", "/api/v1/accounts/test-user/certs/rotate/testserial", "cert-binding:rotate"},
-	// OSquery ad-hoc fleet query dispatch (Issue #3569) — catalog queries may reach sensitive
-	// host state; RequireUserPresence mirrors module:approve/module:reject.
-	{"POST", "/api/v1/osquery/query", "osquery:execute"},
-	// A question about the fleet (Issue #6542).
+	// A question about the fleet, and a raw query (Issue #3569, #6542) — a query may reach
+	// sensitive host state; RequireUserPresence mirrors module:approve/module:reject.
 	{"POST", "/api/v1/query", "osquery:execute"},
-	// osquery:list-catalog (Issue #5449) is intentionally absent: a read of catalog ids and
-	// parameter schemas, mirroring enrolment-token:list.
+	{"POST", "/api/v1/query/raw", "osquery:execute"},
+	// osquery:list-catalog (Issue #5449) is intentionally absent: a read of the names of
+	// what may be asked, mirroring enrolment-token:list.
 	// Strong-credential floor for script execution (Issue #3687) - a compromised or
 	// stolen API key can no longer dispatch/cancel scripts or command runs.
 	{"POST", "/api/v1/runs/command", "steward:execute-scripts"},

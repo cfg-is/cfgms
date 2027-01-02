@@ -21,6 +21,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
+import { CERTIFICATES_NOT_FOUND_CODE, readEnvelopeError } from '../api/errorEnvelope.ts'
 
 export interface MenuItemSpec {
   id: string
@@ -395,6 +396,11 @@ function PanelHeader({ title, onBack }: { title: string; onBack: () => void }) {
   )
 }
 
+/** The line to show for a failed action: the controller's message, or fallback when it sent none. */
+function failureLine(err: { message: string }, fallback: string): string {
+  return err.message || fallback
+}
+
 function RotateCredentialsPanel({
   stewardId,
   onBack,
@@ -416,7 +422,8 @@ function RotateCredentialsPanel({
         { method: 'POST' },
       )
       if (!resp.ok) {
-        setError(`Failed to rotate credentials (${resp.status})`)
+        const err = await readEnvelopeError(resp)
+        setError(failureLine(err, `Failed to rotate credentials (${resp.status})`))
         return
       }
       setDone(true)
@@ -443,7 +450,7 @@ function RotateCredentialsPanel({
       ) : confirming ? (
         <div className="rdecom-confirm">
           <p className="rdecom-warn">
-            Revoke every certificate issued to {stewardId} and archive its record?
+            Revoke every certificate known for {stewardId} and archive its record?
           </p>
           <div className="ract-btns">
             <button
@@ -475,13 +482,6 @@ function RotateCredentialsPanel({
   )
 }
 
-/** True when a 409 body carries the controller's CONFIRM_LIVE_REQUIRED code. */
-async function isConfirmLiveRequired(resp: Response): Promise<boolean> {
-  const body: unknown = await resp.json().catch(() => null)
-  const err = (body as Record<string, unknown> | null)?.error
-  return (err as Record<string, unknown> | undefined)?.code === 'CONFIRM_LIVE_REQUIRED'
-}
-
 function MoveIdentityPanel({
   stewardId,
   onBack,
@@ -496,7 +496,8 @@ function MoveIdentityPanel({
   const [done, setDone] = useState(false)
   const [busy, setBusy] = useState(false)
   const [banning, setBanning] = useState(false)
-  const [banned, setBanned] = useState(false)
+  // The line that says the ban is in force, once it is.
+  const [banned, setBanned] = useState<string | null>(null)
   const [liveWarning, setLiveWarning] = useState(false)
 
   useEffect(() => {
@@ -532,10 +533,16 @@ function MoveIdentityPanel({
         { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
       )
       if (!resp.ok) {
-        setError(`Failed to ban copy (${resp.status})`)
+        const err = await readEnvelopeError(resp)
+        // With this code the ban is in force, so it is not offered again.
+        if (resp.status === 409 && err.code === CERTIFICATES_NOT_FOUND_CODE) {
+          setBanned(err.message || 'Copy banned')
+          return
+        }
+        setError(failureLine(err, `Failed to ban copy (${resp.status})`))
         return
       }
-      setBanned(true)
+      setBanned('Copy banned')
     } catch {
       setError('Failed to ban copy')
     } finally {
@@ -561,11 +568,12 @@ function MoveIdentityPanel({
         },
       )
       if (!resp.ok) {
-        if (resp.status === 409 && (await isConfirmLiveRequired(resp))) {
+        const err = await readEnvelopeError(resp)
+        if (resp.status === 409 && err.code === 'CONFIRM_LIVE_REQUIRED') {
           setLiveWarning(true)
           return
         }
-        setError(`Failed to move identity (${resp.status})`)
+        setError(failureLine(err, `Failed to move identity (${resp.status})`))
         return
       }
       setDone(true)
@@ -585,9 +593,9 @@ function MoveIdentityPanel({
           {error}
         </div>
       )}
-      {done || banned ? (
+      {done || banned !== null ? (
         <div className="rmove-ok" role="status">
-          {done ? 'Identity moved' : 'Copy banned'}
+          {done ? 'Identity moved' : banned}
         </div>
       ) : (
         <>

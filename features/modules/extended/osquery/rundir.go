@@ -42,7 +42,7 @@ func (r *Runner) verifiedBinPath(install Installation) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrBinaryRefused, err)
 	}
-	if err := checkTree(install.CheckTree, install.Root); err != nil {
+	if err := checkTree(install.CheckTree, install.Root, ErrBinaryRefused); err != nil {
 		return "", err
 	}
 	if err := checkFolder(install.Bundle, install.Root, filepath.Dir(binPath)); err != nil {
@@ -54,12 +54,12 @@ func (r *Runner) verifiedBinPath(install Installation) (string, error) {
 	return binPath, nil
 }
 
-func checkTree(check func(string) error, root string) error {
+func checkTree(check func(string) error, root string, refused error) error {
 	if check == nil {
-		return fmt.Errorf("%w: no check of the folder rights is configured", ErrBinaryRefused)
+		return fmt.Errorf("%w: no check of the folder rights is configured", refused)
 	}
 	if err := check(root); err != nil {
-		return fmt.Errorf("%w: %w", ErrBinaryRefused, err)
+		return fmt.Errorf("%w: %w", refused, err)
 	}
 	return nil
 }
@@ -132,8 +132,8 @@ func checkWorkPlace(install Installation) error {
 	if !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 		return fmt.Errorf("%w: it is a link or no folder", ErrWorkFolder)
 	}
-	if err := checkTree(install.CheckParents, install.WorkRoot); err != nil {
-		return fmt.Errorf("%w: a folder above it: %w", ErrWorkFolder, err)
+	if err := checkTree(install.CheckParents, install.WorkRoot, ErrWorkFolder); err != nil {
+		return err
 	}
 	return nil
 }
@@ -144,8 +144,8 @@ func checkWorkRoot(install Installation) error {
 	if err := checkWorkPlace(install); err != nil {
 		return err
 	}
-	if err := checkTree(install.CheckTree, install.WorkRoot); err != nil {
-		return fmt.Errorf("%w: %w", ErrWorkFolder, err)
+	if err := checkTree(install.CheckTree, install.WorkRoot, ErrWorkFolder); err != nil {
+		return err
 	}
 	return nil
 }
@@ -171,7 +171,7 @@ func newRunDir(install Installation) (runDir, error) {
 	d := runDir{path: path}
 	err = d.fill()
 	if err == nil {
-		err = checkTree(install.CheckTree, d.path)
+		err = checkTree(install.CheckTree, d.path, ErrWorkFolder)
 	}
 	if err != nil {
 		return runDir{}, errors.Join(err, d.remove())
@@ -197,8 +197,8 @@ func RemoveLeftRuns(install Installation) error {
 	if err := checkWorkPlace(install); err != nil {
 		return err
 	}
-	if err := checkTree(install.CheckParents, filepath.Join(install.WorkRoot, runDirPrefix)); err != nil {
-		return fmt.Errorf("%w: %w", ErrWorkFolder, err)
+	if err := checkTree(install.CheckParents, filepath.Join(install.WorkRoot, runDirPrefix), ErrWorkFolder); err != nil {
+		return err
 	}
 	entries, err := os.ReadDir(install.WorkRoot)
 	if err != nil {

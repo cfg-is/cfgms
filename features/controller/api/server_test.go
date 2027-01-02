@@ -33,6 +33,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -112,14 +113,8 @@ func buildTestServer(t *testing.T, seedRoot bool) *Server {
 // buildTestServerWithConfig is buildTestServer with mutate applied to the default
 // configuration, when non-nil, before the server is built.
 func buildTestServerWithConfig(t *testing.T, seedRoot bool, mutate func(*config.Config)) *Server {
-	// Isolate secrets storage per test. initializeSecretStore() defaults to a
-	// shared os.TempDir() path, which causes file-lock contention on Windows CI.
-	setTestSecretsEnv(t)
-
-	withDefaultEmbeddedSPA(t)
-
 	// Create test configuration
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.ExternalURL = "https://localhost:8080"   // Required; DefaultConfig leaves this empty
 	cfg.Certificate.EnableCertManagement = false // Disable for testing
 	if mutate != nil {
@@ -186,6 +181,7 @@ func buildTestServerWithConfig(t *testing.T, seedRoot bool, mutate func(*config.
 		nil,      // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
+	recordStorage(t, server, storageManager)
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -211,11 +207,7 @@ func buildTestServerWithConfig(t *testing.T, seedRoot bool, mutate func(*config.
 //	   does as long as s.rbacService != nil — no permissions need to be loaded.
 func setupRouteTestServer(t *testing.T) *Server {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	withDefaultEmbeddedSPA(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 	logger := logging.NewNoopLogger()
 
@@ -270,6 +262,7 @@ func setupRouteTestServer(t *testing.T) *Server {
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
+	recordStorage(t, server, storageManager)
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -504,6 +497,8 @@ func TestCORSHeaders(t *testing.T) {
 		assert.Equal(t, "https://app.example.com", rec.Header().Get("Access-Control-Allow-Origin"))
 		assert.Contains(t, rec.Header().Get("Access-Control-Allow-Methods"), "GET")
 		assert.Contains(t, rec.Header().Get("Access-Control-Allow-Headers"), "X-API-Key")
+		assert.Equal(t, "X-Total-Count, X-Stewards-Undecided, X-Stewards-Undecided-Tags",
+			rec.Header().Get("Access-Control-Expose-Headers"))
 	})
 
 	// H-AUTH-3: Test CORS with disallowed origin (security audit finding)
@@ -1061,12 +1056,7 @@ func TestEphemeralAPIKeys(t *testing.T) {
 // setupTestServerWithLogger creates a test server using the provided logger.
 // Use this when you need to capture log output for assertions.
 func setupTestServerWithLogger(t *testing.T, logger logging.Logger) *Server {
-	// Isolate secrets storage per test (same reason as setupTestServer).
-	setTestSecretsEnv(t)
-
-	withDefaultEmbeddedSPA(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 
 	storageManager := pkgtesting.SetupTestStorage(t)
@@ -1107,6 +1097,7 @@ func setupTestServerWithLogger(t *testing.T, logger logging.Logger) *Server {
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
+	recordStorage(t, server, storageManager)
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1661,9 +1652,7 @@ func TestServer_MonitoringStubRoutesDeregistered(t *testing.T) {
 // controllerService so tests can interact with them directly.
 func setupServerWithPublisher(t *testing.T, fx *controlPlaneFixture) (*Server, *service.ConfigurationServiceV2, *service.ControllerService) {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 	logger := logging.NewNoopLogger()
 	storageManager := pkgtesting.SetupTestStorage(t)
@@ -2399,6 +2388,28 @@ const testRootTenantID = "root"
 // testTenantStores maps a test server's tenant manager to the store behind it, so
 // a test can write a tenant shape the manager itself refuses.
 var testTenantStores sync.Map // *tenant.Manager -> tenant.Store
+
+// testServerStorages maps a test server to the storage manager behind it while the
+// server's test runs.
+var testServerStorages sync.Map // *Server -> *interfaces.StorageManager
+
+// recordStorage names storage as the storage manager behind server for storageOf.
+func recordStorage(t *testing.T, server *Server, storage *interfaces.StorageManager) {
+	t.Helper()
+	testServerStorages.Store(server, storage)
+	t.Cleanup(func() { testServerStorages.Delete(server) })
+}
+
+// storageOf returns the storage manager behind server, so that a fixture can give the
+// server one more store of it, as the composition root does. A server whose builder
+// does not call recordStorage gets a new storage.
+func storageOf(t *testing.T, server *Server) *interfaces.StorageManager {
+	t.Helper()
+	if storage, ok := testServerStorages.Load(server); ok {
+		return storage.(*interfaces.StorageManager)
+	}
+	return pkgtesting.SetupTestStorage(t)
+}
 
 // seedLegacyTopLevelTenant writes a second tenant with no parent straight to the
 // store, the shape of a deployment seeded before the single-root rule (Issue

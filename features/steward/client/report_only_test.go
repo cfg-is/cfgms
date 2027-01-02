@@ -24,6 +24,7 @@ import (
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+	controllerTransport "github.com/cfgis/cfgms/features/controller/transport"
 	"github.com/cfgis/cfgms/features/steward/modules/install"
 	"github.com/cfgis/cfgms/pkg/cert"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
@@ -64,6 +65,9 @@ type reportOnlyController struct {
 
 	// osquery serves the live query stream; nil answers Unimplemented.
 	osquery atomic.Pointer[osqueryServe]
+
+	// dnaHandler serves SyncDNA; nil answers Unavailable.
+	dnaHandler atomic.Pointer[controllerTransport.DNAHandler]
 }
 
 type osqueryServe func(grpc.BidiStreamingServer[transportpb.OsqueryQueryResponse, transportpb.OsqueryQueryRequest]) error
@@ -85,8 +89,11 @@ func (s *reportOnlyTransport) SyncConfig(_ *transportpb.ConfigSyncRequest, strea
 	return status.Error(codes.Unavailable, "test controller serves no config")
 }
 
-func (s *reportOnlyTransport) SyncDNA(grpc.ClientStreamingServer[transportpb.DNAChunk, transportpb.DNASyncResponse]) error {
+func (s *reportOnlyTransport) SyncDNA(stream grpc.ClientStreamingServer[transportpb.DNAChunk, transportpb.DNASyncResponse]) error {
 	s.ctl.syncDNACalls.Add(1)
+	if h := s.ctl.dnaHandler.Load(); h != nil {
+		return h.HandleGRPC(stream)
+	}
 	return status.Error(codes.Unavailable, "test controller takes no DNA stream")
 }
 
@@ -145,7 +152,8 @@ func (l lockedStewards) IsLockedDown(_ context.Context, stewardID string) (bool,
 
 // newReportOnlyControllerWithLockdown is newReportOnlyController with the
 // controller's lockdown gate installed over checker. A nil checker installs no gate.
-func newReportOnlyControllerWithLockdown(t *testing.T, checker controlplaneInterfaces.LockdownChecker) *reportOnlyController {
+// opts are added to the options of the gRPC server.
+func newReportOnlyControllerWithLockdown(t *testing.T, checker controlplaneInterfaces.LockdownChecker, opts ...grpc.ServerOption) *reportOnlyController {
 	t.Helper()
 	mgr, err := cert.NewManager(&cert.ManagerConfig{
 		StoragePath: t.TempDir(),
@@ -164,7 +172,7 @@ func newReportOnlyControllerWithLockdown(t *testing.T, checker controlplaneInter
 
 	ln, err := quictransport.Listen("127.0.0.1:0", serverTLS, nil)
 	require.NoError(t, err)
-	grpcSrv := grpc.NewServer(grpc.Creds(quictransport.TransportCredentials()))
+	grpcSrv := grpc.NewServer(append(opts, grpc.Creds(quictransport.TransportCredentials()))...)
 
 	c := &reportOnlyController{
 		mgr: mgr, caPEM: caPEM, reg: registry.NewRegistry(), addr: ln.Addr().String(), ln: ln,

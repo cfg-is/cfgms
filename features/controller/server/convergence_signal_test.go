@@ -385,7 +385,6 @@ func pushWiringServer(t *testing.T, tenant string) (*Server, string) {
 	_, err := rand.Read(keyBytes)
 	require.NoError(t, err)
 	key := "convergence-" + hex.EncodeToString(keyBytes)
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
 	t.Setenv("CFGMS_SEED_TEST_API_KEYS", "1")
 	t.Setenv("CFGMS_API_KEY_EAST", key)
 

@@ -3,11 +3,13 @@
 package config
 
 import (
+	"math"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/cfgis/cfgms/features/config/stewardtypes"
 )
@@ -292,4 +294,53 @@ func TestToProtoFromProto_RequiredModules(t *testing.T) {
 	restored, err := FromProto(proto)
 	require.NoError(t, err)
 	assert.Equal(t, required, restored.RequiredModules)
+}
+
+// TestFromProto_NumberTypes verifies that a delivered resource config has the
+// types YAML gives: a whole number that an int can hold is an int at every depth,
+// any other number a float64, and every other value is unchanged.
+func TestFromProto_NumberTypes(t *testing.T) {
+	declared := map[string]interface{}{
+		"small":            1024,
+		"zero":             0,
+		"negative":         -5,
+		"million":          1000000,
+		"large":            1234567890123,
+		"most_negative":    math.MinInt64,
+		"above_int":        float64(1 << 63),
+		"huge":             1e300,
+		"decimal":          0.75,
+		"large_decimal":    1000000.5,
+		"negative_decimal": -2.5,
+		"enabled":          true,
+		"disabled":         false,
+		"text":             "1000000",
+		"nothing":          nil,
+		"block": map[string]interface{}{
+			"count": 2000000,
+			"ratio": 1.5,
+			"inner": map[string]interface{}{"port": 443, "on": true},
+		},
+		"list": []interface{}{
+			1, 3000000, 2.5, "a", false,
+			map[string]interface{}{"id": 7},
+			[]interface{}{8, 8.5},
+		},
+		"empty_block": map[string]interface{}{},
+		"empty_list":  []interface{}{},
+	}
+	pb, err := ToProto(&StewardConfig{Resources: []ResourceConfig{{Name: "r", Module: "m", Config: declared}}})
+	require.NoError(t, err)
+
+	restored, err := FromProto(pb)
+	require.NoError(t, err)
+	require.Len(t, restored.Resources, 1)
+	assert.Equal(t, declared, restored.Resources[0].Config)
+
+	data, err := yaml.Marshal(restored)
+	require.NoError(t, err)
+	var fromYAML StewardConfig
+	require.NoError(t, yaml.Unmarshal(data, &fromYAML))
+	require.Len(t, fromYAML.Resources, 1)
+	assert.Equal(t, declared, fromYAML.Resources[0].Config, "YAML keeps every value and type")
 }

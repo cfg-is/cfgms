@@ -28,16 +28,16 @@ func (d *DarwinSoftwareCollector) CollectOS(ctx context.Context, attributes map[
 	attributes["runtime_compiler"] = runtime.Compiler
 
 	// macOS-specific OS information
-	if version, err := darwinRunCmd(ctx, darwinSwCmdTimeout, "sw_vers", "-productVersion"); err == nil {
-		attributes["macos_version"] = strings.TrimSpace(string(version))
-	}
-
-	if build, err := darwinRunCmd(ctx, darwinSwCmdTimeout, "sw_vers", "-buildVersion"); err == nil {
-		attributes["macos_build"] = strings.TrimSpace(string(build))
-	}
-
-	if name, err := darwinRunCmd(ctx, darwinSwCmdTimeout, "sw_vers", "-productName"); err == nil {
-		attributes["macos_product_name"] = strings.TrimSpace(string(name))
+	// The os_* keys are those of CollectOSVersion, whose values win while it succeeds.
+	for _, read := range []struct{ flag, macKey, osKey string }{
+		{"-productVersion", "macos_version", "os_version"},
+		{"-buildVersion", "macos_build", "os_build"},
+		{"-productName", "macos_product_name", "os_name"},
+	} {
+		if output, err := darwinRunCmd(ctx, darwinSwCmdTimeout, "sw_vers", read.flag); err == nil {
+			value := strings.TrimSpace(string(output))
+			attributes[read.macKey], attributes[read.osKey] = value, value
+		}
 	}
 
 	// Kernel information

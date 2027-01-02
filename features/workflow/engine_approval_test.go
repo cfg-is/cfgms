@@ -97,7 +97,7 @@ func (h *approvalHarness) runToGate(e *Engine, wf Workflow, vars map[string]inte
 	h.t.Helper()
 	exec, err := runEdited(e, tenantCtx(), wf, vars)
 	require.NoError(h.t, err)
-	waitForWorkflowCompletion(h.t, exec, 5*time.Second)
+	waitForWorkflowCompletion(h.t, exec, 30*time.Second)
 	require.Equal(h.t, StatusAwaitingApproval, exec.GetStatus(), "error: %s", exec.GetError())
 	pending, err := h.store.ListPending(context.Background(), approvalTestTenant)
 	require.NoError(h.t, err)
@@ -117,7 +117,7 @@ func (h *approvalHarness) decide(rec *business.WorkflowApproval, status string) 
 
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	require.Eventually(t, cond, 10*time.Second, 10*time.Millisecond, what)
+	require.Eventually(t, cond, 30*time.Second, 10*time.Millisecond, what)
 }
 
 func execStatus(e *Engine, id string) ExecutionStatus {

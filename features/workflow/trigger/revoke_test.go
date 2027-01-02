@@ -75,6 +75,7 @@ func TestRevokeOwnedBy_StopsEveryTriggerOfTheOwner(t *testing.T) {
 		assert.Equal(t, "trigger.revoke", ev.Action)
 		assert.Equal(t, SetupAuditSuccess, ev.Result)
 		assert.Equal(t, StopReasonOwnerAccessRevoked, ev.Reason)
+		assert.True(t, ev.Settled, "the revocation is stored")
 	}
 
 	first := storedTrigger(t, ts, "a-1")

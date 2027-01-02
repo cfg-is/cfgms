@@ -107,6 +107,9 @@ type MoveRecord struct {
 	StartedAt time.Time `json:"started_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	LastError string    `json:"last_error,omitempty"`
+	// SourceDisk is the VM's disk path when the move was dispatched. It locates
+	// the provisioning record of an ha_role VM on a CSV (followStorageMove).
+	SourceDisk string `json:"source_disk,omitempty"`
 }
 
 // MoveStore is the persistence surface for VM storage-move records. Both
@@ -221,8 +224,8 @@ func (m *hypervModule) convergeStorageLocation(ctx context.Context, vmName, host
 		// Converged. A lingering record (the move that produced this state, or
 		// one obsoleted by a config change) is complete — clear it.
 		if record != nil {
-			if dErr := store.DeleteMove(ctx, vmName); dErr != nil && !errors.Is(dErr, ErrMoveNotFound) {
-				return false, fmt.Errorf("hyperv: clear completed move record for VM %q: %w", vmName, dErr)
+			if err := m.finishStorageMove(ctx, vmName, desired, current, record); err != nil {
+				return false, err
 			}
 			if logger, ok := m.GetLogger(); ok {
 				logger.Info("hyperv: storage move complete; VM at declared home",
@@ -238,8 +241,8 @@ func (m *hypervModule) convergeStorageLocation(ctx context.Context, vmName, host
 		// flight: a VM observed at the RECORDED destination means that move
 		// completed — clear it and start the move to the new home below.
 		if !storageLocationDrift(current, record.DestDir) {
-			if dErr := store.DeleteMove(ctx, vmName); dErr != nil && !errors.Is(dErr, ErrMoveNotFound) {
-				return false, fmt.Errorf("hyperv: clear superseded move record for VM %q: %w", vmName, dErr)
+			if err := m.finishStorageMove(ctx, vmName, desired, current, record); err != nil {
+				return false, err
 			}
 			record = nil
 		} else {
@@ -295,11 +298,12 @@ func (m *hypervModule) convergeStorageLocation(ctx context.Context, vmName, host
 
 	now := time.Now().UTC()
 	newRecord := &MoveRecord{
-		VMName:    vmName,
-		State:     MoveStateMoving,
-		DestDir:   home,
-		StartedAt: now,
-		UpdatedAt: now,
+		VMName:     vmName,
+		State:      MoveStateMoving,
+		DestDir:    home,
+		StartedAt:  now,
+		UpdatedAt:  now,
+		SourceDisk: current.VHDPath,
 	}
 	if sErr := store.SetMove(ctx, newRecord); sErr != nil {
 		return false, fmt.Errorf("hyperv: persist move record for VM %q: %w", vmName, sErr)

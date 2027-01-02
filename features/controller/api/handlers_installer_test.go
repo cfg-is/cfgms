@@ -51,7 +51,7 @@ func newFSBlobStore(t *testing.T) blob.BlobStore {
 }
 
 // setupTestServerWithBlobStore creates a test server wired with a real filesystem BlobStore.
-// setupTestServer (called internally) already isolates CFGMS_SECRETS_REPO_PATH per test.
+// setupTestServer (called internally) already isolates the data directory per test.
 func setupTestServerWithBlobStore(t *testing.T) (*Server, blob.BlobStore) {
 	t.Helper()
 	store := newFSBlobStore(t)

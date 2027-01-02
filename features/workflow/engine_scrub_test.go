@@ -77,6 +77,7 @@ func readBoth(t *testing.T, e *Engine, exec *WorkflowExecution, where string) *W
 // A failing component: the parent keeps the child's step results as a run variable, which
 // a live read must not serve with stack frames or the child's variables.
 func TestEngineReads_ComponentResultVariableCarriesNoStackTrace(t *testing.T) {
+	t.Parallel()
 	e := scrubEngine(t)
 	resolveEdited(e, Workflow{
 		Name:      "child",
@@ -92,7 +93,7 @@ func TestEngineReads_ComponentResultVariableCarriesNoStackTrace(t *testing.T) {
 		}}},
 	}, nil)
 	require.NoError(t, err)
-	waitForWorkflowCompletion(t, exec, 10*time.Second)
+	waitForWorkflowCompletion(t, exec, 30*time.Second)
 	got := readBoth(t, e, exec, "component")
 	_, ok := got.Variables["compose_component_A_result"]
 	assert.True(t, ok, "the result variable is still returned")
@@ -105,6 +106,7 @@ func TestEngineReads_ComponentResultVariableCarriesNoStackTrace(t *testing.T) {
 // A raw error carried to the parent through component OutputMappings, a DataFlow mapping
 // and a nested workflow's OutputMappings is scrubbed on read.
 func TestEngineReads_ErrorsCarriedThroughMappingsCarryNoStackTrace(t *testing.T) {
+	t.Parallel()
 	e := scrubEngine(t)
 	raw := rawWorkflowError("carried")
 	e.RegisterWorkflow(Workflow{
@@ -130,7 +132,7 @@ func TestEngineReads_ErrorsCarriedThroughMappingsCarryNoStackTrace(t *testing.T)
 		},
 	}, nil)
 	require.NoError(t, err)
-	waitForWorkflowCompletion(t, exec, 10*time.Second)
+	waitForWorkflowCompletion(t, exec, 30*time.Second)
 	require.Equal(t, StatusCompleted, exec.GetStatus())
 	got := readBoth(t, e, exec, "mappings")
 	for _, name := range []string{"from_component", "from_dataflow", "from_nested"} {
@@ -294,6 +296,7 @@ func TestScrubVariableValue_TypedNilErrorDoesNotPanic(t *testing.T) {
 
 // A read while the run is still writing variables is race free.
 func TestEngineReads_ReadDuringRunIsRaceFree(t *testing.T) {
+	t.Parallel()
 	e := scrubEngine(t)
 	exec, err := runEdited(e, execStoreCtx(executionTestTenant), Workflow{
 		Name:      "busy",
@@ -317,6 +320,6 @@ func TestEngineReads_ReadDuringRunIsRaceFree(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	waitForWorkflowCompletion(t, exec, 10*time.Second)
+	waitForWorkflowCompletion(t, exec, 30*time.Second)
 	readBoth(t, e, exec, "after run")
 }

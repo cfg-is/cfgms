@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/operatorpayload"
 	"github.com/cfgis/cfgms/pkg/session"
@@ -91,7 +92,8 @@ func newEnfFixture(t *testing.T, withSoft, withHardware bool) *enfFixture {
 	t.Cleanup(cliStore.Close)
 	server.SetSessionManager(session.NewManager(cliCfg, cliStore, time.Now))
 
-	h, configStore := newTestWorkflowHandler(t)
+	configStore := storageOf(t, server).GetConfigStore()
+	h := newWorkflowHandlerOn(configStore)
 	server.workflowHandler = h
 
 	const username = "enforce-user"
@@ -718,6 +720,50 @@ func TestSoftwareAuthenticatorEnforcement_StoredPublicationFollowsThePolicy(t *t
 			assert.NoError(t, verify(soft), "it verifies again when the policy is back on")
 		})
 	}
+}
+
+// While the root tenant cannot be resolved, a publication signed by a software credential
+// could not be checked (workflow.ErrPublicationCheckUnavailable), which is not a finding
+// against it; one signed by another credential of the same account keeps verifying. With
+// the policy off the first one does not verify and nothing was unavailable.
+func TestSoftwareAuthenticatorEnforcement_PublicationWhileTheRootIsUnresolved(t *testing.T) {
+	f := newEnfFixture(t, true, true)
+	soft, ok := f.publish(t, true, "1.0.0")
+	require.True(t, ok)
+	hw, ok := f.publish(t, false, "1.1.0")
+	require.True(t, ok)
+	verify := func(vw *workflow.VersionedWorkflow) error {
+		return f.server.VerifyWorkflowPublication(context.Background(), enfTenant, vw)
+	}
+	// The publishing resolved the root and the manager keeps it: a new manager over the same
+	// tenants has not resolved it.
+	tenants, ok := testTenantStores.Load(f.server.tenantManager)
+	require.True(t, ok)
+	f.server.tenantManager = tenant.NewManager(tenants.(tenant.Store), nil)
+	testTenantStores.Store(f.server.tenantManager, tenants)
+	enfRootUnresolved.off(t, f)
+	err := verify(soft)
+	assert.ErrorIs(t, err, workflow.ErrPublicationInvalid)
+	assert.ErrorIs(t, err, workflow.ErrPublicationCheckUnavailable)
+	_, err = f.server.publishedContentHash(context.Background(), enfTenant, soft)
+	assert.ErrorIs(t, err, errPinnedVersionUnreadable, "which a trigger's fire refuses as authorization_unavailable")
+	assert.NoError(t, verify(hw))
+	changed := *hw.Publication
+	changed.Signature = soft.Publication.Signature
+	hw.Publication = &changed
+	assert.NotErrorIs(t, verify(hw), workflow.ErrPublicationCheckUnavailable, "a wrong signature of another credential is a finding")
+	assert.ErrorIs(t, verify(hw), workflow.ErrPublicationInvalid)
+	enfFlagCleared.off(t, f)
+	assert.NotErrorIs(t, verify(soft), workflow.ErrPublicationCheckUnavailable, "whatever the root is, the account may not use it")
+	assert.ErrorIs(t, verify(soft), workflow.ErrPublicationInvalid)
+
+	g := newEnfFixture(t, true, true)
+	soft, ok = g.publish(t, true, "1.0.0")
+	require.True(t, ok)
+	enfFlagCleared.off(t, g)
+	err = g.server.VerifyWorkflowPublication(context.Background(), enfTenant, soft)
+	assert.ErrorIs(t, err, workflow.ErrPublicationInvalid)
+	assert.NotErrorIs(t, err, workflow.ErrPublicationCheckUnavailable)
 }
 
 // [REQUIRED TEST] An account that registered a software credential while tenant-scoped

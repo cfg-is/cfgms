@@ -369,7 +369,7 @@ func TestBoundSession_NoDriftForOtherCredentials(t *testing.T) {
 	})
 
 	t.Run("admin certificate with a DPoP-scheme header conflicts", func(t *testing.T) {
-		r := requestWithTLSCert(http.MethodGet, "/api/v1/stewards/test", makeSelfSignedAdminCert(t))
+		r := requestWithTLSCert(http.MethodGet, "/api/v1/stewards/test", makeSelfSignedAdminCert(t, e.srv))
 		r.Header.Set("Authorization", "DPoP x")
 		rec := e.serve(r)
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
@@ -567,7 +567,7 @@ func TestBoundSession_DPoPSchemeIsCaseInsensitive(t *testing.T) {
 	reference := e.serve(authorized(bindingRequest(http.MethodGet, "/a"), "DPoP", randomSessionToken(t), ""))
 	requireGenericRefusal(t, unknown, reference, "a lower-case dpop unknown token is the generic refusal")
 
-	c := requestWithTLSCert(http.MethodGet, "/api/v1/stewards/test", makeSelfSignedAdminCert(t))
+	c := requestWithTLSCert(http.MethodGet, "/api/v1/stewards/test", makeSelfSignedAdminCert(t, e.srv))
 	c.Header.Set("Authorization", "dPoP x")
 	conflict := e.serve(c)
 	assert.Equal(t, http.StatusBadRequest, conflict.Code)

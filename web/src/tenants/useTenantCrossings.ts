@@ -32,6 +32,9 @@ export const breakGlassWindowMinutes = 30
 /** `error` value of the 401 crossing challenge body. */
 export const crossingChallengeError = 'tenant_crossing_required'
 
+/** What a page says when a request was refused for want of a crossing. */
+export const crossingRequiredText = 'A break-glass crossing is required to reach this tenant.'
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 export type CrossingKind = 'grant' | 'break_glass' | string
@@ -124,7 +127,7 @@ async function crossingError(response: Response, fallback: string): Promise<Tena
     // The crossing challenge: `{ "error": "tenant_crossing_required", ... }`.
     const message =
       raw === crossingChallengeError
-        ? 'A break-glass crossing is required to reach this tenant.'
+        ? crossingRequiredText
         : `${fallback} — ${response.status}`
     return new TenantApiError(message, raw, response.status)
   }

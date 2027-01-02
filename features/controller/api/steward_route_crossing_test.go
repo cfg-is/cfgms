@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/tenant"
+	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/session"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -43,6 +44,8 @@ type stewardCrossingRoute struct {
 	// pastGateBody must appear in the response body of a call past the gate, so a
 	// validation error that fires before the gate cannot pass as "past the gate".
 	pastGateBody string
+	// certificate gives the steward a client certificate, which the route needs.
+	certificate bool
 }
 
 func stewardPath(suffix string) func(string) string {
@@ -70,7 +73,7 @@ var stewardCrossingTable = map[string]stewardCrossingRoute{
 	},
 	"POST /api/v1/stewards/{id}/credentials/rotate": {
 		permission: "steward:rotate-credentials", path: stewardPath("/credentials/rotate"), body: noBody,
-		pastGateStatus: http.StatusOK, pastGateBody: "revoked_serials",
+		pastGateStatus: http.StatusOK, pastGateBody: "revoked_serials", certificate: true,
 	},
 	"POST /api/v1/stewards/{id}/identity/move": {
 		permission: "steward:move-identity", path: stewardPath("/identity/move"),
@@ -264,6 +267,9 @@ func TestStewardRoutes_CrossingBoundaryTable(t *testing.T) {
 			var err error
 			raw, err = json.Marshal(body)
 			require.NoError(t, err)
+		}
+		if row.certificate {
+			issueTestClientCert(t, server.certManager, &cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
 		}
 		req := httptest.NewRequest(method, row.path(stewardID), bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")

@@ -51,17 +51,15 @@ func askTables(t *testing.T, platform, kind string, filters []Filter, setup ...s
 	}
 	require.NoError(t, rows.Err())
 	var device DeviceAnswer
-	device.SetLive(answer, nil, time.Now())
+	device.SetLive(q, answer, nil, time.Now())
 	return device
 }
 
 const (
-	center   = `CREATE TABLE windows_security_center (firewall TEXT)`
 	products = `CREATE TABLE windows_security_products (type TEXT, name TEXT, state TEXT, signatures_up_to_date INTEGER)`
 )
 
 func TestSecurityKinds_AnswerOnlyWhatTheDeviceCanTell(t *testing.T) {
-	noAnswer := `INSERT INTO windows_security_center VALUES ('Error')`
 	cases := map[string]struct {
 		platform, kind string
 		filters        []Filter
@@ -69,17 +67,6 @@ func TestSecurityKinds_AnswerOnlyWhatTheDeviceCanTell(t *testing.T) {
 		want           [][]string
 		reason         string
 	}{
-		"windows firewall": {platform: "windows", kind: "firewall_state",
-			setup: []string{center, `INSERT INTO windows_security_center VALUES ('Good')`},
-			want:  [][]string{{"windows_security_center", "Good"}}},
-		"windows firewall, not the asked state": {platform: "windows", kind: "firewall_state",
-			filters: []Filter{{"state", OpEquals, "Poor"}},
-			setup:   []string{center, `INSERT INTO windows_security_center VALUES ('Good')`}},
-		"windows firewall without the service": {platform: "windows", kind: "firewall_state",
-			setup: []string{center, noAnswer}, reason: "Windows Security Center gives no answer"},
-		"windows firewall without the service, filtered": {platform: "windows", kind: "firewall_state",
-			filters: []Filter{{"state", OpEquals, "Poor"}},
-			setup:   []string{center, noAnswer}, reason: "Windows Security Center gives no answer"},
 		"windows products": {platform: "windows", kind: "security_products",
 			setup: []string{products,
 				`INSERT INTO windows_security_products VALUES ('Antivirus', 'product-a', 'On', 1)`},

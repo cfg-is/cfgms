@@ -23,7 +23,7 @@ const (
 
 	// defaultModuleChangeWait is the time from the first signal of a module change
 	// to its send. The targeted reconcile starts 1.5 seconds after a monitor event,
-	// so one change gives one send with its final state.
+	// so one change normally gives one send with its final state.
 	defaultModuleChangeWait = 5 * time.Second
 )
 
@@ -40,14 +40,14 @@ type factTiming struct {
 // factSender reads the facts of the host and sends what changed. One goroutine
 // does this for a connection (run), so two of its sends never overlap. It reads after
 // each convergence run, or on its own interval on a report-only link, and when a
-// background read of the collector ends. A message has all host fragments. After a change of module state between
-// two runs it reads the module state only. What starts a read never carries a
-// value: the sender reads the current facts, and publishDNAUpdate decides whether
-// they differ from the last ones sent.
+// background read of the collector ends. After a change of module state between two
+// runs it reads the module state only. A message has all host fragments. What starts
+// a read never carries a value: the sender reads the current facts, and
+// publishDNAUpdate decides whether they differ from the last ones sent.
 //
 // factSendLimit bounds the sends. What it holds back stays pending, and its facts
-// are read when it may go out: so the stored set, and with it the root in the
-// heartbeat, only changes with a send.
+// are read when it may go out: so a change that is held back does not change the
+// stored set or the root in the heartbeat.
 type factSender struct {
 	c      *TransportClient
 	timing factTiming
@@ -60,12 +60,14 @@ type factSender struct {
 	covered uint64
 
 	// runTicked is the tick of the last run that ended and whose facts were not read
-	// yet. Zero when there is none.
+	// yet, or the end of a background read that a run went out without. Zero when
+	// there is none.
 	runTicked time.Time
 	// runUntil is how long that run waits for the background read. Zero until the
 	// limit has allowed the run once.
 	runUntil time.Time
-	// readGivenUp is set when a run went out without the background read in progress.
+	// readGivenUp is set when a run went out without a background read that was in
+	// progress or that began during the run's own read.
 	readGivenUp bool
 	// moduleDue is the time from which a signalled module change may be read. Zero
 	// when none is pending.
@@ -85,6 +87,7 @@ func (c *TransportClient) newFactSender() *factSender {
 			minGap:    cmp.Or(t.sendMinGap, defaultFactSendMinGap),
 			window:    cmp.Or(t.sendsWindow, defaultFactSendsWindow),
 			runMaxAge: cmp.Or(t.runSendMaxAge, defaultRunSendMaxAge),
+			history:   cmp.Or(c.factSends, &c.ownFactSends),
 		},
 	}
 }
@@ -126,8 +129,7 @@ func (c *TransportClient) startFactSender(ctx context.Context) <-chan struct{} {
 }
 
 func (s *factSender) run(ctx context.Context) {
-	// The limit has no send of a run to count from yet.
-	s.limit.lastRun = time.Now()
+	s.limit.history.begin(time.Now())
 	var tick <-chan time.Time
 	if s.every > 0 {
 		ticker := time.NewTicker(s.every)
@@ -205,8 +207,8 @@ func (s *factSender) runDueAt(reading bool) time.Time {
 }
 
 // moduleDueAt returns when the pending module change may go out. While the offline
-// queue holds events it stays pending: each event in the queue holds all fragments,
-// and only the last state counts.
+// queue holds events it stays pending: another message with all fragments would only
+// join the queue, and only the last state counts.
 func (s *factSender) moduleDueAt() time.Time {
 	at := later(s.moduleDue, s.limit.eventAllowedAt())
 	if now := time.Now(); !now.Before(at) && s.c.hasQueuedEvents() {
@@ -245,8 +247,9 @@ func (s *factSender) guarded(ctx context.Context, fn func(context.Context)) {
 	s.c.guard(componentDNARefresh, func() { fn(ctx) })
 }
 
-// afterRun sends the changes since the last send in one message. The observe sweep of the run is requested after
-// that: this send would remove the host fragments of a sweep that had answered already.
+// afterRun sends the changes since the last send in one message. The observe sweep
+// of the run is requested after that: this send would remove the host fragments of
+// a sweep that had answered already.
 func (s *factSender) afterRun(ctx context.Context) {
 	s.runTicked, s.runUntil = time.Time{}, time.Time{}
 	s.covered, s.readGivenUp, _ = s.backgroundRuns()
@@ -261,7 +264,7 @@ func (s *factSender) afterRun(ctx context.Context) {
 		defer s.requestSweep(ctx)
 	}
 	if s.sendFacts(ctx) {
-		s.limit.record(time.Now(), true)
+		s.limit.history.record(time.Now(), true)
 	}
 	// The read above starts a background read that became due just now.
 	if ended, running, _ := s.backgroundRuns(); running || ended != s.covered {
@@ -281,7 +284,7 @@ func (s *factSender) afterModuleChange(ctx context.Context) {
 	s.moduleDue = time.Time{}
 	sent, err := s.c.publishModuleChange(ctx)
 	if sent {
-		s.limit.record(time.Now(), false)
+		s.limit.history.record(time.Now(), false)
 	}
 	s.logFailure(err)
 }

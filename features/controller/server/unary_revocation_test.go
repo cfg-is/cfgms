@@ -91,12 +91,7 @@ func startCredentialRevocationServer(t *testing.T, checker streamRevocationCheck
 	composite := newCompositeTransportServer(transportpb.UnimplementedStewardTransportServer{}, logger)
 	composite.SetCredentialHandler(controllerTransport.NewCredentialHandler(credSvc, cfgSvc, ctrl, logger))
 
-	srvCert, err := mgr.GenerateServerCertificate(&cert.ServerCertConfig{
-		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"},
-		Organization: "Test", ValidityDays: 30,
-	})
-	require.NoError(t, err)
-	tlsCert, err := tls.X509KeyPair(srvCert.CertificatePEM, srvCert.PrivateKeyPEM)
+	tlsCert, err := sharedGateServerCert()
 	require.NoError(t, err)
 	caPEM, err := mgr.GetCACertificate()
 	require.NoError(t, err)

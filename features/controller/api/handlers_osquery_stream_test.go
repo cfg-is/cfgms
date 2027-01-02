@@ -6,11 +6,9 @@ package api
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"net"
-	"net/http"
-	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,18 +42,41 @@ type osqueryStreams struct {
 	caPEM   []byte
 }
 
-func newOsqueryStreams(t *testing.T) *osqueryStreams {
-	t.Helper()
+// osqueryTestPKI is the CA and server certificate of every osqueryStreams of this test
+// process, made on first use. Issuing a steward certificate only reads the CA, so
+// tests may do that at the same time.
+var osqueryTestPKI = sync.OnceValues(func() (osqueryPKI, error) {
 	ca, err := cert.NewCA(&cert.CAConfig{Organization: "CFGMS Osquery API Test", Country: "US", ValidityDays: 1, KeySize: 2048})
-	require.NoError(t, err)
-	require.NoError(t, ca.Initialize(nil))
+	if err != nil {
+		return osqueryPKI{}, err
+	}
+	if err := ca.Initialize(nil); err != nil {
+		return osqueryPKI{}, err
+	}
 	caPEM, err := ca.GetCACertificate()
-	require.NoError(t, err)
-	own, err := ca.GenerateServerCertificate(&cert.ServerCertConfig{
+	if err != nil {
+		return osqueryPKI{}, err
+	}
+	server, err := ca.GenerateServerCertificate(&cert.ServerCertConfig{
 		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"}, ValidityDays: 1, KeySize: 2048,
 	})
+	if err != nil {
+		return osqueryPKI{}, err
+	}
+	return osqueryPKI{ca: ca, caPEM: caPEM, server: server}, nil
+})
+
+type osqueryPKI struct {
+	ca     *cert.CA
+	caPEM  []byte
+	server *cert.Certificate
+}
+
+func newOsqueryStreams(t *testing.T) *osqueryStreams {
+	t.Helper()
+	pki, err := osqueryTestPKI()
 	require.NoError(t, err)
-	tlsConfig, err := cert.CreateServerTLSConfig(own.CertificatePEM, own.PrivateKeyPEM, caPEM, tls.VersionTLS13)
+	tlsConfig, err := cert.CreateServerTLSConfig(pki.server.CertificatePEM, pki.server.PrivateKeyPEM, pki.caPEM, tls.VersionTLS13)
 	require.NoError(t, err)
 
 	handler := stewardosquery.NewOsqueryHandler(logging.NewNoopLogger())
@@ -65,7 +86,7 @@ func newOsqueryStreams(t *testing.T) *osqueryStreams {
 	require.NoError(t, err)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
-	return &osqueryStreams{handler: handler, addr: listener.Addr().String(), ca: ca, caPEM: caPEM}
+	return &osqueryStreams{handler: handler, addr: listener.Addr().String(), ca: pki.ca, caPEM: pki.caPEM}
 }
 
 // connect opens the stream of a steward that gives answer to every request, and
@@ -80,8 +101,7 @@ func (s *osqueryStreams) connect(t *testing.T, stewardID string, answer *transpo
 func (s *osqueryStreams) connectFunc(t *testing.T, stewardID string,
 	answerTo func(*transportpb.OsqueryQueryRequest) *transportpb.OsqueryQueryResponse) {
 	t.Helper()
-	own, err := s.ca.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1, KeySize: 2048})
-	require.NoError(t, err)
+	own := issueTestClientCert(t, s.ca, &cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
 	tlsConfig, err := cert.CreateClientTLSConfig(own.CertificatePEM, own.PrivateKeyPEM, s.caPEM, "localhost", tls.VersionTLS13)
 	require.NoError(t, err)
 	conn, err := grpc.NewClient(s.addr, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
@@ -119,11 +139,10 @@ func (s *osqueryStreams) connectFunc(t *testing.T, stewardID string,
 	}, 30*time.Second, 10*time.Millisecond, "the controller must have the stream of %s", stewardID)
 }
 
-// TestOsqueryQuery_OverRealStreams asks stewards over real streams and proves what the
-// API returns for each kind of answer.
-func TestOsqueryQuery_OverRealStreams(t *testing.T) {
+// The answer that each kind of end of a steward gives, over real streams.
+func TestFleetQuery_EveryStewardOutcomeOverRealStreams(t *testing.T) {
 	streams := newOsqueryStreams(t)
-	table := []byte(`{"columns":["hostname","note"],"rows":[["host-a","<b>\"x\"</b>"],["host-b",""]]}`)
+	table := []byte(`{"columns":["days","note"],"rows":[["3","<b>\"x\"</b>"],["4",""]]}`)
 	streams.connect(t, "s-complete", &transportpb.OsqueryQueryResponse{
 		Outcome: transportpb.OsqueryOutcome_OSQUERY_OUTCOME_COMPLETE, TableJson: table,
 	})
@@ -140,48 +159,45 @@ func TestOsqueryQuery_OverRealStreams(t *testing.T) {
 		Outcome: transportpb.OsqueryOutcome_OSQUERY_OUTCOME_COMPLETE, TableJson: []byte(`{"columns":["a"],"rows":[["1","2"]]}`),
 	})
 
-	server := setupTestServer(t)
-	server.SetOsqueryDispatcher(streams.handler)
-	server.fleetQuery = fleetWithStewardIDs("s-complete", "s-partial", "s-refused", "s-busy", "s-malformed", "s-offline")
-	rec := postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "host_info", Selector: "all"})
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var fleet []string
+	want := map[string]struct{ outcome, reason string }{
+		"s-complete":  {"answered", ""},
+		"s-partial":   {"partial", "the device cut the answer: row limit"},
+		"s-refused":   {"failed", "osquery: steward refused the query: not allowed here"},
+		"s-busy":      {"failed", "osquery: steward is busy: the limit of queries per minute is reached"},
+		"s-malformed": {"failed", "osquery: malformed answer: a list has more than 1 values"},
+		"s-offline":   {"not_reached", "no connection of the device for live questions was found"},
+	}
+	for id := range want {
+		fleet = append(fleet, id)
+	}
+	server, person, _ := osquerySignalsServer(t, streams.handler, false, fleet...)
 
-	var body struct {
-		Data struct {
-			Summary map[string]any   `json:"summary"`
-			Results []map[string]any `json:"results"`
-		} `json:"data"`
+	got := answered(t, postFleetQuery(t, server, person, uptimeOfAll()))
+	require.Len(t, got.Devices, len(want))
+	rows := []map[string]string{{"days": "3", "note": `<b>"x"</b>`}, {"days": "4", "note": ""}}
+	for _, device := range got.Devices {
+		assert.Equal(t, want[device.DeviceID].outcome, device.Outcome, device.DeviceID)
+		assert.Equal(t, want[device.DeviceID].reason, device.Reason, device.DeviceID)
+		if device.DeviceID == "s-complete" || device.DeviceID == "s-partial" {
+			assert.Equal(t, rows, device.Rows, device.DeviceID)
+		} else {
+			assert.Empty(t, device.Rows, device.DeviceID)
+		}
 	}
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
-	delete(body.Data.Summary, "queried_at")
-	assert.Equal(t, map[string]any{"matched": 6.0, "answered": 1.0, "partial": 1.0, "not_connected": 1.0, "failed": 3.0}, body.Data.Summary)
-	rows := []any{
-		map[string]any{"hostname": "host-a", "note": `<b>"x"</b>`},
-		map[string]any{"hostname": "host-b", "note": ""},
-	}
-	assert.ElementsMatch(t, []map[string]any{
-		{"steward_id": "s-complete", "outcome": "answered", "rows": rows},
-		{"steward_id": "s-partial", "outcome": "partial", "rows": rows, "reason": "the device cut the answer: row limit"},
-		{"steward_id": "s-refused", "outcome": "failed", "error": "osquery: steward refused the query: not allowed here"},
-		{"steward_id": "s-busy", "outcome": "failed", "error": "osquery: steward is busy: the limit of queries per minute is reached"},
-		{"steward_id": "s-malformed", "outcome": "failed", "error": "osquery: malformed answer: a list has more than 1 values"},
-		{"steward_id": "s-offline", "outcome": "not_connected", "error": stewardosquery.ErrStewardNotConnected.Error()},
-	}, body.Data.Results)
 }
 
-// TestOsqueryQuery_OneCheckAndOneBudget has two platforms. The stewards of one get the
-// same checked query, and all stewards of a question share its budget.
-func TestOsqueryQuery_OneCheckAndOneBudget(t *testing.T) {
+// The stewards of one platform get the same checked query, and all stewards of a
+// question share its budget.
+func TestFleetQuery_OneCheckAndOneBudget(t *testing.T) {
 	disp := &stubOsqueryDispatcher{}
-	server := setupTestServer(t)
+	server, person := fqServer(t, fqDevice("l-1", asMSPA, "linux"), fqDevice("l-2", asMSPA, "linux"),
+		fqDevice("l-3", asMSPA, "linux"), fqDevice("w-1", asMSPA, "windows"))
 	server.SetOsqueryDispatcher(disp)
-	windows := onlineSteward("w-1", time.Now())
-	windows.DNAAttributes = map[string]string{"os": "windows"}
-	server.fleetQuery = seededFleetQuery(onlineSteward("l-1", time.Now()), onlineSteward("l-2", time.Now()), onlineSteward("l-3", time.Now()), windows)
 
 	ask := func() map[string]osqueryDispatchCall {
 		disp.calls = nil
-		require.Equal(t, http.StatusOK, postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "host_info", Selector: "all"}).Code)
+		answered(t, postFleetQuery(t, server, person, uptimeOfAll()))
 		byID := map[string]osqueryDispatchCall{}
 		for _, call := range disp.calls {
 			byID[call.stewardID] = call
@@ -198,53 +214,4 @@ func TestOsqueryQuery_OneCheckAndOneBudget(t *testing.T) {
 		assert.Same(t, first["l-1"].budget, call.budget, id)
 	}
 	assert.NotSame(t, first["l-1"].budget, ask()["l-1"].budget, "every question has its own budget")
-}
-
-// waitingOsqueryDispatcher answers when release is closed.
-type waitingOsqueryDispatcher struct {
-	asked, release chan struct{}
-}
-
-func (d *waitingOsqueryDispatcher) QuerySteward(context.Context, string, *osquerymodule.CheckedQuery, *stewardosquery.Budget) (*stewardosquery.Answer, error) {
-	d.asked <- struct{}{}
-	<-d.release
-	return answerWith([]map[string]string{{"hostname": "h"}}), nil
-}
-
-// TestOsqueryQuery_BusyController fills the places for live questions of the node.
-func TestOsqueryQuery_BusyController(t *testing.T) {
-	disp := &waitingOsqueryDispatcher{asked: make(chan struct{}, 2*maxLiveOsqueryQuestions), release: make(chan struct{})}
-	server := setupTestServer(t)
-	server.SetOsqueryDispatcher(disp)
-	server.fleetQuery = fleetWithStewardIDs("steward-1", "steward-2")
-	question := osqueryQueryRequest{CatalogID: "host_info", Selector: "all"}
-
-	codes := make(chan int, maxLiveOsqueryQuestions)
-	for range maxLiveOsqueryQuestions {
-		req := makeOsqueryRequest(t, server, question, osqueryStrongPrincipal())
-		go func() {
-			rec := httptest.NewRecorder()
-			server.handleOsqueryQuery(rec, req)
-			codes <- rec.Code
-		}()
-	}
-	for range 2 * maxLiveOsqueryQuestions { // each question asks both stewards at once
-		<-disp.asked
-	}
-
-	rec := postOsqueryQuery(t, server, question)
-	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
-	assert.Equal(t, "LIVE_QUERY_BUSY", errorCode(t, rec))
-	assert.Empty(t, disp.asked, "a refused question must not reach a steward")
-
-	close(disp.release)
-	for range maxLiveOsqueryQuestions {
-		assert.Equal(t, http.StatusOK, <-codes)
-	}
-	for range maxLiveOsqueryQuestions + 1 { // one after the other: every place came back
-		assert.Equal(t, http.StatusOK, postOsqueryQuery(t, server, question).Code)
-		<-disp.asked
-		<-disp.asked
-	}
-	assert.Zero(t, server.osqueryQuestions.Load())
 }

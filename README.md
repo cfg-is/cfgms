@@ -31,7 +31,7 @@ configuration governs desired state, while workflows compose operations.
 ## Implementation and product direction
 
 The repository includes configuration and execution infrastructure, DNA/graph
-storage and synchronization, catalog-based live OSquery dispatch, workflow
+storage and synchronization, live osquery questions (fact kinds and raw queries), workflow
 execution and approvals, and web fleet and cockpit components. Implementation
 coverage and remaining work are linked in the [roadmap](docs/product/roadmap.md).
 

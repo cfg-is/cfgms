@@ -322,6 +322,7 @@ func TestPresentLogForm_DamagedLine(t *testing.T) {
 
 // An entry can be cut off at any byte, and the next entry can stand on the same line.
 func TestPresentLogForm_LineCutOffAnywhere(t *testing.T) {
+	t.Parallel()
 	const next = `{"timestamp":"2026-11-02T10:00:01Z","level":"INFO","message":"older for loop iteration 5512","fields":{"module":"api"}}`
 	for message, fields := range map[string]map[string]interface{}{
 		"Switch case matched":       {"case_value": "7781", "module": "workflow", "switch_value": "7781"},

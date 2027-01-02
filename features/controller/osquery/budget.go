@@ -23,10 +23,16 @@ const (
 type Budget struct {
 	mu   sync.Mutex
 	left int64
+	// judge says which rows of a live answer the controller leaves out. They take nothing.
+	// Nil when it shows every row.
+	judge rowJudge
 }
 
-// NewBudget returns the budget of one question.
+// NewBudget returns the budget of a raw query, which shows every row.
 func NewBudget() *Budget { return &Budget{left: questionBytes} }
+
+// NewBudget returns the budget of the question.
+func (q Question) NewBudget() *Budget { return &Budget{left: questionBytes, judge: q.rowJudge()} }
 
 // take reserves n bytes, or nothing when less is left.
 func (b *Budget) take(n int64) bool {
@@ -68,6 +74,9 @@ type share struct {
 
 // keep reports whether one more row fits.
 func (s *share) keep(columns, row []string) bool {
+	if s.budget.judge != nil && s.budget.judge(columns, row) != passes {
+		return true
+	}
 	size := rowBytes(columns, row)
 	switch {
 	case s.used+size > stewardBytes:

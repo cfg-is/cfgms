@@ -8,7 +8,9 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -22,10 +24,10 @@ const (
 	DeviceAnswered     = "answered"      // the whole result (rows may be none)
 	DevicePartial      = "partial"       // rows, but not all of them
 	DeviceNotReached   = "not_reached"   // a live question, and the device is not connected
-	DeviceNotAvailable = "not_available" // its platform has no query for the kind, or the device cannot tell the fact
+	DeviceNotAvailable = "not_available" // its platform has no query for the kind or is not known, or the device cannot tell the fact
 	DeviceNoData       = "no_data"       // the controller has stored no such fact
 	DeviceFailed       = "failed"        // any other end without rows
-	DeviceRefused      = "refused"       // the asker may not ask the kind of this device
+	DeviceRefused      = "refused"       // the asker may not ask this of the device, or the query check refuses the raw query for it
 )
 
 var (
@@ -97,6 +99,10 @@ type DeviceAnswer struct {
 	LastSeen   *time.Time `json:"last_seen,omitempty"`
 	Reason     string     `json:"reason,omitempty"`
 	Rows       Table      `json:"rows,omitzero"`
+	// NotCompared is the number of rows that no filter of the question fails and that
+	// greater or less could not decide, because their value is not in an order. They are
+	// not in Rows.
+	NotCompared int `json:"not_compared,omitempty"`
 }
 
 // FleetSummary counts the entries of a FleetAnswer. Devices is the sum of the
@@ -113,6 +119,8 @@ type FleetSummary struct {
 	Failed       int `json:"failed"`
 	Refused      int `json:"refused"`
 	UnknownIDs   int `json:"unknown_ids"`
+	// NotCompared is the sum of the entries.
+	NotCompared int `json:"not_compared"`
 }
 
 // FleetAnswer is the answer to a question about the fleet.
@@ -123,6 +131,41 @@ type FleetAnswer struct {
 	AskedAt time.Time      `json:"asked_at"`
 	Summary FleetSummary   `json:"summary"`
 	Devices []DeviceAnswer `json:"devices"`
+	// Notes say what the rows of the answer do not hold.
+	Notes []string `json:"notes,omitempty"`
+}
+
+// windowsSoftwareNote goes with rows that come from the host:software fragment.
+const windowsSoftwareNote = "Windows: the list holds the programs installed for the whole machine. " +
+	"Store apps and programs installed for one user only are not included."
+
+// UndecidedNotes returns the notes of an answer whose selector could not decide withoutDNA
+// devices for their stored DNA and withoutTags devices for their tags.
+func UndecidedNotes(withoutDNA, withoutTags int) []string {
+	const text = "Devices left out because the controller cannot read their %s, " +
+		"so it cannot tell whether the selector matches them: %d."
+	var notes []string
+	if withoutDNA > 0 {
+		notes = append(notes, fmt.Sprintf(text, "stored DNA", withoutDNA))
+	}
+	if withoutTags > 0 {
+		notes = append(notes, fmt.Sprintf(text, "tags", withoutTags))
+	}
+	return notes
+}
+
+// Notes returns the notes of an answer over kind with these entries.
+func Notes(kind FactKind, devices []DeviceAnswer) []string {
+	if kind.Name != softwareKind {
+		return nil
+	}
+	read := func(d DeviceAnswer) bool {
+		return d.Source == FactStored && (d.Outcome == DeviceAnswered || d.Outcome == DevicePartial)
+	}
+	if !slices.ContainsFunc(devices, read) {
+		return nil
+	}
+	return []string{windowsSoftwareNote}
 }
 
 // SortDevices puts the entries in their order: by hostname, then by device id.
@@ -140,6 +183,7 @@ func Summarize(devices []DeviceAnswer, unknownIDs int) FleetSummary {
 		DeviceNotAvailable: &sum.NotAvailable, DeviceNoData: &sum.NoData, DeviceRefused: &sum.Refused,
 	}
 	for _, device := range devices {
+		sum.NotCompared += device.NotCompared
 		if count, known := counts[device.Outcome]; known {
 			*count++
 		} else {
@@ -153,7 +197,7 @@ func Summarize(devices []DeviceAnswer, unknownIDs int) FleetSummary {
 }
 
 // SetStored fills the entry with what the stored facts of the device give to a
-// question over a stored kind. A nil source means that the controller holds
+// question over a kind that is stored for the device. A nil source means that the controller holds
 // nothing for the device. The rows count against the budget of the question.
 func (d *DeviceAnswer) SetStored(q Question, stored *StoredSource, budget *Budget) {
 	if stored == nil {
@@ -163,8 +207,9 @@ func (d *DeviceAnswer) SetStored(q Question, stored *StoredSource, budget *Budge
 	kind, err := q.validate()
 	var rows []map[string]string
 	var observed time.Time
+	var notAll string
 	if err == nil {
-		rows, observed, err = StoredFacts(kind, *stored)
+		rows, observed, notAll, err = storedFacts(kind, *stored)
 	}
 	switch {
 	case errors.Is(err, ErrNoStoredFact):
@@ -179,20 +224,29 @@ func (d *DeviceAnswer) SetStored(q Question, stored *StoredSource, budget *Budge
 		observed = observed.UTC()
 		d.ObservedAt = &observed
 	}
-	table := matching(q, kind, rows)
+	table, notCompared := matching(q, kind, rows)
+	d.NotCompared = notCompared
 	var full string
 	table.Rows, full = budget.Fit(table.Columns, table.Rows)
 	if full != "" {
-		d.Outcome, d.Reason = DevicePartial, "the controller cut the answer: "+full
+		full = "the controller cut the answer: " + full
+	}
+	if reasons := slices.DeleteFunc([]string{notAll, full}, func(r string) bool { return r == "" }); len(reasons) > 0 {
+		d.Outcome, d.Reason = DevicePartial, strings.Join(reasons, "; ")
 	}
 	d.Rows = table
 }
 
-// matching returns the rows that pass the filters of q, in the columns of the kind.
-func matching(q Question, kind FactKind, rows []map[string]string) Table {
-	table := Table{Columns: columnNames(kind)}
+// matching returns the rows that pass the filters of q, in the columns of the kind, and
+// the number of those that were not compared.
+func matching(q Question, kind FactKind, rows []map[string]string) (table Table, notCompared int) {
+	table.Columns = columnNames(kind)
 	for _, row := range rows {
-		if !q.Match(row) {
+		switch q.judge(kind, row) {
+		case undecided:
+			notCompared++
+			continue
+		case fails:
 			continue
 		}
 		values := make([]string, len(table.Columns))
@@ -201,7 +255,7 @@ func matching(q Question, kind FactKind, rows []map[string]string) Table {
 		}
 		table.Rows = append(table.Rows, values)
 	}
-	return table
+	return table, notCompared
 }
 
 // SetFailed marks an entry without an answer because of err. Its text goes to the caller.
@@ -209,9 +263,9 @@ func (d *DeviceAnswer) SetFailed(err error) {
 	d.Outcome, d.Reason = DeviceFailed, logging.SanitizeLogValue(err.Error())
 }
 
-// SetLive fills the entry with the end of a live query of the device: the answer
-// and the time it came, or the error.
-func (d *DeviceAnswer) SetLive(answer *Answer, err error, at time.Time) {
+// SetLive fills the entry with the end of the live query of the device for q: the answer
+// and the time it came, or the error. A raw query has an empty question.
+func (d *DeviceAnswer) SetLive(q Question, answer *Answer, err error, at time.Time) {
 	var noPlatform *NoPlatformQueryError
 	switch {
 	case err == nil:
@@ -220,6 +274,7 @@ func (d *DeviceAnswer) SetLive(answer *Answer, err error, at time.Time) {
 			d.Outcome, d.Reason = DeviceNotAvailable, reason
 			return
 		}
+		d.NotCompared = keepPassing(q, &table)
 		at = at.UTC()
 		d.ObservedAt = &at
 		d.Rows = table

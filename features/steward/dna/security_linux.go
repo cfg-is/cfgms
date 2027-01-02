@@ -36,7 +36,7 @@ func (l *LinuxSecurityCollector) CollectUsers(ctx context.Context, attributes ma
 	l.checkRootLocked(ctx, attributes)
 	if err := l.collectDomainMembership(ctx, attributes); err != nil {
 		// The slow read reports "false" when no source shows a membership;
-		// CollectDomain, which reports the doubt, wins over it.
+		// what CollectDomain last read for certain wins over it.
 		if attributes["domain_joined"] == "" {
 			attributes["domain_joined"] = "false"
 		}

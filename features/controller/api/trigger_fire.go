@@ -5,8 +5,10 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cfgis/cfgms/features/tenant"
@@ -41,7 +43,10 @@ const triggerFireAuditAction = "trigger.fire"
 
 // Errors of loadPublishedVersion.
 var (
-	errPinnedVersionNotFound    = errors.New("pinned workflow version not found")
+	errPinnedVersionNotFound = errors.New("pinned workflow version not found")
+	// errPinnedVersionUnreadable: the version could not be read, or its Publication could
+	// not be checked, so whether it can run is not known.
+	errPinnedVersionUnreadable  = errors.New("pinned workflow version could not be read")
 	errPinnedVersionNotVerified = errors.New("pinned workflow version is not published")
 	// errPinnedVersionCallsUnbound: the version calls other workflows and its
 	// Publication binds none of them (callsUnbound): published before bindings existed.
@@ -53,7 +58,8 @@ var (
 // hash (the hash the Publication covers, workflow.CanonicalWorkflowHash) and the tenant
 // that owns it. It is the one "load version X and verify its Publication" step of both
 // the trigger set-up check (which pins the hash) and the start check (which compares
-// it). An unparsable version or a missing one is errPinnedVersionNotFound; a version that
+// it). An unparsable version or a missing one is errPinnedVersionNotFound; one that, or
+// whose Publication's signer, could not be read is errPinnedVersionUnreadable; a version that
 // calls other workflows its Publication does not bind is errPinnedVersionCallsUnbound; a
 // version without a Publication, whose Publication no longer verifies or whose content
 // cannot be hashed is errPinnedVersionNotVerified. A script-run workflow is never read
@@ -62,13 +68,9 @@ func (s *Server) loadPublishedVersion(ctx context.Context, store cfgconfig.Confi
 	if scriptID, ok := scriptRunID(name); ok {
 		return s.loadScriptRunVersion(ctx, tenantID, scriptID, version)
 	}
-	sv, err := workflow.ParseSemanticVersion(version)
-	if err != nil || store == nil {
-		return nil, "", "", errPinnedVersionNotFound
-	}
-	vw, err := workflow.NewWorkflowStore(store, tenantID).GetWorkflow(ctx, name, *sv)
-	if err != nil || vw == nil {
-		return nil, "", "", errPinnedVersionNotFound
+	vw, err := readPinnedVersion(ctx, store, tenantID, name, version)
+	if err != nil {
+		return nil, "", "", err
 	}
 	if callsUnbound(vw) {
 		return nil, "", "", errPinnedVersionCallsUnbound
@@ -80,13 +82,41 @@ func (s *Server) loadPublishedVersion(ctx context.Context, store cfgconfig.Confi
 	return vw, hash, tenantID, nil
 }
 
+// readPinnedVersion reads exactly version of name from tenantID's workflow store:
+// errPinnedVersionNotFound when it is not stored there, and
+// errPinnedVersionUnreadable when the read failed, which says nothing about the version. A
+// stored version that does not decode is unreadable too, for as long as its record stays so:
+// its trigger is not marked cannot_run, and its fires, each refused with
+// authorization_unavailable, never make error_handling stop the schedule
+// (FireRecord.countsFor); setting the trigger to another version ends it. The flat-file store also fails the read of a name that no
+// store takes (scriptRefNamesStoredObject) or that is too long for its file: such a version
+// is not found.
+func readPinnedVersion(ctx context.Context, store cfgconfig.ConfigStore, tenantID, name, version string) (*workflow.VersionedWorkflow, error) {
+	sv, err := workflow.ParseSemanticVersion(version)
+	if err != nil {
+		return nil, errPinnedVersionNotFound
+	}
+	if store == nil {
+		return nil, errPinnedVersionUnreadable
+	}
+	vw, err := workflow.NewWorkflowStore(store, tenantID).GetWorkflow(ctx, name, *sv)
+	switch {
+	case err == nil:
+		return vw, nil
+	case configMissing(err), !scriptRefNamesStoredObject(name), errors.Is(err, syscall.ENAMETOOLONG):
+		return nil, errPinnedVersionNotFound
+	}
+	return nil, fmt.Errorf("%w: %w", errPinnedVersionUnreadable, err)
+}
+
 // loadScriptRunVersion is loadPublishedVersion for the one-step workflow of script
 // scriptID at version (Epic #6900): built from the script version tenantID's library
 // chain holds, published while a person's tapped publish or approval of that script
 // version holds (scriptVersionPublished), owned by the tenant whose library holds the
 // script. A version the chain does not hold, or that cannot run as a workflow, is
-// errPinnedVersionNotFound; one no person published with a tap, or whose publication
-// cannot be decided now, is errPinnedVersionNotVerified.
+// errPinnedVersionNotFound; one no person published with a tap is
+// errPinnedVersionNotVerified; when the library, or whether the version is published,
+// cannot be read now, errPinnedVersionUnreadable.
 func (s *Server) loadScriptRunVersion(ctx context.Context, tenantID, scriptID, version string) (*workflow.VersionedWorkflow, string, string, error) {
 	if !isExactScriptVersion(version) {
 		return nil, "", "", errPinnedVersionNotFound
@@ -94,9 +124,10 @@ func (s *Server) loadScriptRunVersion(ctx context.Context, tenantID, scriptID, v
 	// A trigger resolves in its own tenant's request: a script id two libraries of its
 	// chain hold is ambiguous, and not found for the trigger.
 	c, err := s.deriveScriptRun(ctx, workflowRunScope{tenant: tenantID, ceiling: tenantID}, scriptID, version)
-	var ambiguous *workflow.AmbiguousWorkflowError
 	switch {
-	case errors.Is(err, errScriptRunNotFound) || errors.Is(err, errScriptRunNotRunnable) || errors.As(err, &ambiguous):
+	case errors.Is(err, errScriptRunUnavailable):
+		return nil, "", "", fmt.Errorf("%w: %w", errPinnedVersionUnreadable, err)
+	case scriptNotFoundClause(err, scriptID, version) != "":
 		return nil, "", "", errPinnedVersionNotFound
 	case err != nil || !c.published:
 		return nil, "", "", errPinnedVersionNotVerified
@@ -107,9 +138,15 @@ func (s *Server) loadScriptRunVersion(ctx context.Context, tenantID, scriptID, v
 // publishedContentHash verifies vw's stored Publication now in owner, the tenant that
 // holds vw, and returns vw's canonical content hash. A version without a Publication,
 // whose Publication does not verify or whose content cannot be hashed is
-// errPinnedVersionNotVerified.
+// errPinnedVersionNotVerified; when the check could not be made
+// (workflow.ErrPublicationCheckUnavailable), errPinnedVersionUnreadable.
 func (s *Server) publishedContentHash(ctx context.Context, owner string, vw *workflow.VersionedWorkflow) (string, error) {
-	if vw == nil || vw.Publication == nil || s.VerifyWorkflowPublication(ctx, owner, vw) != nil {
+	if vw == nil || vw.Publication == nil {
+		return "", errPinnedVersionNotVerified
+	}
+	if err := s.VerifyWorkflowPublication(ctx, owner, vw); errors.Is(err, workflow.ErrPublicationCheckUnavailable) {
+		return "", fmt.Errorf("%w: %w", errPinnedVersionUnreadable, err)
+	} else if err != nil {
 		return "", errPinnedVersionNotVerified
 	}
 	hash, err := workflow.CanonicalWorkflowHash(vw)
@@ -775,8 +812,12 @@ func (s *Server) publicationLookup() workflow.WorkflowBindingLookup {
 
 // notVerifiedRefusal is the version_not_verified refusal of vw, held by owner, whose
 // Publication or a version it binds failed with err: it carries the state that says why
-// (workflow.DescribePublicationFailure).
+// (workflow.DescribePublicationFailure). A check that could not be made is
+// authorization_unavailable: nothing was found wrong with the version.
 func (s *Server) notVerifiedRefusal(ctx context.Context, vw *workflow.VersionedWorkflow, owner string, err error) *trigger.FireRefusal {
+	if errors.Is(err, workflow.ErrPublicationCheckUnavailable) || errors.Is(err, workflow.ErrBoundWorkflowsUnavailable) {
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
 	refusal := fireRefused(trigger.FireReasonVersionNotVerified)
 	refusal.Publication = workflow.DescribePublicationFailure(ctx, owner, vw, s.publicationLookup(), err)
 	return refusal
@@ -788,8 +829,8 @@ func (s *Server) notVerifiedRefusal(ctx context.Context, vw *workflow.VersionedW
 // calls resolve): each bound version, at every depth, must be stored in owner, be the
 // bound content, and carry a Publication that verifies now (revocation included). Every
 // start is held to it, a person's included: the engine runs each call at its bound
-// version. A check that could not be made (workflow.ErrBoundWorkflowsUnavailable: a
-// store read failed) is authorization_unavailable, never version_not_verified. A
+// version. A check that could not be made (workflow.ErrBoundWorkflowsUnavailable) is
+// authorization_unavailable, never version_not_verified. A
 // version whose Publication binds nothing is not checked here.
 func (s *Server) boundCallsRefusal(ctx context.Context, vw *workflow.VersionedWorkflow, owner string) *trigger.FireRefusal {
 	if vw == nil || !bindsCalls(vw) {
@@ -808,11 +849,6 @@ func (s *Server) boundCallsRefusal(ctx context.Context, vw *workflow.VersionedWo
 	}
 	s.logger.Warn("Run start: a workflow the version calls does not hold at its bound version",
 		"workflow", logging.SanitizeLogValue(vw.Name), "error", logging.SanitizeLogValue(err.Error()))
-	if errors.Is(err, workflow.ErrBoundWorkflowsUnavailable) {
-		// The check could not be made (a store read failed): not a finding against the
-		// version, so a trigger is not told its version no longer verifies.
-		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
-	}
 	return s.notVerifiedRefusal(ctx, vw, owner, err)
 }
 
@@ -833,7 +869,11 @@ func (s *Server) namedContentRefusal(ctx context.Context, start runStart, plan *
 		if vw.Publication == nil || vw.Publication.ContentHash != content.pinnedHash {
 			return fireRefused(trigger.FireReasonVersionNotVerified)
 		}
-		if hash, err := s.publishedContentHash(ctx, owner, vw); err != nil || hash != content.pinnedHash {
+		hash, err := s.publishedContentHash(ctx, owner, vw)
+		if errors.Is(err, errPinnedVersionUnreadable) {
+			return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+		}
+		if err != nil || hash != content.pinnedHash {
 			return fireRefused(trigger.FireReasonVersionNotVerified)
 		}
 	case start.automatic:
@@ -1316,37 +1356,104 @@ func (s *Server) triggerContent(ctx context.Context, trig *trigger.Trigger) (*wo
 		return nil, "", fireRefused(trigger.FireReasonAuthorizationUnavailable)
 	}
 	vw, hash, owner, err := s.loadPublishedVersion(ctx, h.configStore, trig.TenantID, trig.WorkflowName, trig.WorkflowVersion)
-	var refusal *trigger.FireRefusal
-	switch {
-	case errors.Is(err, errPinnedVersionCallsUnbound):
-		refusal = fireRefused(trigger.FireReasonCallsOtherWorkflows)
-	case errors.Is(err, errPinnedVersionNotVerified):
-		refusal = fireRefused(trigger.FireReasonVersionNotVerified)
-	case err != nil:
-		return nil, "", fireRefused(trigger.FireReasonVersionNotFound)
-	case hash != trig.WorkflowHash:
-		// The version was changed in place since it was pinned (and published again):
-		// it is not the content the owner pinned.
-		refusal = fireRefused(trigger.FireReasonVersionNotVerified)
-	default:
+	if err == nil && hash == trig.WorkflowHash {
 		return vw, owner, nil
 	}
-	if state := s.pinnedPublicationState(ctx, trig, s.publicationLookup()); state != nil && !state.Verifies {
-		refusal.Publication = state
+	refusal := s.pinnedVersionRefusal(trig, err)
+	switch refusal.Reason {
+	case trigger.FireReasonVersionNotVerified, trigger.FireReasonCallsOtherWorkflows:
+		if state := s.pinnedPublicationState(ctx, trig, s.publicationLookup()); state != nil && !state.Verifies {
+			refusal.Publication = state
+		}
 	}
 	return nil, "", refusal
 }
 
-// pinnedPublicationFor is the trigger.PinnedPublicationFunc: for one list or get answer,
-// pinnedPublicationState with a verifier remembered for that answer (memoVerifier). The
-// state names the called workflows; the answer's triggerNamesWorkflows decides
-// whether the caller sees them.
-func (s *Server) pinnedPublicationFor(ctx context.Context) func(*trigger.Trigger) *workflow.PublicationState {
+// pinnedVersionRefusal is the refusal of a fire of trig for err, of loadPublishedVersion.
+// Without an err the version was changed in place since it was pinned (and published
+// again): it is not the content the owner pinned, so it is version_not_verified.
+func (s *Server) pinnedVersionRefusal(trig *trigger.Trigger, err error) *trigger.FireRefusal {
+	switch {
+	case err == nil, errors.Is(err, errPinnedVersionNotVerified):
+		return fireRefused(trigger.FireReasonVersionNotVerified)
+	case errors.Is(err, errPinnedVersionCallsUnbound):
+		return fireRefused(trigger.FireReasonCallsOtherWorkflows)
+	case errors.Is(err, errPinnedVersionUnreadable):
+		s.logger.Error("Trigger fire: the pinned workflow version could not be read",
+			"trigger_id", logging.SanitizeLogValue(trig.ID), "error", logging.SanitizeLogValue(err.Error()))
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	return fireRefused(trigger.FireReasonVersionNotFound)
+}
+
+// pinnedVersionFor is the trigger.PinnedVersionFunc: for one list or get answer, why a
+// fire finds no version to run for a trigger (version_not_found), or else the trigger's
+// pinnedPublicationState, with a verifier remembered for that answer (memoVerifier). The
+// state names the called workflows; the answer's triggerNamesWorkflows decides whether the
+// caller sees them. For a version that cannot be read now it says nothing.
+func (s *Server) pinnedVersionFor(ctx context.Context) func(*trigger.Trigger) trigger.PinnedVersion {
 	lookup := s.publicationLookup()
 	lookup.Verify = memoVerifier(lookup.Verify)
-	return func(trig *trigger.Trigger) *workflow.PublicationState {
-		return s.pinnedPublicationState(ctx, trig, lookup)
+	scripts := map[string]string{} // the answer for each pinned script version seen
+	return func(trig *trigger.Trigger) trigger.PinnedVersion {
+		if scriptID, ok := scriptRunID(trig.WorkflowName); ok {
+			key := trig.TenantID + "\x00" + scriptID + "\x00" + trig.WorkflowVersion
+			clause, seen := scripts[key]
+			if !seen {
+				clause = s.scriptNotFound(ctx, trig.TenantID, scriptID, trig.WorkflowVersion)
+				scripts[key] = clause
+			}
+			return trigger.PinnedVersion{NotFound: clause}
+		}
+		vw, err := readPinnedVersion(ctx, lookup.ConfigStore, trig.TenantID, trig.WorkflowName, trig.WorkflowVersion)
+		switch {
+		case errors.Is(err, errPinnedVersionNotFound):
+			return trigger.PinnedVersion{NotFound: notFoundClause("workflow", trig.WorkflowName, trig.WorkflowVersion)}
+		case err != nil:
+			return trigger.PinnedVersion{}
+		}
+		return trigger.PinnedVersion{Publication: s.storedPublicationState(ctx, trig, vw, lookup)}
 	}
+}
+
+// notFoundClause is the trigger.PinnedVersion.NotFound of version of the workflow or script
+// (kind) name, which is not stored.
+func notFoundClause(kind, name, version string) string {
+	return fmt.Sprintf("version %s of %s %s was not found, so no run starts; set the trigger to a version that exists, or delete the trigger",
+		version, kind, name)
+}
+
+// scriptNotFound is the trigger.PinnedVersion.NotFound of a trigger of tenantID pinned to
+// the one-step workflow of scriptID at version, decided as loadScriptRunVersion does.
+// Whether the version is published is not read.
+func (s *Server) scriptNotFound(ctx context.Context, tenantID, scriptID, version string) string {
+	if !isExactScriptVersion(version) {
+		return notFoundClause("script", scriptID, version)
+	}
+	vs, owner, err := s.resolveRunScript(ctx, workflowRunScope{tenant: tenantID, ceiling: tenantID}, scriptID, version)
+	if err == nil {
+		_, err = buildScriptRunContent(vs, owner)
+	}
+	return scriptNotFoundClause(err, scriptID, version)
+}
+
+// scriptNotFoundClause says why a trigger finds no version of scriptID to run when err, of
+// deriveScriptRun, means that: its tenant's library chain does not hold the version, two
+// libraries of the chain hold the script id, or the version cannot run as a workflow. It is
+// empty for any other err and for none.
+func scriptNotFoundClause(err error, scriptID, version string) string {
+	var ambiguous *workflow.AmbiguousWorkflowError
+	switch {
+	case errors.Is(err, errScriptRunNotFound):
+		return notFoundClause("script", scriptID, version)
+	case errors.Is(err, errScriptRunNotRunnable):
+		return fmt.Sprintf("version %s of script %s cannot run as a workflow, so no run starts; set the trigger to a version that can, or delete the trigger",
+			version, scriptID)
+	case errors.As(err, &ambiguous):
+		return fmt.Sprintf("more than one script library that the trigger's tenant uses holds script %s, so no run starts; remove or rename all but one of them, or delete the trigger",
+			scriptID)
+	}
+	return ""
 }
 
 // pinnedPublicationState is the publication state of trig's pinned version, held by
@@ -1360,10 +1467,22 @@ func (s *Server) pinnedPublicationFor(ctx context.Context) func(*trigger.Trigger
 // handler's publicationStates (workflow.KeptPublicationState): it is for display and for the detail a refusal adds,
 // never for the decision, which the fire's own check makes.
 func (s *Server) pinnedPublicationState(ctx context.Context, trig *trigger.Trigger, lookup workflow.WorkflowBindingLookup) *workflow.PublicationState {
-	vw := pinnedWorkflowVersion(ctx, trig, lookup)
-	if vw == nil {
+	if trig == nil || trig.WorkflowVersion == "" {
 		return nil
 	}
+	if _, ok := scriptRunID(trig.WorkflowName); ok {
+		return nil
+	}
+	vw, err := readPinnedVersion(ctx, lookup.ConfigStore, trig.TenantID, trig.WorkflowName, trig.WorkflowVersion)
+	if err != nil {
+		return nil
+	}
+	return s.storedPublicationState(ctx, trig, vw, lookup)
+}
+
+// storedPublicationState is pinnedPublicationState for vw, trig's pinned version as read
+// from the store of trig's tenant.
+func (s *Server) storedPublicationState(ctx context.Context, trig *trigger.Trigger, vw *workflow.VersionedWorkflow, lookup workflow.WorkflowBindingLookup) *workflow.PublicationState {
 	s.mu.RLock()
 	h := s.workflowHandler
 	s.mu.RUnlock()
@@ -1392,27 +1511,6 @@ func pinnedVersionState(ctx context.Context, tenantID string, vw *workflow.Versi
 		return workflow.NotPublishedState(nil)
 	}
 	return workflow.PublicationStateOf(ctx, tenantID, vw, lookup)
-}
-
-// pinnedWorkflowVersion is trig's pinned version as stored in trig's tenant, or nil for a
-// trigger with no pinned version, pinned to a script's one-step workflow, or to a version
-// that is not stored or cannot be read.
-func pinnedWorkflowVersion(ctx context.Context, trig *trigger.Trigger, lookup workflow.WorkflowBindingLookup) *workflow.VersionedWorkflow {
-	if trig == nil || trig.WorkflowVersion == "" || lookup.ConfigStore == nil {
-		return nil
-	}
-	if _, ok := scriptRunID(trig.WorkflowName); ok {
-		return nil
-	}
-	sv, err := workflow.ParseSemanticVersion(trig.WorkflowVersion)
-	if err != nil {
-		return nil
-	}
-	vw, err := workflow.NewWorkflowStore(lookup.ConfigStore, trig.TenantID).GetWorkflow(ctx, trig.WorkflowName, *sv)
-	if err != nil {
-		return nil
-	}
-	return vw
 }
 
 // AuditTriggerFire implements trigger.FireAuditor: trigger.fire under the trigger's

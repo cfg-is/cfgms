@@ -165,6 +165,12 @@ Never write outside the project. Three exceptions, all in the cfgms-memory check
     `retry_flag_required`.
 15. **One cycle at a time.** Never start a second cycle subagent while one
     runs.
+16. **Look before an order.** Before you send an order or a correction to an
+    owner, search canon (the cfgms-canon checkout, read only) and the accepted
+    ADRs (`docs/architecture/decisions/`) for its subject. Name the decision in
+    the message, or say that you found none.
+17. **Look before a statement.** Before you say how a run, a script or a tool
+    behaves, read the run's record or the script. If you did not, say so.
 
 ## Execution
 

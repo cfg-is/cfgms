@@ -156,7 +156,7 @@ func (c *TransportClient) refreshLockedRevocation(ctx context.Context, trust *co
 	if err != nil {
 		return err
 	}
-	httpClient, err := c.buildHTTPClientForUpgrade()
+	httpClient, err := c.buildControllerHTTPClient()
 	if err != nil {
 		return err
 	}
@@ -180,7 +180,7 @@ func (c *TransportClient) startLockedRevocationRefresh(ctx context.Context) {
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
-	httpClient, err := c.buildHTTPClientForUpgrade()
+	httpClient, err := c.buildControllerHTTPClient()
 	if err != nil {
 		c.logger.Warn("Revocation manifest fetch disabled: cannot build mTLS HTTP client",
 			"error", logging.SanitizeLogValue(err.Error()))

@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -75,8 +76,9 @@ func withQUICConfig(cfg *quicgo.Config) option {
 type Provider struct {
 	mu sync.RWMutex
 
-	// Durable capability writes (server mode) are detached from their stream, so
-	// the provider tracks them: capWriteWG counts the writer goroutines, and
+	// Durable capability writes and the reports of accepted connections (server
+	// mode) run beside their stream, so the provider tracks them: capWriteWG
+	// counts the goroutines, and
 	// capWriteStopping (set with capWriteMu held, as shutdown begins) makes
 	// beginCapabilityWrite refuse new ones so Add never races the drain's Wait.
 	capWriteMu       sync.Mutex
@@ -154,16 +156,21 @@ type Provider struct {
 	dialedGen uint64
 	// streamReceived is true once a receive loop has taken the published stream.
 	streamReceived bool
-	rejectOnce     sync.Once
-	rejectedCh     chan struct{}
-	rejectErr      error
-	firstRecvOnce  sync.Once
-	firstRecvCh    chan struct{}
-	maxConnections int
-	stewardID      string
-	tenantID       string
-	logger         logging.Logger
-	startTime      time.Time
+	// onConnectFailure (client mode), when set, is told the reason of each failed
+	// attempt to open the control stream. streamAttempt is the attempt that
+	// opened the published stream, under sendMu.
+	onConnectFailure func(code, address string)
+	streamAttempt    *dialAttempt
+	rejectOnce       sync.Once
+	rejectedCh       chan struct{}
+	rejectErr        error
+	firstRecvOnce    sync.Once
+	firstRecvCh      chan struct{}
+	maxConnections   int
+	stewardID        string
+	tenantID         string
+	logger           logging.Logger
+	startTime        time.Time
 
 	// Per-instance overrides injected via constructor options (test-only)
 	backoffOverride *backoff
@@ -826,11 +833,22 @@ func (p *Provider) dialInitial() error {
 	}
 }
 
-// dialAndOpenStream creates a new gRPC client connection over QUIC and opens the
-// ControlChannel bidi stream. On failure, or when the provider was stopped or Reconnect was
-// called meanwhile, the new connection is closed. On success, a connection it replaces is
-// closed.
+// dialAndOpenStream makes one attempt to open the control stream and reports the
+// reason when it fails.
 func (p *Provider) dialAndOpenStream() error {
+	attempt := &dialAttempt{}
+	err := p.openStream(attempt)
+	if err != nil {
+		p.reportConnectFailure(attempt, err)
+	}
+	return err
+}
+
+// openStream creates a new gRPC client connection over QUIC and opens the
+// ControlChannel bidi stream, recording the attempt in attempt. On failure, or when the
+// provider was stopped or Reconnect was called meanwhile, the new connection is closed. On
+// success, a connection it replaces is closed.
+func (p *Provider) openStream(attempt *dialAttempt) error {
 	// Check context before attempting to dial
 	select {
 	case <-p.ctx.Done():
@@ -844,8 +862,9 @@ func (p *Provider) dialAndOpenStream() error {
 	gen := p.credGen.Load()
 	p.dialedGen = gen
 	p.sendMu.Unlock()
+	attempt.addr, attempt.gen = addr, gen
 
-	dialer := quictransport.NewDialer(p.tlsConfig, p.quicConfig())
+	dialer := attempt.record(quictransport.NewDialer(p.tlsConfig, p.quicConfig()))
 
 	conn, err := grpc.NewClient(
 		quictransport.DialTarget(addr),
@@ -863,6 +882,8 @@ func (p *Provider) dialAndOpenStream() error {
 
 	stream, err := transportpb.NewStewardTransportClient(conn).ControlChannel(p.streamContext())
 	if err != nil {
+		// Before the close, which ends a dial still in progress with its own error.
+		attempt.seal()
 		_ = conn.Close()
 		return fmt.Errorf("failed to open ControlChannel: %w", err)
 	}
@@ -873,7 +894,8 @@ func (p *Provider) dialAndOpenStream() error {
 	// published for any other send.
 	p.declareCapabilitiesOnStream(stream)
 
-	return p.publishStream(conn, stream, gen, chain)
+	attempt.seal()
+	return p.publishStream(conn, stream, attempt, chain)
 }
 
 // errDialSuperseded ends a dial that began before the latest Reconnect: it may have
@@ -902,10 +924,11 @@ func (p *Provider) unregisterDial(conn *grpc.ClientConn) {
 	delete(p.dials, conn)
 }
 
-// publishStream makes stream, dialled at generation gen, the current one and closes the
+// publishStream makes stream, opened by attempt, the current one and closes the
 // connection it replaces. When the provider was stopped or Reconnect was called since the
 // dial began, it closes conn instead and returns an error.
-func (p *Provider) publishStream(conn *grpc.ClientConn, stream grpc.BidiStreamingClient[transportpb.ControlMessage, transportpb.ControlMessage], gen uint64, chain []*x509.Certificate) error {
+func (p *Provider) publishStream(conn *grpc.ClientConn, stream grpc.BidiStreamingClient[transportpb.ControlMessage, transportpb.ControlMessage], attempt *dialAttempt, chain []*x509.Certificate) error {
+	gen := attempt.gen
 	anchorOK := p.anchorCheck(chain)
 
 	p.sendMu.Lock()
@@ -931,6 +954,7 @@ func (p *Provider) publishStream(conn *grpc.ClientConn, stream grpc.BidiStreamin
 	p.streamChain = chain
 	p.streamAnchorOK = anchorOK
 	p.streamReceived = false
+	p.streamAttempt = attempt
 	return nil
 }
 
@@ -979,7 +1003,9 @@ func (p *Provider) clientReceiveLoop() {
 	gen := p.streamGen
 	chain := p.streamChain
 	anchorOK := p.streamAnchorOK
+	attempt := p.streamAttempt
 	p.sendMu.Unlock()
+	received := false
 	peerChain := interfaces.PeerChain(func() []*x509.Certificate { return chain })
 
 	for {
@@ -991,6 +1017,7 @@ func (p *Provider) clientReceiveLoop() {
 			// persistently-refused steward escalating while leaving an ordinary
 			// transport drop reconnecting promptly (Issue #3481).
 			p.endRejection(gen)
+			received = true
 			p.firstRecvOnce.Do(func() { close(p.firstRecvCh) })
 		}
 		if err != nil {
@@ -999,6 +1026,8 @@ func (p *Provider) clientReceiveLoop() {
 			reconnect := p.closeEndedConn(conn)
 			// Reconnection below is unchanged by a refusal: a steward refused mid-session
 			// keeps retrying (Issue #4532).
+			// Before the refusal is recorded, so that the callback has run when Start returns.
+			p.reportRefusedStream(attempt, received, err)
 			p.noteStreamRefusal(err, gen)
 			if !reconnect {
 				return
@@ -1531,6 +1560,10 @@ func (p *Provider) getState() ConnectionState {
 // completes or its stream ends. msg never moves to a later stream: once its stream
 // has ended, Send returns an error and the caller handles it.
 func (p *Provider) sendControlMessage(ctx context.Context, msg *transportpb.ControlMessage) error {
+	if size := proto.Size(msg); size > interfaces.MaxMessageBytes {
+		return fmt.Errorf("%w: %d bytes, limit %d", interfaces.ErrMessageTooLarge, size, interfaces.MaxMessageBytes)
+	}
+
 	p.sendMu.Lock()
 	stream, slot := p.controlStream, p.controlSendSlot
 	p.sendMu.Unlock()
@@ -1797,6 +1830,18 @@ func WithPanicHook(hook func(component string, recovered interface{})) option {
 // logging.
 func WithOnIdentityRejected(cb func(cause error)) option {
 	return func(p *Provider) { p.onIdentityRejected = cb }
+}
+
+// WithOnConnectFailure installs a callback invoked once for each failed attempt
+// to open the control stream (client mode), with a connection.* reason code of
+// pkg/controlplane/types and the address the attempt dialled. The end of an
+// opened stream before anything was received counts as a failed attempt. That is
+// also the end of a stream that the controller admitted and sent nothing on: the
+// client cannot tell the two apart. The controller records a report only of a
+// steward that has never connected. It is not called for an attempt that Stop or Reconnect ended. It runs on
+// the goroutine that dials or receives, so it must not block.
+func WithOnConnectFailure(cb func(code, address string)) option {
+	return func(p *Provider) { p.onConnectFailure = cb }
 }
 
 // handleCommand runs the subscribed command handler for one received command.
@@ -2368,21 +2413,10 @@ func (s *transportServer) ControlChannel(stream grpc.BidiStreamingServer[transpo
 	existing := s.provider.reportIdentityConflict(stream.Context(), stewardID, p.Addr.String(), peerSerial, provenance)
 
 	// Copy refusal (ADR-034 §2/§4), before registry.Register so a refused
-	// connection never displaces the live one. Rule 1: provenance first; a
-	// positive ApprovedMachine displaces a live connection from another host.
-	// Rule 2: otherwise the endpoint that already holds the channel keeps it.
-	displaced := (*registry.StewardConnection)(nil)
-	switch {
-	case provenance.Decision == ProvenanceCopy:
-		s.provider.logger.Warn("steward ControlChannel refused: identity in use by another device",
-			"steward_id", logging.SanitizeLogValue(stewardID))
-		return identityInUseError()
-	case existing != nil && provenance.Decision != ProvenanceApprovedMachine:
-		s.provider.logger.Warn("steward ControlChannel refused: identity already connected from another host",
-			"steward_id", logging.SanitizeLogValue(stewardID))
-		return identityInUseError()
-	case existing != nil:
-		displaced = existing
+	// connection never displaces the live one.
+	displaced, err := s.provider.refuseCopy(stewardID, provenance, existing)
+	if err != nil {
+		return err
 	}
 
 	// Create a stream sender adapter for the registry
@@ -2447,6 +2481,11 @@ func (s *transportServer) ControlChannel(stream grpc.BidiStreamingServer[transpo
 	if s.provider.onConnectHook != nil {
 		go s.runOnConnectHook(stream.Context(), stewardID)
 	}
+
+	// After the registration: the observer uses a store, and between the copy check and
+	// the registration that would give a second host time to pass the same check. It
+	// runs beside this handler, so the loop below serves an eviction meanwhile.
+	s.provider.observeAcceptedPeer(stream.Context(), stewardID, peerSerial)
 
 	// Close the stream once its steward is no longer admitted. Returning from the
 	// handler cancels the stream context, which unblocks Recv.
