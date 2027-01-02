@@ -1686,7 +1686,7 @@ func TestInitializeSchema_AddsSubjectQuerySetColumn(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, subject.QuerySetId)
 
-	require.NoError(t, store.SetSubjectQuerySet(ctx, "old-subject", "", "all"))
+	require.NoError(t, store.SetSubjectQuerySet(ctx, "old-subject", "tenant-a", "", "all"))
 	_, err = db.ExecContext(ctx, oldUpsert, "old-subject", "Renamed")
 	require.NoError(t, err)
 	subject, err = store.GetSubject(ctx, "old-subject")

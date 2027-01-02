@@ -530,19 +530,25 @@ func setSubjectQuerySetContract(t *testing.T, ctx context.Context, store RBACSto
 	subject.Attributes = map[string]string{"k": "v"}
 	require.NoError(t, store.StoreSubject(ctx, subject))
 
-	require.NoError(t, store.SetSubjectQuerySet(ctx, id, "", "all"))
+	require.NoError(t, store.SetSubjectQuerySet(ctx, id, tenant, "", "all"))
 	assert.Equal(t, "all", subjectQuerySet(t, ctx, store, tenant, id))
 	got, err := store.GetSubject(ctx, id)
 	require.NoError(t, err)
 	assert.Equal(t, id, got.DisplayName)
 	assert.Equal(t, map[string]string{"k": "v"}, got.Attributes)
 
-	assert.ErrorIs(t, store.SetSubjectQuerySet(ctx, id, "", "agent-default"), ErrSubjectQuerySetChanged)
+	assert.ErrorIs(t, store.SetSubjectQuerySet(ctx, id, tenant, "", "agent-default"), ErrSubjectQuerySetChanged)
 	assert.Equal(t, "all", subjectQuerySet(t, ctx, store, tenant, id), "a refused change writes nothing")
-	require.NoError(t, store.SetSubjectQuerySet(ctx, id, "all", ""))
+	require.NoError(t, store.SetSubjectQuerySet(ctx, id, tenant, "all", ""))
 	assert.Empty(t, subjectQuerySet(t, ctx, store, tenant, id))
 
-	missing := store.SetSubjectQuerySet(ctx, "no-subject-"+suffix, "", "all")
+	moved := contractSubject(id, tenant+"-moved", "")
+	require.NoError(t, store.UpdateSubject(ctx, moved))
+	assert.ErrorIs(t, store.SetSubjectQuerySet(ctx, id, tenant, "", "all"), ErrSubjectQuerySetChanged,
+		"the subject is no longer in the tenant the change was allowed for")
+	assert.Empty(t, subjectQuerySet(t, ctx, store, tenant+"-moved", id))
+
+	missing := store.SetSubjectQuerySet(ctx, "no-subject-"+suffix, tenant, "", "all")
 	require.Error(t, missing)
 	assert.NotErrorIs(t, missing, ErrSubjectQuerySetChanged)
 	_, err = store.GetSubject(ctx, "no-subject-"+suffix)

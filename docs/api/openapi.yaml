@@ -3238,7 +3238,7 @@ paths:
       description: >-
         Changes the query set of an account and nothing else. An own set decides what the
         account may ask, in place of the sets of its roles, in the tenants that a role of
-        the account reaches. Takes rbac:assign-role with a presence tap. Refused for
+        the account reaches. Takes rbac:update-role with a presence tap. Refused for
         automation callers.
       operationId: setSubjectQuerySet
       tags:

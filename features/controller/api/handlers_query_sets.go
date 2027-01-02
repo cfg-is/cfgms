@@ -688,11 +688,8 @@ func (s *Server) refuseQuerySetInUse(w http.ResponseWriter, r *http.Request, sto
 	if roles == 0 && accounts == 0 {
 		return false
 	}
-	users := strconv.Itoa(visibleRoles) + " role(s)"
-	if accounts > 0 {
-		users += " and " + strconv.Itoa(visibleAccounts) + " account(s)"
-	}
-	s.writeErrorResponse(w, http.StatusConflict, "Query set is in use by "+users+" in your scope", "QUERY_SET_IN_USE")
+	s.writeErrorResponse(w, http.StatusConflict, fmt.Sprintf("Query set is in use by %d role(s) and %d account(s) in your scope",
+		visibleRoles, visibleAccounts), "QUERY_SET_IN_USE")
 	return true
 }
 
@@ -847,7 +844,7 @@ func (s *Server) handleSetSubjectQuerySet(w http.ResponseWriter, r *http.Request
 			"previous_query_set": previous, "new_query_set": next, "justification": justification,
 		}}
 		made, err := s.auditedChange(w, r, ev, func(ctx context.Context) error {
-			return s.rbacManager.SetSubjectQuerySet(ctx, id, previous, next)
+			return s.rbacManager.SetSubjectQuerySet(ctx, id, subject.TenantId, previous, next)
 		})
 		if !made {
 			return
@@ -1074,12 +1071,8 @@ func (s *Server) loadQueryAsker(ctx context.Context, store business.RBACStore, p
 		return nil, err
 	}
 	tenantID := s.accountPrincipalTenant(ctx, acct)
-	roles, err := s.queryRoles(ctx, store, acct.ID, tenantID)
+	roles, own, err := s.rolesAndOwnSet(ctx, store, acct.ID, tenantID)
 	if err != nil || len(roles) == 0 {
-		return nil, err
-	}
-	own, err := s.ownQuerySet(ctx, store, acct.ID, tenantID)
-	if err != nil {
 		return nil, err
 	}
 	return &queryAsker{accountID: acct.ID, tenantID: tenantID, reach: osquery.NewReach(tenantID, roles, own)}, nil
@@ -1105,17 +1098,63 @@ func (s *Server) activeAccount(ctx context.Context, principal *Principal) (*acco
 	return acct, nil
 }
 
-// ownQuerySet returns the own set of the account as the durable store holds it now, nil
-// when the account names none.
-func (s *Server) ownQuerySet(ctx context.Context, store business.RBACStore, accountID, tenantID string) (*osquery.OwnSet, error) {
+// rolesAndOwnSet reads the roles of the account in tenantID and its own set. The
+// subject is read before and after the roles: a change of the own set or a move of the
+// account in between is an error, so a question is never answered from the sets of the
+// roles alone after an own set was given.
+func (s *Server) rolesAndOwnSet(ctx context.Context, store business.RBACStore,
+	accountID, tenantID string) ([]osquery.RoleReach, *osquery.OwnSet, error) {
+	before, err := s.askerSubject(ctx, store, accountID, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	roles, err := s.queryRoles(ctx, store, accountID, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	after, err := s.askerSubject(ctx, store, accountID, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	id, err := stableQuerySetID(before, after, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	own, err := s.ownQuerySet(ctx, store, id, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return roles, own, nil
+}
+
+// askerSubject reads the subject of the account from the durable store.
+func (s *Server) askerSubject(ctx context.Context, store business.RBACStore, accountID, tenantID string) (*common.Subject, error) {
 	subject, err := store.GetSubject(rbac.WithRoleTenant(ctx, tenantID), accountID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the subject of the account: %w", err)
 	}
-	if subject.QuerySetId == "" {
+	return subject, nil
+}
+
+// errSubjectChangedWhileRead refuses a question whose roles and own set may not belong
+// together.
+var errSubjectChangedWhileRead = errors.New("the subject of the account was changed while its roles were read")
+
+// stableQuerySetID returns the ID of the own set, when two reads of the subject agree on
+// it and both are of tenantID, the tenant that the roles were read for.
+func stableQuerySetID(before, after *common.Subject, tenantID string) (string, error) {
+	if before.TenantId != tenantID || after.TenantId != tenantID || before.QuerySetId != after.QuerySetId {
+		return "", errSubjectChangedWhileRead
+	}
+	return after.QuerySetId, nil
+}
+
+// ownQuerySet returns the own set id of an account of tenantID, nil when id is empty.
+func (s *Server) ownQuerySet(ctx context.Context, store business.RBACStore, id, tenantID string) (*osquery.OwnSet, error) {
+	if id == "" {
 		return nil, nil
 	}
-	set, err := s.usableQuerySet(ctx, store, subject.QuerySetId, tenantID)
+	set, err := s.usableQuerySet(ctx, store, id, tenantID)
 	if err != nil {
 		return nil, err
 	}

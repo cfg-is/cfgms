@@ -49,12 +49,19 @@ func ownSetPath(accountID string) string { return "/api/v1/rbac/subjects/" + acc
 
 func putOwnSet(t *testing.T, server *Server, caller *Principal, accountID, setID string) *httptest.ResponseRecorder {
 	t.Helper()
-	return routeCall(t, server, caller, http.MethodPut, ownSetPath(accountID), map[string]any{"query_set_id": setID}, "rbac:assign-role")
+	return routeCall(t, server, caller, http.MethodPut, ownSetPath(accountID), map[string]any{"query_set_id": setID}, "rbac:update-role")
+}
+
+// ownSetCaller is a tenant caller that may also change a role, and so an own set.
+func ownSetCaller(tenantID string) *Principal {
+	p := asTenantCaller(tenantID)
+	p.Permissions = append(p.Permissions, "rbac:update-role")
+	return p
 }
 
 func mustPutOwnSet(t *testing.T, server *Server, accountID, setID string) {
 	t.Helper()
-	rec := putOwnSet(t, server, asTenantCaller(asMSPA), accountID, setID)
+	rec := putOwnSet(t, server, ownSetCaller(asMSPA), accountID, setID)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.Equal(t, setID, responseData(t, rec)["query_set_id"])
 }
@@ -145,7 +152,7 @@ func TestSubjectQuerySet_ASetThatIsNotUsableGrantsNothing(t *testing.T) {
 	for _, set := range []string{
 		storedSet(t, server, asMSPB, "sq-sibling", "os"), storedSet(t, server, qaClient, "sq-below", "os"),
 	} {
-		require.NoError(t, store.SetSubjectQuerySet(ctx, person.ID, ownSetOf(t, server, person.ID), set))
+		require.NoError(t, store.SetSubjectQuerySet(ctx, person.ID, asMSPA, ownSetOf(t, server, person.ID), set))
 		assertMayAsk(t, server, person, nil, []string{"os"})
 	}
 }
@@ -174,7 +181,7 @@ func TestSubjectQuerySet_ReadAndChangeAreAudited(t *testing.T) {
 	assert.Equal(t, "test: account role assignment", entries[0].Details["justification"])
 
 	require.NoError(t, server.auditManager.Stop(context.Background()))
-	rec := putOwnSet(t, server, asTenantCaller(asMSPA), person.ID, "")
+	rec := putOwnSet(t, server, ownSetCaller(asMSPA), person.ID, "")
 	refusedWith(t, rec, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE")
 	assert.Equal(t, set, ownSetOf(t, server, person.ID))
 }
@@ -196,7 +203,7 @@ func TestSubjectQuerySet_TheChangeFails(t *testing.T) {
 				BEGIN SELECT RAISE(` + c.raise + `); END`)
 			require.NoError(t, err)
 
-			refusedWith(t, putOwnSet(t, server, asTenantCaller(asMSPA), acct.ID, "all"), c.status, c.code)
+			refusedWith(t, putOwnSet(t, server, ownSetCaller(asMSPA), acct.ID, "all"), c.status, c.code)
 			assert.Empty(t, ownSetOf(t, server, acct.ID))
 			assert.Len(t, auditEntriesByAction(t, server, subjectQuerySetAudit), 2)
 		})
@@ -208,12 +215,12 @@ func TestSubjectQuerySet_Refusals(t *testing.T) {
 	own := storedSet(t, server, asMSPA, "sq-refused-own", "os")
 	sibling := storedSet(t, server, asMSPB, "sq-refused-sibling", "os")
 	below := storedSet(t, server, qaClient, "sq-refused-below", "os")
-	caller := asTenantCaller(asMSPA)
+	caller := ownSetCaller(asMSPA)
 	path := ownSetPath(person.ID)
 
 	for name, body := range map[string]any{"missing": map[string]any{}, "null": map[string]any{"query_set_id": nil},
 		"unknown field": map[string]any{"query_set_id": own, "other": 1}} {
-		rec := routeCall(t, server, caller, http.MethodPut, path, body, "rbac:assign-role")
+		rec := routeCall(t, server, caller, http.MethodPut, path, body, "rbac:update-role")
 		assert.Equal(t, http.StatusBadRequest, rec.Code, "%s: %s", name, rec.Body.String())
 		assert.Equal(t, "INVALID_QUERY_SET", errorCode(t, rec), name)
 	}
@@ -224,7 +231,7 @@ func TestSubjectQuerySet_Refusals(t *testing.T) {
 	}
 	for _, justification := range []string{"", "short"} {
 		rec := routeCallJustified(t, server, caller, http.MethodPut, path,
-			map[string]any{"query_set_id": own}, "rbac:assign-role", justification)
+			map[string]any{"query_set_id": own}, "rbac:update-role", justification)
 		refusedWith(t, rec, http.StatusBadRequest, "JUSTIFICATION_REQUIRED")
 	}
 
@@ -232,17 +239,18 @@ func TestSubjectQuerySet_Refusals(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, rec.Code, "no tap: %s", rec.Body.String())
 
 	noPermission := asTenantCaller(asMSPA)
-	noPermission.Permissions, noPermission.ImplicitAdmin = []string{"rbac:list-subject-roles"}, false
-	assert.Equal(t, http.StatusForbidden, putOwnSet(t, server, noPermission, person.ID, sibling).Code)
+	noPermission.Permissions, noPermission.ImplicitAdmin = []string{"rbac:list-subject-roles", "rbac:assign-role"}, false
+	assert.Equal(t, http.StatusForbidden, putOwnSet(t, server, noPermission, person.ID, own).Code,
+		"rbac:assign-role alone does not decide what an account may ask")
 
 	for _, channel := range []AuthChannel{AuthChannelRelay, AuthChannelAutomationGrant, AuthChannelAPIKey, AuthChannelUnknown} {
-		automation := asTenantCaller(asMSPA)
+		automation := ownSetCaller(asMSPA)
 		automation.Channel = channel
 		rec := putOwnSet(t, server, automation, person.ID, own)
 		assert.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", channel, rec.Body.String())
 	}
 
-	other := asTenantCaller(asMSPB)
+	other := ownSetCaller(asMSPB)
 	refusedWith(t, putOwnSet(t, server, other, person.ID, sibling), http.StatusNotFound, "SUBJECT_NOT_FOUND")
 	rec = routeCall(t, server, other, http.MethodGet, path, nil, "")
 	refusedWith(t, rec, http.StatusNotFound, "SUBJECT_NOT_FOUND")
@@ -312,8 +320,95 @@ func TestSubjectQuerySet_ASetInUseIsNotDeleted(t *testing.T) {
 
 	mustPutOwnSet(t, server, first.ID, "")
 	rec = remove()
-	assert.Contains(t, rec.Body.String(), `in use by 1 role(s) in your scope`)
+	assert.Contains(t, rec.Body.String(), `in use by 1 role(s) and 0 account(s) in your scope`)
 	require.NoError(t, server.rbacManager.SetRoleQuerySet(context.Background(), "role-sq-used", set, business.AllQuerySetID))
 	rec = remove()
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+
+// A move names the own set that it removed, also for an account without a role, and
+// also when the move then fails.
+func TestSubjectQuerySet_AMoveIsAuditedWithTheRemovedSet(t *testing.T) {
+	removed := func(t *testing.T, server *Server, want ...string) {
+		t.Helper()
+		var got []string
+		for _, entry := range accountAuditEvents(t, server, asMSPA, "account.roles_removed") {
+			set, ok := entry.Details["removed_query_set"].(string)
+			require.True(t, ok, "%v", entry.Details)
+			assert.NotContains(t, entry.Details, "role_ids")
+			assert.NotContains(t, entry.Details, "removal_unconfirmed")
+			assert.Equal(t, asMSPB, entry.Details["to_tenant"])
+			got = append(got, set)
+		}
+		assert.Equal(t, want, got)
+	}
+	t.Run("moved", func(t *testing.T) {
+		server := accountSubjectServer(t)
+		acct := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "sq-audit-move", TenantID: asMSPA})
+		mustPutOwnSet(t, server, acct.ID, "all")
+		createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "sq-audit-move", TenantID: asMSPB})
+		removed(t, server, "all")
+	})
+	for name, c := range map[string]struct {
+		trigger string
+		want    []string
+	}{
+		"the new subject is refused": {"BEFORE INSERT ON rbac_subjects", []string{"all"}},
+		"the subject is kept":        {"BEFORE DELETE ON rbac_subjects", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, db := trippedNode(t, accountSubjectServer(t))
+			acct := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "sq-audit-half", TenantID: asMSPA})
+			mustPutOwnSet(t, server, acct.ID, "all")
+			_, err := db.Exec(`CREATE TRIGGER trip ` + c.trigger + ` BEGIN SELECT RAISE(ABORT, 'kept'); END`)
+			require.NoError(t, err)
+
+			rec := routeCall(t, server, asRootCaller(), http.MethodPost, "/api/v1/accounts",
+				map[string]any{"username": "sq-audit-half", "tenant_id": asMSPB}, "account:create")
+
+			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			removed(t, server, c.want...)
+		})
+	}
+}
+
+// The own set is read before and after the roles; a question between two values, or
+// with a subject of another tenant than that of the roles, is refused.
+func TestSubjectQuerySet_AChangeWhileTheRolesAreReadIsRefused(t *testing.T) {
+	read := func(tenantID, set string) *common.Subject {
+		return &common.Subject{Id: "s1", TenantId: tenantID, QuerySetId: set}
+	}
+	for name, c := range map[string]struct {
+		before, after *common.Subject
+		refused       bool
+	}{
+		"no set":              {read(asMSPA, ""), read(asMSPA, ""), false},
+		"the same set":        {read(asMSPA, "a"), read(asMSPA, "a"), false},
+		"set given":           {read(asMSPA, ""), read(asMSPA, "a"), true},
+		"set removed":         {read(asMSPA, "a"), read(asMSPA, ""), true},
+		"set changed":         {read(asMSPA, "a"), read(asMSPA, "b"), true},
+		"moved before":        {read(asMSPB, ""), read(asMSPA, ""), true},
+		"moved while reading": {read(asMSPA, "a"), read(asMSPB, "a"), true},
+		"moved":               {read(asMSPB, ""), read(asMSPB, ""), true},
+	} {
+		id, err := stableQuerySetID(c.before, c.after, asMSPA)
+		if c.refused {
+			assert.Error(t, err, name)
+			continue
+		}
+		require.NoError(t, err, name)
+		assert.Equal(t, c.after.QuerySetId, id, name)
+	}
+
+	server, person := ownSetServer(t, "sq-torn", "os")
+	store := server.rbacManager.GetRBACStore()
+	ctx := ctxkeys.WithSystem(context.Background())
+	roles, own, err := server.rolesAndOwnSet(ctx, store, person.ID, asMSPA)
+	require.NoError(t, err)
+	assert.Len(t, roles, 1)
+	assert.Nil(t, own)
+	roles, own, err = server.rolesAndOwnSet(ctx, store, person.ID, asMSPB)
+	assert.Error(t, err, "the subject is not in the tenant of the roles")
+	assert.Nil(t, roles)
+	assert.Nil(t, own)
 }

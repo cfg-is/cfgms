@@ -616,7 +616,7 @@ func (s *mockRBACStore) ListSubjects(_ context.Context, _ string, _ common.Subje
 }
 func (s *mockRBACStore) UpdateSubject(_ context.Context, _ *common.Subject) error { return nil }
 func (s *mockRBACStore) DeleteSubject(_ context.Context, _ string) error          { return nil }
-func (s *mockRBACStore) SetSubjectQuerySet(_ context.Context, _, _, _ string) error {
+func (s *mockRBACStore) SetSubjectQuerySet(_ context.Context, _, _, _, _ string) error {
 	return nil
 }
 func (s *mockRBACStore) StoreRoleAssignment(_ context.Context, _ *common.RoleAssignment) error {

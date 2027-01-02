@@ -42,7 +42,7 @@ func TestAccountQuerySetJourney(t *testing.T) {
 		mustRun("set-query-set", roleJourneyPerson, "--query-set", "agent-default", "--justification", roleJourneyJustification))
 	taps := c.tapped()
 	require.Len(t, taps, tapsBefore+1, "the change took one presence tap")
-	assert.Equal(t, journeyTap{Permission: "rbac:assign-role", Method: http.MethodPut,
+	assert.Equal(t, journeyTap{Permission: "rbac:update-role", Method: http.MethodPut,
 		Path: "/api/v1/rbac/subjects/" + c.subjectID + "/query-set"}, taps[len(taps)-1])
 
 	assert.Equal(t, "Own query set of account "+roleJourneyPerson+": agent-default. "+ownQuerySetRule+"\n",

@@ -1725,7 +1725,7 @@ cfg account show-query-set <username>
 
 `cfg account set-query-set` gives an account its own query set, or takes it away with
 `--remove`. Give exactly one of `--query-set` and `--remove`. cfg looks the account up by
-username, which needs `account:get`. The change needs `rbac:assign-role` and a passkey tap,
+username, which needs `account:get`. The change needs `rbac:update-role` and a passkey tap,
 and automation cannot do it. `cfg account show-query-set` shows the own set and needs
 `account:get` and `rbac:list-subject-roles`.
 

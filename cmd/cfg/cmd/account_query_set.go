@@ -29,7 +29,7 @@ var accountSetQuerySetCmd = &cobra.Command{
 	Use:   "set-query-set <username>",
 	Short: "Set or remove the own query set of an account",
 	Long: `Set or remove the own query set of the account <username>
-(PUT /api/v1/rbac/subjects/{account-id}/query-set, which needs rbac:assign-role and takes a
+(PUT /api/v1/rbac/subjects/{account-id}/query-set, which needs rbac:update-role and takes a
 presence tap). cfg first looks the account up by username (GET /api/v1/accounts/{username},
 which needs account:get).
 

@@ -8,7 +8,8 @@
   Query sets (Issue #6542), route /query-sets, nav entry "Query sets" beside
   Accounts, whose Roles tab shows the set and question limit of each role. REST:
   /api/v1/rbac/query-sets and /kinds, and PUT /api/v1/rbac/roles/{id}/query-set
-  and /query-limit. Every change takes a passkey presence tap (the shared
+  and /query-limit, and GET, PUT /api/v1/rbac/subjects/{id}/query-set for the own
+  set of an account. Every change takes a passkey presence tap (the shared
   StepUpModal, not drawn here). URL params ?state=<name>&theme=light|dark
   preselect a state.
 -->
@@ -357,7 +358,7 @@ body.s-account .flexs[data-s~="account"]{display:flex;}
       <section class="panel" data-s="ready shipped new conflict delete inuse readonly role loading error empty forbidden">
         <div class="pbody row flexs" data-s="ready shipped new conflict delete inuse"><button class="btn-sec">+ New set</button><span class="hint">3 sets</span></div>
         <div class="pbody" data-s="readonly"><span class="hint">Read-only: your account cannot change query sets.</span></div>
-        <div class="pbody" data-s="inuse"><div class="msg msg-crit">Query set is in use by 2 role(s) in your scope</div></div>
+        <div class="pbody" data-s="inuse"><div class="msg msg-crit">Query set is in use by 2 role(s) and 1 account(s) in your scope</div></div>
         <div class="pbody" data-s="loading"><div class="skel" style="height:36px"></div></div>
         <div class="notice" data-s="error"><h3>Couldn't load query sets</h3><p>Failed to list query sets</p><button class="btn-sec">Retry</button></div>
         <div class="notice" data-s="forbidden"><h3>You may not read query sets</h3><p>Insufficient permissions</p><button class="btn-sec">Retry</button></div>
@@ -409,7 +410,7 @@ body.s-account .flexs[data-s~="account"]{display:flex;}
           <span class="lbl">Own query set</span>
           <span class="hint">Without one: No own set: the sets of the roles count</span>
           <span><b>helpdesk</b>. This set counts alone, in place of the sets of the roles.</span>
-          <div class="row"><button class="btn-sec">Change own query set</button></div>
+          <div class="row"><button class="btn-sec">Change own query set</button><span class="hint">The button needs rbac:update-role.</span></div>
           <div class="field"><label for="oset">Own query set</label><select id="oset"><option>No own set: the sets of the roles count</option><option selected>helpdesk (acme-corp)</option><option>all (Shipped)</option></select></div>
           <div class="field"><label for="owhy">Justification *</label><input id="owhy" type="text" placeholder="Why this change is needed"></div>
           <div class="msg msg-crit">The query set of the account was changed; read it again</div>

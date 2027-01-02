@@ -48,13 +48,13 @@ func (m *Manager) changeRole(ctx context.Context, roleID, changed string, change
 	return m.changeStored(ctx, "role", roleID, changed, change, m.ReloadRole)
 }
 
-// SetSubjectQuerySet changes the own query set of a subject from previous to next,
-// empty for none, and nothing else. When the subject does not hold previous it
-// returns business.ErrSubjectQuerySetChanged. An error means that nothing was
+// SetSubjectQuerySet changes the own query set of a subject of tenantID from previous
+// to next, empty for none, and nothing else. When the subject does not hold previous or
+// is not in tenantID it returns business.ErrSubjectQuerySetChanged. An error means that nothing was
 // changed, as for SetRoleQuerySet.
-func (m *Manager) SetSubjectQuerySet(ctx context.Context, subjectID, previous, next string) error {
+func (m *Manager) SetSubjectQuerySet(ctx context.Context, subjectID, tenantID, previous, next string) error {
 	return m.changeStored(ctx, "subject", subjectID, "query set", func() error {
-		return m.rbacStore.SetSubjectQuerySet(ctx, subjectID, previous, next)
+		return m.rbacStore.SetSubjectQuerySet(ctx, subjectID, tenantID, previous, next)
 	}, m.ReloadSubject)
 }
 

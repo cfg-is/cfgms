@@ -159,6 +159,18 @@ describe('OwnQuerySet', () => {
     expect(screen.queryByRole('button', { name: 'Change own query set' })).not.toBeInTheDocument()
   })
 
+  it('offers no change with rbac:assign-role alone', async () => {
+    show({ account: ['rbac:list-subject-roles', 'rbac:assign-role'] })
+    await waitFor(() => expect(section()).toHaveTextContent(none))
+    await waitFor(() => expect(reads()).toContain('/api/v1/accounts/sam'))
+    expect(screen.queryByRole('button', { name: 'Change own query set' })).not.toBeInTheDocument()
+  })
+
+  it('offers the change with rbac:update-role', async () => {
+    show({ account: ['rbac:list-subject-roles', 'rbac:update-role'] })
+    expect(await screen.findByRole('button', { name: 'Change own query set' })).toBeInTheDocument()
+  })
+
   it.each([
     [403, 'INSUFFICIENT_PERMISSIONS'],
     [404, ''],

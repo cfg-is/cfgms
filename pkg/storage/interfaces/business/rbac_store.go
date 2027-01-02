@@ -77,9 +77,11 @@ type RBACStore interface {
 	UpdateSubject(ctx context.Context, subject *common.Subject) error
 	DeleteSubject(ctx context.Context, id string) error
 	// SetSubjectQuerySet changes the own query set of a subject from previous to
-	// next and nothing else. next is empty to take the set away. When the stored
-	// set is not previous it writes nothing and returns ErrSubjectQuerySetChanged.
-	SetSubjectQuerySet(ctx context.Context, subjectID, previous, next string) error
+	// next and nothing else. next is empty to take the set away. tenantID is the
+	// tenant that the change was authorized for. When the stored subject is in
+	// another tenant or its set is not previous, it writes nothing and returns
+	// ErrSubjectQuerySetChanged. A subject that does not exist is a not-found error.
+	SetSubjectQuerySet(ctx context.Context, subjectID, tenantID, previous, next string) error
 
 	// Role assignment management
 	StoreRoleAssignment(ctx context.Context, assignment *common.RoleAssignment) error

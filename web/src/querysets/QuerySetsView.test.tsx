@@ -337,11 +337,11 @@ describe('QuerySetsView delete', () => {
   })
 
   it('shows the refusal when roles use the set', async () => {
-    show({ write: () => refused(409, 'QUERY_SET_IN_USE', 'Query set is in use by 2 role(s) in your scope') })
+    show({ write: () => refused(409, 'QUERY_SET_IN_USE', 'Query set is in use by 2 role(s) and 0 account(s) in your scope') })
     await startDelete()
     click('Delete set')
     await tap()
-    expect(await screen.findByRole('alert')).toHaveTextContent('Query set is in use by 2 role(s) in your scope')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Query set is in use by 2 role(s) and 0 account(s) in your scope')
   })
 })
 

@@ -175,12 +175,12 @@ func (s *DatabaseRBACStore) ListSubjects(ctx context.Context, tenantID string, s
 }
 
 // SetSubjectQuerySet implements business.RBACStore.
-func (s *DatabaseRBACStore) SetSubjectQuerySet(ctx context.Context, subjectID, previous, next string) error {
+func (s *DatabaseRBACStore) SetSubjectQuerySet(ctx context.Context, subjectID, tenantID, previous, next string) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	// Validates the caller's tenant access, as DeleteSubject does.
-	if _, err := s.getSubjectLocked(ctx, subjectID); err != nil {
+	// The UPDATE writes a subject of tenantID only, so this validates the caller.
+	if err := s.validateTenantAccess(ctx, tenantID, false); err != nil {
 		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -189,8 +189,8 @@ func (s *DatabaseRBACStore) SetSubjectQuerySet(ctx context.Context, subjectID, p
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx,
-		`UPDATE rbac_subjects SET query_set_id = $2, updated_at = NOW() WHERE id = $1 AND query_set_id = $3`,
-		subjectID, next, previous)
+		`UPDATE rbac_subjects SET query_set_id = $3, updated_at = NOW() WHERE id = $1 AND tenant_id = $2 AND query_set_id = $4`,
+		subjectID, tenantID, next, previous)
 	if err != nil {
 		return fmt.Errorf("failed to change subject: %w", err)
 	}
@@ -199,12 +199,25 @@ func (s *DatabaseRBACStore) SetSubjectQuerySet(ctx context.Context, subjectID, p
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if rows == 0 {
-		return business.ErrSubjectQuerySetChanged
+		return unchangedSubject(ctx, tx, subjectID)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 	return nil
+}
+
+// unchangedSubject says why SetSubjectQuerySet wrote nothing.
+func unchangedSubject(ctx context.Context, tx *sql.Tx, subjectID string) error {
+	var found int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM rbac_subjects WHERE id = $1`, subjectID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("subject not found: %s", subjectID)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get subject: %w", err)
+	}
+	return business.ErrSubjectQuerySetChanged
 }
 
 // UpdateSubject implements RBACStore.UpdateSubject

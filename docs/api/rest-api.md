@@ -2601,7 +2601,8 @@ because a role may name them: these are `read_only` and show only `id`, `tenant_
 returns such a set in the same form; a change or delete of it is `404 QUERY_SET_NOT_FOUND`. A role may name a shipped set, or a custom set of its own
 tenant or of a tenant above it; any other ID is `400 INVALID_QUERY_SET`, with the same text
 as an ID that does not exist. A set that a role or an account uses is not deleted
-(`409 QUERY_SET_IN_USE`); the message says how many of them in the caller's scope use it.
+(`409 QUERY_SET_IN_USE`); the message is `Query set is in use by N role(s) and M account(s)
+in your scope`, and it counts those in the caller's scope.
 Deleting a tenant deletes its sets.
 
 A create that names a tenant that does not exist is `400 INVALID_QUERY_SET`; a caller whose
@@ -2664,18 +2665,23 @@ and nothing is written. When the set was changed by someone else in between, the
 and `--remove` in place of `--query-set` sends `""`. `cfg account show-query-set <username>`
 reads the value.
 
-**Required permission:** `rbac:assign-role`  
+While nodes of the previous version still run, such a node answers from the sets of the
+roles. An own set limits an account only when every node is upgraded. The own set stays
+when the roles of the account are revoked, and counts again when the account gets a role.
+
+**Required permission:** `rbac:update-role`, as for the query set of a role  
 **Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
 request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="rbac:assign-role"` in the challenge.
+`permission="rbac:update-role"` in the challenge.
 
 **`GET /api/v1/rbac/subjects/{id}/query-set`** returns `{"id": "...", "query_set_id": "..."}`,
 empty for none. **Required permission:** `rbac:list-subject-roles`.
 
-An account that moves to another tenant loses its roles and its own set. Deleting an account
-removes both.
+An account that moves to another tenant loses its roles and its own set. The audit event
+`account.roles_removed` names the removed roles (`role_ids`) and the removed own set
+(`removed_query_set`), also when the account had no role. Deleting an account removes both.
 
 #### Query limit
 
@@ -6892,7 +6898,7 @@ administrator and admin bundles) gets its subject at the next controller start, 
 subject route first addresses it. A new account holds no role. The subject's
 tenant follows the account's tenant; a root-scope account's subject is in the
 deployment's root tenant. A reset that moves an account to another tenant removes all its
-role assignments, recorded as `account.roles_removed`. Deleting an account removes its
+role assignments and its own query set, recorded as `account.roles_removed`. Deleting an account removes its
 subject and assignments. A reset that keeps the account's tenant goes on when the subject
 cannot be stored: the account event then carries `rbac_subject_store_failed`. A new account
 and a tenant move fail with `500` instead. On a tenant move the roles are removed before the

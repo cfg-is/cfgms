@@ -397,15 +397,15 @@ func (s *SQLiteRBACStore) UpdateSubject(ctx context.Context, subj *common.Subjec
 }
 
 // SetSubjectQuerySet implements business.RBACStore.
-func (s *SQLiteRBACStore) SetSubjectQuerySet(ctx context.Context, subjectID, previous, next string) error {
+func (s *SQLiteRBACStore) SetSubjectQuerySet(ctx context.Context, subjectID, tenantID, previous, next string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return wrapErr(err, "begin subject change tx")
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx,
-		`UPDATE rbac_subjects SET query_set_id = ?, updated_at = ? WHERE id = ? AND query_set_id = ?`,
-		next, time.Now().UTC().UnixNano(), subjectID, previous)
+		`UPDATE rbac_subjects SET query_set_id = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND query_set_id = ?`,
+		next, time.Now().UTC().UnixNano(), subjectID, tenantID, previous)
 	if err != nil {
 		return wrapErr(err, "change subject")
 	}

@@ -202,8 +202,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PUT /api/v1/rbac/subjects/{id}/query-set` sets or removes it, and `GET` on the same path reads
   it. The own set decides alone what the account may ask, in place of the sets of its roles, in
   the tenants that a role of the account reaches. The query limit still comes from the roles. A
-  change takes `rbac:assign-role` with a passkey tap and a justification, is made by a person, and
-  is recorded as `subject.query_set_change`. A query set that an account uses is not deleted.
+  change takes `rbac:update-role` with a passkey tap and a justification, is made by a person, and
+  is recorded as `subject.query_set_change`. A query set that an account uses is not deleted; the
+  refusal names the number of roles and of accounts that use it. While nodes of the previous
+  version still run, such a node answers from the sets of the roles, so an own set limits an
+  account only when every node is upgraded. The own set stays when the roles are revoked, and
+  counts again when the account gets a role.
   `cfg account set-query-set` sets or removes the own set, `cfg account show-query-set` shows it,
   and `cfg role assigned` names it. The web console shows and changes it in the expanded row of
   an account.

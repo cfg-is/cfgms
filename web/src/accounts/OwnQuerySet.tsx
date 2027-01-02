@@ -190,7 +190,7 @@ function OwnSet({
         )}
       </span>
       <div className="wf-form-actions" style={{ paddingTop: 4 }}>
-        {permissions.may('rbac:assign-role') && (
+        {permissions.may('rbac:update-role') && (
           <button
             ref={button}
             type="button"

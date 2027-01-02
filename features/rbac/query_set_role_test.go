@@ -258,13 +258,13 @@ func TestSubjectWritesKeepTheQuerySet(t *testing.T) {
 	require.NoError(t, manager.UpdateSubject(ctx, subject("Desk two", "all")))
 	assert.Empty(t, setOf(), "an update gives no set")
 
-	require.NoError(t, manager.SetSubjectQuerySet(ctx, "desk-user", "", "agent-default"))
+	require.NoError(t, manager.SetSubjectQuerySet(ctx, "desk-user", "tenant-a", "", "agent-default"))
 	assert.Equal(t, "agent-default", setOf())
-	assert.ErrorIs(t, manager.SetSubjectQuerySet(ctx, "desk-user", "", "all"), business.ErrSubjectQuerySetChanged)
+	assert.ErrorIs(t, manager.SetSubjectQuerySet(ctx, "desk-user", "tenant-a", "", "all"), business.ErrSubjectQuerySetChanged)
 	for _, named := range []string{"", "all"} {
 		require.NoError(t, manager.UpdateSubject(ctx, subject("Desk three", named)))
 		assert.Equal(t, "agent-default", setOf(), "an update naming %q keeps the set", named)
 	}
-	require.NoError(t, manager.SetSubjectQuerySet(ctx, "desk-user", "agent-default", ""))
+	require.NoError(t, manager.SetSubjectQuerySet(ctx, "desk-user", "tenant-a", "agent-default", ""))
 	assert.Empty(t, setOf())
 }
