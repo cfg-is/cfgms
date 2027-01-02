@@ -1517,11 +1517,7 @@ those that a query may name on at least one of these platforms.
 #### POST /api/v1/query
 
 **Required permission:** `osquery:execute`  
-**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
-request
-
-**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="osquery:execute"` in the challenge.
+**Assurance:** Strong session. No presence tap.
 
 ```json
 {"kind": "os", "filters": [{"column": "name", "op": "contains", "value": "server"}], "selector": "all"}
@@ -1647,11 +1643,7 @@ offline. For `custom_properties` it is the time the tags were last changed. `las
 #### POST /api/v1/query/raw
 
 **Required permission:** `osquery:execute`  
-**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
-request
-
-**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="osquery:execute"` in the challenge.
+**Assurance:** Strong session. No presence tap.
 
 ```json
 {"sql": "SELECT name, version FROM os_version", "selector": "all"}
