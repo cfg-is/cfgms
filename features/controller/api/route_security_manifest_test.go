@@ -64,6 +64,10 @@ var publicRouteSecurityPolicies = map[string]routeSecurityPolicy{
 	// certificate names it (handleStewardRemovalReport), never a field of the body.
 	"POST /api/v1/public/steward-removal-report": publicWritePolicy(
 		"steward mTLS certificate resolved to a registered device", "steward.removal_finished"),
+	// Authenticated by the caller's own mTLS certificate resolved to a registered device,
+	// like the revocation manifest above. See handleStewardConnectionReport.
+	"POST /api/v1/public/steward-connection-report": publicWritePolicy(
+		"steward mTLS certificate resolved to a registered device", "warning log on a new failure code"),
 	// The webhook handler enforces the signature for every matched binding and
 	// fails closed: a binding without a webhook secret is rejected with 401 rather
 	// than synced unauthenticated (pkg/gitsync/webhook.go).

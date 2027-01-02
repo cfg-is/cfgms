@@ -163,31 +163,36 @@ func (w *WindowsSoftwareCollector) CollectProcesses(ctx context.Context, attribu
 
 // ---------- OS info helpers ----------
 
+// CollectOSVersion reads the Windows version from the registry.
+func (w *WindowsSoftwareCollector) CollectOSVersion(_ context.Context, attributes map[string]string) error {
+	key, err := openCurrentVersionKey()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = key.Close() }()
+	return readWindowsVersion(key, attributes)
+}
+
+func openCurrentVersionKey() (registry.Key, error) {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE,
+		`SOFTWARE\Microsoft\Windows NT\CurrentVersion`, registry.QUERY_VALUE)
+	if err != nil {
+		return 0, fmt.Errorf("open the Windows version key: %w", err)
+	}
+	return key, nil
+}
+
 // collectOSVersion reads Windows version information directly from the registry.
 // Replaces wmic os and PowerShell Get-CimInstance calls.
 func (w *WindowsSoftwareCollector) collectOSVersion(attributes map[string]string) {
-	key, err := registry.OpenKey(registry.LOCAL_MACHINE,
-		`SOFTWARE\Microsoft\Windows NT\CurrentVersion`, registry.QUERY_VALUE)
+	key, err := openCurrentVersionKey()
 	if err != nil {
 		return
 	}
 	defer func() { _ = key.Close() }()
 
-	if product, _, err := key.GetStringValue("ProductName"); err == nil {
-		attributes["windows_caption"] = product
-	}
-
-	if build, _, err := key.GetStringValue("CurrentBuildNumber"); err == nil {
-		attributes["windows_build_number"] = build
-	}
-
-	// Full version string (e.g., "10.0.19045")
-	major, _, majorErr := key.GetIntegerValue("CurrentMajorVersionNumber")
-	minor, _, minorErr := key.GetIntegerValue("CurrentMinorVersionNumber")
-	buildStr, _, buildErr := key.GetStringValue("CurrentBuildNumber")
-	if majorErr == nil && minorErr == nil && buildErr == nil {
-		attributes["windows_version"] = fmt.Sprintf("%d.%d.%s", major, minor, buildStr)
-	}
+	// A value that is missing is left out here; CollectOSVersion reports it.
+	_ = readWindowsVersion(key, attributes)
 
 	// Service pack (empty on Windows 10+)
 	if csd, _, err := key.GetStringValue("CSDVersion"); err == nil && csd != "" {

@@ -53,6 +53,7 @@ func (s *cancelAtFirstSave) statuses() []string {
 // A run cancelled while it is pending is cancelled from then on: neither the run nor its
 // stored record is running again, and no step runs.
 func TestCancel_APendingRunStaysCancelled(t *testing.T) {
+	t.Parallel()
 	store := &cancelAtFirstSave{WorkflowExecutionStore: openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))}
 	e := newExecutionStoreEngine(t, store)
 	cancelled := make(chan error, 1)
@@ -154,6 +155,7 @@ func TestCancel_ARunClaimedElsewhereDuringTheCancelIsNotCancelled(t *testing.T) 
 // A run that another node took on during such a cancel goes on there past its next gate: this
 // node stores nothing of its own copy.
 func TestCancel_ARunClaimedElsewhereReachesItsNextGate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newApprovalHarness(t)
 	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
@@ -207,6 +209,7 @@ func TestCancel_ALapsedClaimOfAnotherNodeDoesNotStopTheCancel(t *testing.T) {
 // A run whose steps another node ran to their end is not cancelled on the node whose claim had
 // lapsed, however long ago that was. The stored end stays.
 func TestCancel_ARunFinishedByAnotherNodeKeepsItsEnd(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newApprovalHarness(t)
 	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
@@ -264,9 +267,11 @@ func TestCancel_AtAGateSettlesTheGrantBinding(t *testing.T) {
 }
 
 // overBeforeMark is a real approval store that reads the stored run before each MarkResumed.
+// The cancel and the end of the resumed steps can both call it at the same time.
 type overBeforeMark struct {
 	business.ApprovalStore
 	engine *Engine
+	mu     sync.Mutex
 	over   []bool
 }
 
@@ -279,13 +284,16 @@ func (s *overBeforeMark) MarkResumed(ctx context.Context, tenantID, approvalID s
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
 	s.over = append(s.over, stored.over)
+	s.mu.Unlock()
 	return s.ApprovalStore.MarkResumed(ctx, tenantID, approvalID, now)
 }
 
 // The stored run says that it is over before its approval is closed, so a node that stops in
 // between leaves nothing that another node would continue.
 func TestCancel_StoresTheRunBeforeItClosesTheClaim(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newApprovalHarness(t)
 	store := &overBeforeMark{ApprovalStore: h.store}
@@ -381,6 +389,7 @@ func assertApprovalClosed(t *testing.T, h *approvalHarness, executionID, step st
 // A run cancelled while it waits for an approval does not continue: not on the node that
 // held it, not on another node, and not on one that starts later.
 func TestCancel_AWaitingRunIsContinuedByNoNode(t *testing.T) {
+	t.Parallel()
 	h := newApprovalHarness(t)
 	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	first, other := h.engine(WithExecutionStore(runs)), h.engine(WithExecutionStore(runs))
@@ -468,6 +477,7 @@ func (s *failOnce) Get(ctx context.Context, tenantID, executionID string) (*busi
 // One failed store call while the approval of a cancelled run is refused does not start the
 // run: nothing is claimed, and the next recovery refuses it again.
 func TestResume_AFailedStoreCallDoesNotStartACancelledRun(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, fails := range map[string]failOnce{"mark": {mark: true}, "read": {get: true}} {
 		t.Run(name, func(t *testing.T) {
@@ -503,6 +513,7 @@ func TestResume_AFailedStoreCallDoesNotStartACancelledRun(t *testing.T) {
 
 // Reads do not wait for a cancel that waits for the approval store.
 func TestGetExecution_DoesNotWaitForACancel(t *testing.T) {
+	t.Parallel()
 	h := newApprovalHarness(t)
 	e := h.engine(WithExecutionStore(openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))))
 	run, _ := h.runToGate(e, gatedWorkflow(time.Millisecond), nil)
@@ -519,7 +530,7 @@ func TestGetExecution_DoesNotWaitForACancel(t *testing.T) {
 	select {
 	case err := <-read:
 		require.NoError(t, err)
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("the read waited for the cancel")
 	}
 }
@@ -563,6 +574,7 @@ func TestResume_ARunCutShortByAShutdownIsFinishedByAnotherNode(t *testing.T) {
 // the run resumes nothing, also a rejection of a gate that continues on failure. The run
 // stays cancelled when the approval expires.
 func TestResume_ARunCancelledByAnEarlierReleaseStaysCancelled(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, decision := range []string{business.ApprovalStatusApproved, business.ApprovalStatusRejected, business.ApprovalStatusExpired} {
 		t.Run(decision, func(t *testing.T) {
@@ -599,6 +611,7 @@ func TestResume_ARunCancelledByAnEarlierReleaseStaysCancelled(t *testing.T) {
 // One failed read of the stored run while its approval expires does not turn a cancelled run
 // into a failed one. A run that still waits is failed by the same expiry.
 func TestRecover_AnExpiredApprovalKeepsACancelledRun(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
 		readFails bool
@@ -639,6 +652,7 @@ func TestRecover_AnExpiredApprovalKeepsACancelledRun(t *testing.T) {
 // A run that a shutdown cut short after its approval, and whose checkpoint is lost, is failed
 // with the reason: nobody cancelled it, and no node can finish it.
 func TestRecover_ACutShortRunWithoutItsCheckpointIsFailed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newApprovalHarness(t)
 	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
@@ -660,6 +674,7 @@ func TestRecover_ACutShortRunWithoutItsCheckpointIsFailed(t *testing.T) {
 // The automation run of a grant ends with the approval of a run that an earlier release
 // cancelled, whether the approval is decided or expires.
 func TestResume_ARunCancelledEarlierEndsItsGrantBinding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, expires := range []bool{false, true} {
 		t.Run(fmt.Sprintf("expires=%t", expires), func(t *testing.T) {
@@ -725,6 +740,7 @@ func TestCancel_ARunContinuedOnAnotherNodeIsNotCancelledHere(t *testing.T) {
 // side is TestApproval_KilledResumeIsReclaimedAndCompletesOnce: a run that only a stop of its
 // node ended is finished by another node.
 func TestCancel_AnApprovedRunIsNotFinishedByAnotherNode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newApprovalHarness(t)
 	first := h.engine()
@@ -772,6 +788,7 @@ func (s *tailStore) MarkResumed(ctx context.Context, tenantID, approvalID string
 // store that outlasts the end of the run and the lease of its claim. Nobody has to cancel it
 // again: the recovery of the node ends the claim when the store works.
 func TestRecover_AnOutageAtTheEndOfAResumedRunDoesNotRepeatIt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, end := range []ExecutionStatus{StatusCancelled, StatusCompleted} {
 		t.Run(string(end), func(t *testing.T) {
@@ -823,6 +840,7 @@ func TestRecover_AnOutageAtTheEndOfAResumedRunDoesNotRepeatIt(t *testing.T) {
 // A cancel whose approval could not be closed holds after a restart: the stored run says that a
 // cancel ended it. The node that starts later closes the approval and runs no step.
 func TestResume_ACancelledRunWithAnOpenClaimIsNotResumedAfterARestart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newApprovalHarness(t)
 	store := &tailStore{ApprovalStore: h.store}
@@ -855,6 +873,7 @@ func TestResume_ACancelledRunWithAnOpenClaimIsNotResumedAfterARestart(t *testing
 // A resumed run that completed, or failed, while its approval could not be marked is not run
 // again after a restart: the stored run says that it is over.
 func TestResume_AnEndedRunWithAnOpenClaimIsNotRepeatedAfterARestart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for decision, want := range map[string]ExecutionStatus{
 		business.ApprovalStatusApproved: StatusCompleted,
@@ -959,6 +978,7 @@ func TestRecover_ALapsedClaimLeavesARunAtALaterGateAlone(t *testing.T) {
 // A run that ended at its second gate, by a cancel, a rejection or an expiry, is not continued
 // from the open claim of its first gate after a restart.
 func TestRecover_ALapsedClaimDoesNotReopenARunThatEndedAtALaterGate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, want := range map[string]ExecutionStatus{"cancelled": StatusCancelled, "rejected": StatusFailed, "expired": StatusFailed} {
 		t.Run(name, func(t *testing.T) {
@@ -974,7 +994,7 @@ func TestRecover_ALapsedClaimDoesNotReopenARunThatEndedAtALaterGate(t *testing.T
 			case "cancelled":
 				require.ErrorContains(t, node.CancelExecution(first.ExecutionID), "the run still waits")
 				require.Equal(t, StatusAwaitingApproval, execStatus(node, first.ExecutionID))
-				node.approvalStore = h.store
+				node.approvalStore, node.claimEndWindow = h.store, approvalStoreTimeout
 				require.NoError(t, node.CancelExecution(first.ExecutionID))
 				assertApprovalClosed(t, h, first.ExecutionID, "s3")
 				assertOpenClaims(t, h, 0)
@@ -1012,6 +1032,7 @@ func (s *secretsDown) GetSecret(ctx context.Context, key string) (*secretsif.Sec
 // One failed read of the checkpoint by a node that takes over the lapsed claim of the first
 // gate does not fail a run that waits at its second gate.
 func TestRecover_AFailedCheckpointReadLeavesARunAtALaterGateAlone(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newApprovalHarness(t)
 	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
@@ -1032,6 +1053,7 @@ func TestRecover_AFailedCheckpointReadLeavesARunAtALaterGateAlone(t *testing.T) 
 // The node a run first waited on fails it when its second approval expires. The steps that
 // another node ran in between stay in the history.
 func TestRecover_AnExpiryKeepsTheStepsAnotherNodeRan(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newApprovalHarness(t)
 	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
@@ -1109,6 +1131,7 @@ func (s createLost) CreateApproval(ctx context.Context, rec *business.WorkflowAp
 // The approval of a run that failed while it stored its gate can be there all the same. A
 // decision on it resumes nothing, also after a restart.
 func TestResume_TheApprovalOfARunThatFailedAtItsGateStartsNothing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newApprovalHarness(t)
 	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
@@ -1146,6 +1169,7 @@ func (s *decideDownStore) DecideApproval(ctx context.Context, tenantID, approval
 // The approval stays in the list then, and neither a decision on it nor its expiry changes the
 // run, on this node and after a restart.
 func TestCancel_AnApprovalLeftOpenByACancelStartsNothing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, end := range []string{business.ApprovalStatusApproved, business.ApprovalStatusExpired} {
 		for _, restart := range []bool{false, true} {
@@ -1206,6 +1230,7 @@ func (s *saveDownStore) Save(ctx context.Context, rec *business.WorkflowExecutio
 // A cancel whose run could not be stored holds after a restart: at the gate its approval is
 // closed, and after the approval its claim has ended.
 func TestCancel_ARunThatCouldNotBeStoredIsNotResumed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, resumed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("resumed=%t", resumed), func(t *testing.T) {
@@ -1251,6 +1276,7 @@ func (s *claimDownStore) ClaimResume(ctx context.Context, tenantID, approvalID, 
 
 // A decision whose claim, or whose read of the run before it, fails is not lost: the next recovery resumes the run.
 func TestResume_AFailedClaimIsMadeByTheNextRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, fails := range []string{"claim", "read"} {
 		t.Run(fails, func(t *testing.T) {
@@ -1287,6 +1313,7 @@ func TestCancel_AFailureAtASecondGateSaysThatTheRunWaits(t *testing.T) {
 // The steps after the first gate are over when the run waits at the second one. An outage of
 // the approval store at that moment does not run them again, also not after the run ended.
 func TestRecover_AnOutageAtASecondGateDoesNotRepeatTheStepsBeforeIt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newApprovalHarness(t)
 	store := &tailStore{ApprovalStore: h.store}
@@ -1349,6 +1376,7 @@ func heldExecution(e *Engine, id string) *WorkflowExecution {
 // A run that waits here is answered from this node's copy while its approval is pending, also
 // when the store missed the last state of the run.
 func TestGetExecution_AWaitingRunIsAnsweredFromItsNode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newApprovalHarness(t)
 	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))

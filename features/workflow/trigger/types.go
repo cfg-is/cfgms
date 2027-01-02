@@ -163,12 +163,12 @@ type Trigger struct {
 	ScheduledAt time.Time `json:"scheduled_at,omitzero" yaml:"-"`
 
 	// Attention lists what an admin must look at (owner_unknown, not_pinned, stopped,
-	// cannot_run). It is computed on returned copies and never persisted.
+	// schedule_off, cannot_run). It is computed on returned copies and never persisted.
 	Attention []string `json:"attention,omitempty" yaml:"-"`
 
 	// StatusReason says why this node could not set the trigger up to fire (status error,
-	// found when the trigger is loaded), or that error_handling stopped its schedule. Never
-	// persisted.
+	// found when the trigger is loaded), that error_handling stopped its schedule, or, in the
+	// list and get, why a fire finds no version to run. Never persisted.
 	StatusReason string `json:"status_reason,omitempty" yaml:"-"`
 
 	// LastFire is the outcome of the trigger's last fire (fire.go). Server-set only.
@@ -218,7 +218,7 @@ type ScheduleConfig struct {
 	// CurrentRuns tracks the number of executions so far
 	CurrentRuns int `json:"current_runs,omitempty" yaml:"current_runs,omitempty"`
 
-	// Enabled allows temporarily disabling the schedule
+	// Enabled false turns the schedule off while the trigger stays active (scheduleOff)
 	Enabled bool `json:"enabled" yaml:"enabled"`
 
 	// Jitter adds randomness to execution time (in seconds)
@@ -747,7 +747,8 @@ type TriggerFilter struct {
 	// CreatedBefore filters by creation date
 	CreatedBefore *time.Time `json:"created_before,omitempty"`
 
-	// Attention filters by attention marker: owner_unknown, not_pinned, stopped, cannot_run or any.
+	// Attention filters by attention marker: owner_unknown, not_pinned, stopped, schedule_off,
+	// cannot_run or any (AttentionAny).
 	Attention string `json:"attention,omitempty"`
 
 	// Limit limits the number of results

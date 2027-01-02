@@ -46,13 +46,15 @@ func show(word string) string {
 //     allowedTables. A risky table and a closed one are refused in every case.
 //   - Columns that steer what a table reads (NoName in the review) are not named,
 //     as a column, an alias or a string, and get no other name.
+//   - Columns that hold a number but are text for osquery (Number) stand
+//     only at the places that check_numbers.go lists.
 //   - Columns that no query may read (NoRead) are not named either, and a query over
 //     their table has no *.
 //   - SQLite compiles the query against empty tables with the real columns, and
 //     the program opens at most four of these tables and nothing else.
 //
 // Every refusal wraps ErrQueryRefused and holds no text of the query except
-// single words.
+// single words. A check that could not be made is ErrCheckFailed and no refusal.
 func CheckQuery(platform string, allowedTables []string, query string) (*CheckedQuery, error) {
 	tokens, err := readQuery(query)
 	if err != nil {
@@ -74,6 +76,9 @@ func CheckQuery(platform string, allowedTables []string, query string) (*Checked
 		return nil, refuse("the query is longer than %d bytes with one space between its parts", maxQuerySize)
 	}
 	opened, err := compileQuery(context.Background(), platform, text, tables)
+	if errors.Is(err, ErrCheckFailed) {
+		return nil, ErrCheckFailed // without what SQLite says
+	}
 	if errors.Is(err, ErrQueryRefused) {
 		return nil, err
 	}
@@ -82,7 +87,7 @@ func CheckQuery(platform string, allowedTables []string, query string) (*Checked
 	}
 	names := slices.Concat(opened, slices.Collect(maps.Keys(tables)))
 	slices.Sort(names)
-	return &CheckedQuery{sql: text, tables: slices.Compact(names)}, nil
+	return &CheckedQuery{platform: platform, sql: text, tables: slices.Compact(names)}, nil
 }
 
 // readQuery checks the size and the encoding, splits the query into tokens and
@@ -146,10 +151,11 @@ type tableNames struct {
 	banned map[string]bool // columns that may not be named
 	noName bool            // a table has a NoName column
 	noRead string          // a table with a NoRead column, or empty
+	number map[string]bool // Number columns, see check_numbers.go
 }
 
 func namesOf(tables map[string]schemaTable, platform string) tableNames {
-	names := tableNames{known: map[string]bool{}, banned: maps.Clone(bannedColumns)}
+	names := tableNames{known: map[string]bool{}, banned: maps.Clone(bannedColumns), number: map[string]bool{}}
 	for name, table := range tables {
 		review, _ := reviewFor(platform, name)
 		names.known[name] = true
@@ -159,6 +165,9 @@ func namesOf(tables map[string]schemaTable, platform string) tableNames {
 		for _, column := range withAliases(table, slices.Concat(review.NoName, review.NoRead)) {
 			names.banned[column] = true
 			names.noName = true
+		}
+		for _, column := range withAliases(table, review.Number) {
+			names.number[column] = true
 		}
 		if len(review.NoRead) > 0 {
 			names.noRead = name
@@ -173,6 +182,9 @@ func checkRules(tokens []token, shape shape, names tableNames) error {
 		return err
 	}
 	if err := checkBanned(tokens, names.banned); err != nil {
+		return err
+	}
+	if err := checkNumberColumns(tokens, shape, names); err != nil {
 		return err
 	}
 	if names.noRead != "" && shape.star {

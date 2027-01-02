@@ -119,9 +119,6 @@ type Input struct {
 	// MacHomes are the folders a macOS steward may have used as its home.
 	MacHomes            []string
 	ControllerInstalled bool
-	// RemovalJob adds what a removal job may have left
-	// (features/steward/removaljob). The job's own removal does not set it.
-	RemovalJob bool
 }
 
 // Footprint is everything that can be on the device.
@@ -176,9 +173,6 @@ func Compute(in Input) Footprint {
 		b.windows()
 	default:
 		return Footprint{}
-	}
-	if in.RemovalJob {
-		b.removalJob()
 	}
 	b.thing(ThingDeviceKeys, "device keys", StageIdentity)
 	return b.f
@@ -289,32 +283,6 @@ func (b *builder) launcherRoot(base, root string) {
 		b.add(KindFile, StageProgram, base, path.Join(root, name))
 	}
 	b.add(KindEmptyDir, StageProgram, base, root)
-}
-
-// The names of the removal job, which features/steward/removaljob registers; a
-// test there holds the two equal. Its scheduled task has no path here: it goes
-// with removaljob.Starter.Withdraw.
-const (
-	removalJobFolder  = "cfgms-removal"
-	removalJobProgram = "CFGMS-Removal"
-	removalJobUnit    = "cfgms-agent-removal.service"
-	removalJobPlist   = "com.cfgms.agent-removal.plist"
-	removalJobTemps   = `^\.cfgms-agent-removal-`
-)
-
-// removalJob adds the folder, the registration and the temp files of the job.
-func (b *builder) removalJob() {
-	switch b.in.GOOS {
-	case "windows":
-		b.add(KindTree, StageProgram, b.in.ProgramFiles, removalJobProgram)
-		return
-	case "linux":
-		b.units("/etc", "systemd/system",
-			[]string{removalJobUnit, "multi-user.target.wants/" + removalJobUnit}, removalJobTemps)
-	case "darwin":
-		b.units("/Library/LaunchDaemons", ".", []string{removalJobPlist}, removalJobTemps)
-	}
-	b.add(KindTree, StageProgram, "/opt", removalJobFolder)
 }
 
 // Inside reports whether the Windows path exe lies under dir.

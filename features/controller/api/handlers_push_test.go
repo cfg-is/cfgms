@@ -22,7 +22,6 @@ import (
 	common "github.com/cfgis/cfgms/api/proto/common"
 	ctrlproto "github.com/cfgis/cfgms/api/proto/controller"
 	"github.com/cfgis/cfgms/features/controller/commands"
-	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/push"
 	"github.com/cfgis/cfgms/features/controller/service"
@@ -75,9 +74,7 @@ func newPushRequest(t *testing.T, payload interface{}) *http.Request {
 // can call Flush and then query the audit store for emitted events.
 func setupPushServer(t *testing.T) (*Server, *audit.Manager) {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 	logger := logging.NewNoopLogger()
 
@@ -546,9 +543,7 @@ func TestHandleConfigPush_ConfigStoreWriterFailureDoesNotBlock(t *testing.T) {
 // begins. No commandPublisher is wired so the goroutine never runs and the record
 // stays in_progress — confirming durable capture regardless of delivery state.
 func TestHandleConfigPush_PersistenceRecord(t *testing.T) {
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 	logger := logging.NewNoopLogger()
 
@@ -691,9 +686,7 @@ func (s *syncedPushStore) waitForStatusUpdate(t *testing.T) {
 // the terminal push status use waitForStatusUpdate to synchronize with the goroutine.
 func makePushServerWithStore(t *testing.T, cp controlplaneInterfaces.ControlPlaneProvider) (*Server, *syncedPushStore) {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 	logger := logging.NewNoopLogger()
 
@@ -875,9 +868,7 @@ func makePushServerWithCommandStore(t *testing.T, cp controlplaneInterfaces.Cont
 // finished server is a data race.
 func makeLoggedPushServerWithCommandStore(t *testing.T, cp controlplaneInterfaces.ControlPlaneProvider, logger logging.Logger) (*Server, business.CommandStore) {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 
 	storageManager := pkgtesting.SetupTestStorage(t)

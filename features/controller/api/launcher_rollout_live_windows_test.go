@@ -20,7 +20,7 @@ import (
 // The Service Control Manager part of TestLiveStewardLauncherRollout. The paths
 // are the ones cmd/steward/service (manager_windows.go) and the steward's data
 // directory use; the data directory is under the machine's real %ProgramData%
-// (the env the test started with), not the one startFlowController moves.
+// (the env of the test process at its start), not a test's temporary one.
 
 const (
 	livePrivilege       = "an elevated Administrator"
@@ -112,13 +112,12 @@ func liveScanRoots(env []string) []string {
 }
 
 // liveLeftovers names what a full removal left that is not a path: the event
-// log source, the scheduled task folder, the removal task and the service's registry key.
+// log source, the scheduled task folder and the service's registry key.
 func liveLeftovers() []string {
 	var left []string
 	for _, key := range []string{
 		`SYSTEM\CurrentControlSet\Services\EventLog\Application\cfgms-steward`,
 		`SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\CFGMS`,
-		`SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\` + liveRemovalTask,
 		`SYSTEM\CurrentControlSet\Services\` + liveStewardService,
 	} {
 		k, err := registry.OpenKey(registry.LOCAL_MACHINE, key, registry.QUERY_VALUE)
@@ -131,17 +130,4 @@ func liveLeftovers() []string {
 		}
 	}
 	return left
-}
-
-// liveRemovalFolder is the folder of the detached removal job. Windows cannot delete the
-// program that the job runs from, so a remote removal leaves it until the next restart.
-const (
-	liveRemovalFolder    = `C:\Program Files\CFGMS-Removal`
-	liveRemovalRemainder = liveRemovalFolder
-	liveRemovalTask      = "CFGMS-AgentRemoval"
-)
-
-// liveRemovalJobDiagnostics is Task Scheduler's view of the removal job.
-func liveRemovalJobDiagnostics() [][2]string {
-	return [][2]string{{"removal task", liveCommandOutput("schtasks", "/Query", "/TN", `\`+liveRemovalTask, "/V", "/FO", "LIST")}}
 }

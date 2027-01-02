@@ -189,16 +189,21 @@ func effectiveKeyAlgorithm(stored string) string {
 	return stored
 }
 
-// healthReasonsFromRecord converts a durable record's reason set to its API
-// form, re-applying the per-field caps so an over-long value can never leave
-// the controller even if it reached the store by another path. Returns nil for
-// an empty set.
+// healthReasonsFromRecord converts the reasons a durable record shows
+// (StewardRecord.ShownHealthReasons) to their API form. Returns nil for an empty set.
 func healthReasonsFromRecord(rec *business.StewardRecord) []HealthReasonInfo {
-	if rec == nil || len(rec.HealthReasons) == 0 {
+	return healthReasonInfos(rec.ShownHealthReasons())
+}
+
+// healthReasonInfos converts stored reasons to their API form, re-applying the per-field
+// caps so an over-long value can never leave the controller even if it reached the store
+// by another path. Returns nil for an empty set.
+func healthReasonInfos(records []business.HealthReasonRecord) []HealthReasonInfo {
+	if len(records) == 0 {
 		return nil
 	}
-	in := make([]controlplaneTypes.HealthReason, len(rec.HealthReasons))
-	for i, r := range rec.HealthReasons {
+	in := make([]controlplaneTypes.HealthReason, len(records))
+	for i, r := range records {
 		in[i] = controlplaneTypes.HealthReason{Component: r.Component, Code: r.Code, Message: r.Message}
 	}
 	capped := controlplaneTypes.TruncateHealthReasons(in)
@@ -213,11 +218,24 @@ func healthReasonsFromRecord(rec *business.StewardRecord) []HealthReasonInfo {
 const connectionUnknownMessage = "The steward has not reported why its control connection is not open."
 
 // setNeverConnected marks a view whose status is "registered" and whose durable record
-// rec has had no connection: it sets NeverConnected, clears ConnectedAt and makes connection.unknown the one
-// health reason of the control connection. Any other view is left unchanged. It must run
-// after the view has its final status and the record's health reasons.
+// rec has had no connection: it sets NeverConnected, clears ConnectedAt and makes one health
+// reason that of the control connection: the reported connection failure, with its time as
+// LastAttemptAt, or connection.unknown when none was reported. A view in another status
+// does not show a reported failure. It must run after the view has its final status and the
+// record's health reasons.
 func setNeverConnected(info *StewardInfo, rec *business.StewardRecord) {
-	if !rec.NeverConnected() || info.Status != string(business.StewardStatusRegistered) {
+	if !rec.NeverConnected() {
+		return
+	}
+	failure, reported := rec.ConnectionFailure()
+	neverConnected := info.Status == string(business.StewardStatusRegistered)
+	if !neverConnected && !reported {
+		return
+	}
+	info.HealthReasons = slices.DeleteFunc(info.HealthReasons, func(r HealthReasonInfo) bool {
+		return r.Component == controlplaneTypes.ComponentControlConnection
+	})
+	if !neverConnected {
 		return
 	}
 	info.ConnectedAt = time.Time{}
@@ -225,13 +243,16 @@ func setNeverConnected(info *StewardInfo, rec *business.StewardRecord) {
 		RegisteredAt:   rec.RegisteredAt,
 		WaitingSeconds: max(int64(time.Since(rec.RegisteredAt)/time.Second), 0),
 	}
-	info.HealthReasons = append(slices.DeleteFunc(info.HealthReasons, func(r HealthReasonInfo) bool {
-		return r.Component == controlplaneTypes.ComponentControlConnection
-	}), HealthReasonInfo{
-		Component: controlplaneTypes.ComponentControlConnection,
-		Code:      controlplaneTypes.ReasonCodeConnectionUnknown,
-		Message:   connectionUnknownMessage,
-	})
+	if !reported {
+		info.HealthReasons = append(info.HealthReasons, HealthReasonInfo{
+			Component: controlplaneTypes.ComponentControlConnection,
+			Code:      controlplaneTypes.ReasonCodeConnectionUnknown,
+			Message:   connectionUnknownMessage,
+		})
+		return
+	}
+	info.NeverConnected.LastAttemptAt = &failure.At
+	info.HealthReasons = append(info.HealthReasons, healthReasonInfos([]business.HealthReasonRecord{failure})...)
 }
 
 // attachRecordFacts fills HealthReasons, Removal and NeverConnected on each

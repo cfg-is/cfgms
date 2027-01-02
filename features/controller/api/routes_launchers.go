@@ -377,7 +377,8 @@ func (s *Server) validateLauncherRolloutVersion(w http.ResponseWriter, version s
 // of every steward-keyed handler. A tenant outside the caller's subtree is 403
 // CROSS_TENANT, as for a rollout start's tenant_id. A root caller subject to the ADR-025
 // boundary gets the crossing challenge for a tenant below root with no active crossing.
-// write selects the write decision; a read uses the shared read decision.
+// write selects the write decision; a read uses the shared read decision. A write to a
+// steward whose recorded tenant cannot be read is 500 INTERNAL_ERROR.
 func (s *Server) resolveLauncherRolloutTarget(w http.ResponseWriter, r *http.Request, stewardID, tenantID, route string, write bool) (launcherRolloutTarget, bool) {
 	var target launcherRolloutTarget
 	if (stewardID == "") == (tenantID == "") {
@@ -393,7 +394,7 @@ func (s *Server) resolveLauncherRolloutTarget(w http.ResponseWriter, r *http.Req
 		var stewardTenant string
 		var ok bool
 		if write {
-			stewardTenant, ok = s.authorizeStewardScopeTenant(w, r, stewardID, route)
+			stewardTenant, ok = s.authorizeStewardOfRecordedTenant(w, r, stewardID, route)
 		} else {
 			stewardTenant, ok = s.authorizeStewardReadTenant(w, r, stewardID, route)
 		}
@@ -448,10 +449,11 @@ func (s *Server) authorizeLauncherRolloutTenant(w http.ResponseWriter, r *http.R
 // launcherReachFilter is the fleet filter selecting the stewards a declaration on
 // target reaches: the one steward of a steward-level target, else every steward whose
 // tenant is the target tenant or a descendant. A failed subtree walk is returned as an
-// error, never narrowed to the target tenant.
+// error, never narrowed to the target tenant. The approval of a steward-level target depends
+// on the tenant of the steward, so the filter asks for the recorded one.
 func (s *Server) launcherReachFilter(ctx context.Context, target launcherRolloutTarget) (fleet.Filter, error) {
 	if target.stewardID != "" {
-		return fleet.Filter{IDs: []string{target.stewardID}}, nil
+		return fleet.Filter{IDs: []string{target.stewardID}, RecordedTenants: true}, nil
 	}
 	subtree, err := s.tenantSubtreeIDsErr(ctx, target.tenantID)
 	if err != nil {
@@ -600,13 +602,7 @@ func (s *Server) writeLauncherDeclaration(w http.ResponseWriter, r *http.Request
 const tenantDeliveryRecordTimeout = 5 * time.Second
 
 // deliverConfigToTenantSubtree delivers a tenant-level config change to every steward
-// tenantConfigRecipients returns. The delivery records are committed together before it
-// returns, so a steward that is lost or offline, or not reached before a shutdown, gets
-// its config sync when it reconnects: a steward does not pull its config on a reconnect
-// by itself. When they cannot be, each record is written with its delivery instead. The
-// deliveries run in one background goroutine, one steward after another, so the response
-// does not wait on them. The goroutine is bound to the server's lifecycle: it stops at
-// shutdown and Close waits for it.
+// tenantConfigRecipients returns, as deliverConfigRecords does.
 func (s *Server) deliverConfigToTenantSubtree(ctx context.Context, issuedBy, tenantID string) {
 	if s.controllerService == nil || s.commandStore == nil {
 		return
@@ -618,6 +614,18 @@ func (s *Server) deliverConfigToTenantSubtree(ctx context.Context, issuedBy, ten
 	for _, st := range recipients {
 		records = append(records, newConfigUpdateRecord(issuedBy, st.ID, st.TenantID))
 	}
+	s.deliverConfigRecords(ctx, tenantID, records)
+}
+
+// deliverConfigRecords delivers a stored change of tenantID to the stewards of records, one
+// pending sync_config record for each. The delivery records are committed together before it
+// returns, so a steward that is lost or offline, or not reached before a shutdown, gets
+// its config sync when it reconnects: a steward does not pull its config on a reconnect
+// by itself. When they cannot be, each record is written with its delivery instead. The
+// deliveries run in one background goroutine, one steward after another, so the response
+// does not wait on them. The goroutine is bound to the server's lifecycle: it stops at
+// shutdown and Close waits for it. ctx must not be one that the client can cancel.
+func (s *Server) deliverConfigRecords(ctx context.Context, tenantID string, records []*business.CommandRecord) {
 	if len(records) == 0 {
 		return
 	}

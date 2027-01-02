@@ -445,6 +445,7 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	if err := tm.insertTriggerLocked(ctx, trigger, generatedID); err != nil {
 		// Remove from memory if storage fails
 		delete(tm.triggers, trigger.ID)
+		tm.recordNotMade(ctx, SetupActionCreate, trigger, nil, notMadeStoreFailed)
 		logger.ErrorCtx(ctx, "Failed to save trigger to storage",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
@@ -455,9 +456,12 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	if err := tm.registerTriggerWithHandler(ctx, trigger); err != nil {
 		// Clean up on registration failure
 		delete(tm.triggers, trigger.ID)
+		record, reason := tm.recordNotMade, notMadeRegisterFailed
 		if delErr := tm.deleteTriggerFromStorage(ctx, trigger.ID); delErr != nil {
+			record, reason = tm.recordNotUndone, notUndoneRegisterFailed
 			logger.ErrorCtx(ctx, "Failed to delete trigger from storage during cleanup", "trigger_id", logging.SanitizeLogValue(trigger.ID), "error", logging.SanitizeLogValue(delErr.Error()))
 		}
+		record(ctx, SetupActionCreate, trigger, nil, reason)
 		logger.ErrorCtx(ctx, "Failed to register trigger with handler",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
@@ -619,11 +623,11 @@ func (tm *TriggerManagerImpl) replaceTriggerLocked(ctx context.Context, base wri
 	tail, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupTailTimeout)
 	defer cancel()
 	if err := tm.installWrittenLocked(tail, trigger, w.inMemory); err != nil {
-		return tm.undoOrReportLocked(tail, w.action, base, trigger, applied, "register_failed_not_undone",
+		return tm.undoOrReportLocked(tail, w.action, base, trigger, applied, notUndoneRegisterFailed,
 			fmt.Errorf("failed to register trigger: %w", err))
 	}
-	if err := tm.recordSetupSuccess(tail, w.action, trigger); err != nil {
-		return tm.undoOrReportLocked(tail, w.action, base, trigger, applied, "audit_failed_not_undone", err)
+	if err := tm.recordSetupSuccess(tail, w.action, trigger, base.t); err != nil {
+		return tm.undoOrReportLocked(tail, w.action, base, trigger, applied, notUndoneAuditFailed, err)
 	}
 	tm.dropReplacedRefs(tail, applied.prev, applied.written)
 	return nil
@@ -675,10 +679,12 @@ var errSetupUnaudited = NewSetupError(ErrSetupAuditUnavailable, "audit_failed",
 // (errSetupUnaudited) does not claim the change was not made. The caller holds tm.mutex.
 func (tm *TriggerManagerImpl) undoOrReportLocked(ctx context.Context, action SetupAction, base writeBase, written *Trigger, applied *appliedWrite, reason string, cause error) error {
 	if tm.undoWriteLocked(ctx, base, written, applied) {
+		if errors.Is(cause, ErrSetupAuditUnavailable) {
+			tm.recordNotMade(ctx, action, written, base.t, notMadeAuditFailed)
+		}
 		return cause
 	}
-	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: "trigger." + string(action), Trigger: written,
-		Result: SetupAuditFailure, Reason: reason})
+	tm.recordNotUndone(ctx, action, written, base.t, reason)
 	return errSetupUnaudited
 }
 
@@ -885,18 +891,20 @@ func (tm *TriggerManagerImpl) ListTriggers(ctx context.Context, filter *TriggerF
 		triggers = append(triggers, tm.answeredCopy(trigger))
 	}
 
-	return paginateTriggers(triggers, filter), nil
+	// One order for every read, so that pages neither repeat nor skip a trigger.
+	slices.SortFunc(triggers, func(a, b *Trigger) int { return strings.Compare(a.ID, b.ID) })
+	return paginate(triggers, filter), nil
 }
 
-// paginateTriggers applies the filter's offset and limit to an already filtered list.
-func paginateTriggers(triggers []*Trigger, filter *TriggerFilter) []*Trigger {
+// paginate applies the filter's offset and limit to an already filtered list.
+func paginate[T any](triggers []T, filter *TriggerFilter) []T {
 	if filter == nil {
 		return triggers
 	}
 	if filter.Offset > 0 && filter.Offset < len(triggers) {
 		triggers = triggers[filter.Offset:]
 	} else if filter.Offset >= len(triggers) {
-		triggers = []*Trigger{}
+		triggers = []T{}
 	}
 	if filter.Limit > 0 && filter.Limit < len(triggers) {
 		triggers = triggers[:filter.Limit]

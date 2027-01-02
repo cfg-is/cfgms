@@ -132,7 +132,11 @@ type ChangeEvent struct {
 	ResourceID string
 	Timestamp  int64
 	ChangeType ChangeType
-	Details    ConfigState
+
+	// Details is the state the monitor saw, or nil when the event only says that the
+	// resource changed. After an event without it the steward reads the resource
+	// several times, because the first read can come before the change shows.
+	Details ConfigState
 }
 
 // ChangeType represents the type of change that occurred

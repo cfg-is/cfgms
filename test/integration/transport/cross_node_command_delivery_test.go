@@ -49,7 +49,7 @@ type crossNodeResolver struct {
 	addrs map[string]string
 }
 
-func (r *crossNodeResolver) ResolveDeliveryAddr(nodeID string) (string, bool) {
+func (r *crossNodeResolver) ResolveDeliveryAddr(_ context.Context, nodeID string) (string, bool) {
 	addr, ok := r.addrs[nodeID]
 	return addr, ok
 }
@@ -104,7 +104,7 @@ func startNodeBDeliveryListener(t *testing.T, stewardID string, serverTLS *tls.C
 	// anchor admits any controller-CA leaf, so only the CommonName check keeps a
 	// steward or admin certificate off this endpoint.
 	peerAuth := internaldelivery.NewPeerAuthorizer(
-		func() []string { return authorizedNodeIDs }, logging.NewNoopLogger())
+		func(context.Context) ([]string, error) { return authorizedNodeIDs, nil }, logging.NewNoopLogger())
 
 	grpcServer := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(serverTLS)),

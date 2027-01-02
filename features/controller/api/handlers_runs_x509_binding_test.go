@@ -211,10 +211,9 @@ func TestPostRunCommand_X509FailureBodyCarriesNoDetail(t *testing.T) {
 	seedOperatorAccount(t, server, p.ID, true)
 
 	foreignCA := newTLSTestCertManager(t)
-	foreign, err := foreignCA.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "x", ValidityDays: 1, KeySize: 2048, TemplateModifier: boundSigningMarker(p.ID),
+	foreign := issueTestOperatorCert(t, foreignCA, &cert.ClientCertConfig{
+		CommonName: "x", ValidityDays: 1, TemplateModifier: boundSigningMarker(p.ID),
 	})
-	require.NoError(t, err)
 
 	revoked := signedOperatorEnvelopeFields(t, server, p.ID, []byte(bindingContent), "bash", []string{"steward-1"})
 	require.NoError(t, server.certManager.Revoke(certSerial(t, revoked)))
@@ -395,6 +394,13 @@ func TestCredentialMarkerModifier_PayloadSigningIsBoundToTheAccount(t *testing.T
 	assert.True(t, cert.HasAdminMarker(adminOnly))
 	_, ok = cert.AccountBindingFromCertificate(adminOnly)
 	assert.False(t, ok, "an admin transport bundle carries no account binding")
+
+	unmarked := stamp(nil, "acct-collect")
+	id, ok = cert.AccountBindingFromCertificate(unmarked)
+	require.True(t, ok, "a credential without a marker says whose it is")
+	assert.Equal(t, "acct-collect", id)
+	assert.Len(t, unmarked.Extensions, 1)
+	assert.Empty(t, markersFromCertificate(unmarked), "the binding is no marker, so a renewal gives none")
 
 	unbindable := stamp([]string{credentialMarkerPayloadSigning}, "")
 	assert.False(t, cert.HasPayloadSigningMarker(unbindable),

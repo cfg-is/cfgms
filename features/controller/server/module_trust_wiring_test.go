@@ -54,7 +54,7 @@ func TestNew_WiresModuleApproverAndTrustStore(t *testing.T) {
 		{Name: "acme-corp", PublicKey: base64.StdEncoding.EncodeToString(pub)},
 	}}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Stop() })
 
@@ -117,7 +117,7 @@ func TestNew_InvalidModuleConfigFailsStartup(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg := moduleWiringConfig(t)
 			mutate(cfg)
-			srv, err := New(cfg, logging.NewNoopLogger())
+			srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 			if srv != nil {
 				_ = srv.Stop()
 			}

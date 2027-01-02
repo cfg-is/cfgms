@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/tenant"
 	blob "github.com/cfgis/cfgms/pkg/storage/interfaces/blob"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 const (
@@ -204,4 +206,27 @@ func TestLauncherRollout_UnavailableFleetQueryRefusesWith503(t *testing.T) {
 			assert.Nil(t, f.tenantDoc(approveTestTenant))
 		})
 	}
+}
+
+// unlistableRecords is the real steward store whose list of records cannot be read.
+type unlistableRecords struct{ business.StewardStore }
+
+func (unlistableRecords) ListStewards(context.Context) ([]*business.StewardRecord, error) {
+	return nil, errors.New("steward list failed")
+}
+
+// The launchers that a steward needs depend on its tenant, so a declaration on a steward needs
+// the recorded tenants of the fleet list.
+func TestLauncherRollout_StewardTargetNeedsTheRecordedTenants(t *testing.T) {
+	f := newLauncherRolloutFixture(t)
+	f.approveLauncherFor("default", lrVersion, "linux", "amd64")
+	f.srv.controllerService.SetStewardStore(unlistableRecords{newTestSQLiteStewardStore(t)})
+
+	rec := f.start(stewardBody(lrVersion))
+	requireErrorCode(t, rec, http.StatusServiceUnavailable, "FLEET_QUERY_UNAVAILABLE")
+	assert.Nil(t, f.stewardDoc())
+
+	f.srv.controllerService.SetStewardStore(newTestSQLiteStewardStore(t))
+	rec = f.start(stewardBody(lrVersion))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }

@@ -42,17 +42,16 @@ func writeRegistrationFile(path, tempPrefix string, data []byte) error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("detachedjob: place registration file: %w", err)
 	}
-	if err := SyncDir(dir); err != nil {
+	if err := syncDir(dir); err != nil {
 		return err
 	}
 	return verifyRegistrationFile(path)
 }
 
-// SyncDir makes a new or renamed name in the folder dir survive a crash, with a
-// plain fsync also on macOS. A file system that does not support syncing a
-// directory (EINVAL, ENOTSUP) is not an error. On Windows it does nothing.
-func SyncDir(dir string) error {
-	d, err := os.Open(dir) // #nosec G304 -- a folder of the caller, never of a remote request
+// syncDir fsyncs the directory dir (plain fsync, also on macOS). A file system
+// that does not support syncing a directory (EINVAL, ENOTSUP) is not an error.
+func syncDir(dir string) error {
+	d, err := os.Open(dir) // #nosec G304 -- the fixed registration directory
 	if err != nil {
 		return fmt.Errorf("detachedjob: open %s to sync it: %w", dir, err)
 	}

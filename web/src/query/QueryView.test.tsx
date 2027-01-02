@@ -14,6 +14,7 @@ import QueryView from './QueryView.tsx'
 const fetchMock = vi.fn<typeof fetch>()
 const kindsUrl = '/api/v1/query/kinds'
 const queryUrl = '/api/v1/query'
+const rawUrl = '/api/v1/query/raw'
 
 beforeEach(() => {
   fetchMock.mockReset()
@@ -66,12 +67,13 @@ function serve(
   fetchMock.mockImplementation((url) => {
     const u = String(url)
     if (u === kindsUrl) return Promise.resolve(kindsResponse())
-    if (u === queryUrl) return Promise.resolve(query())
+    if (u === queryUrl || u === rawUrl) return Promise.resolve(query())
     return Promise.resolve(jsonResponse(404))
   })
 }
 
-const queryCalls = () => fetchMock.mock.calls.filter(([u]) => String(u) === queryUrl)
+const queryCalls = () => fetchMock.mock.calls.filter(([u]) => String(u) === queryUrl || String(u) === rawUrl)
+const urlOf = (call: number) => String(queryCalls().at(call)?.[0])
 const bodyOf = (call: number): unknown => JSON.parse(String(queryCalls().at(call)?.[1]?.body))
 
 function renderView() {
@@ -245,6 +247,51 @@ describe('QueryView answer', () => {
     expect(within(group('Failed')).queryByText('bad', { exact: true })).toBeNull()
   })
 
+  const twoSources = () => [
+    device('a', 'answered', { source: 'stored', rows: [row] }),
+    device('b', 'answered', { source: 'live' }),
+  ]
+
+  it('shows the source of each device of a mixed answer', async () => {
+    serve(() => answer(twoSources(), { source: 'mixed' }))
+    renderView()
+    await ask()
+    await screen.findByRole('table', { name: 'Rows' })
+    expect(within(screen.getByRole('table', { name: 'Rows' })).getByText('stored')).toBeInTheDocument()
+    expect(within(group('Answered, no matching rows')).getByText('live')).toBeInTheDocument()
+  })
+
+  it('shows no source per device when all have the same', async () => {
+    serve(() => answer(twoSources(), { source: 'stored' }))
+    renderView()
+    await ask()
+    await screen.findByRole('table', { name: 'Rows' })
+    expect(within(screen.getByRole('table', { name: 'Rows' })).queryByText('stored')).toBeNull()
+    expect(within(group('Answered, no matching rows')).queryByText('live')).toBeNull()
+  })
+
+  it('shows the source of a mixed answer and its notes', async () => {
+    const note = 'Windows: the list holds the programs installed for the whole machine. <b>not markup</b>'
+    serve(() => answer([device('a', 'answered', { source: 'stored', rows: [row] })], { source: 'mixed', notes: [note] }))
+    renderView()
+    await ask()
+    expect(await screen.findByText(/^Live and stored facts · asked/)).toBeInTheDocument()
+    expect(screen.getByText(note)).toBeInTheDocument()
+  })
+
+  it('says how a mixed kind is answered', async () => {
+    const software = { name: 'software', description: 'Installed software.', source: 'mixed', columns: columns('name') }
+    serve(
+      () => answer([]),
+      () => jsonResponse(200, envelope({ ...kinds, kinds: [software] })),
+    )
+    renderView()
+    await screen.findByLabelText('Fact kind')
+    expect(
+      screen.getByText(/Installed software\. Answered live or from stored facts, by platform\./),
+    ).toBeInTheDocument()
+  })
+
   it('renders 200 rows at a time', async () => {
     serve(() => answer([device('a', 'answered', { rows: Array.from({ length: 450 }, () => row) })]))
     renderView()
@@ -360,5 +407,288 @@ describe('QueryView refusals', () => {
     fireEvent.click(await screen.findByTestId('step-up-cancel-btn'))
     expect(await screen.findByRole('alert')).toHaveTextContent(/passkey check or tenant crossing was cancelled/)
     expect(queryCalls()).toHaveLength(1)
+  })
+})
+
+describe('QueryView raw query', () => {
+  const rawTables = [
+    { name: 'os_version', platforms: ['linux', 'windows'], columns: ['name', 'version'] },
+    { name: 'uptime', platforms: ['darwin'], columns: ['days'] },
+  ]
+  const rawKinds = (over: Record<string, unknown> = {}) => () =>
+    jsonResponse(200, envelope({ ...kinds, raw: true, raw_tables: rawTables, ...over }))
+  const rawAnswer = () =>
+    answer(
+      [
+        device('a', 'answered', { rows: [{ name: 'linux', version: '12' }] }),
+        device('b', 'answered', { rows: [{ name: 'win', arch: 'x64' }] }),
+        device('c', 'answered'),
+      ],
+      { kind: 'raw', source: 'live', columns: ['name', 'version', 'arch'] },
+    )
+  const sql = 'SELECT name\nFROM os_version'
+  const chooseRaw = async () => fireEvent.click(await screen.findByRole('radio', { name: 'Raw query' }))
+  const chooseKinds = () => fireEvent.click(screen.getByRole('radio', { name: 'By kind' }))
+
+  it('offers no raw query when the account may not send one', async () => {
+    serve(() => answer([]))
+    renderView()
+    await screen.findByLabelText('Fact kind')
+    expect(screen.queryByRole('radio')).toBeNull()
+    expect(screen.queryByLabelText('SQL')).toBeNull()
+  })
+
+  it('shows the field and the tables, and filters them by table or column', async () => {
+    serve(() => answer([]), rawKinds())
+    renderView()
+    await chooseRaw()
+    expect(screen.queryByLabelText('Fact kind')).toBeNull()
+    expect(screen.getByLabelText('SQL').tagName).toBe('TEXTAREA')
+    const tables = () => screen.getByRole('list', { name: 'Raw query tables' })
+    expect(tables()).toHaveTextContent(/os_versionlinux, windowsname, version.*uptimedarwindays/)
+    set('Tables', 'DAYS')
+    expect(tables()).not.toHaveTextContent('os_version')
+    expect(tables()).toHaveTextContent('uptime')
+    set('Tables', 'os_ver')
+    expect(tables()).not.toHaveTextContent('uptime')
+    set('Tables', 'nothing')
+    expect(screen.getByText('No table matches.')).toBeInTheDocument()
+    expect(fireEvent.keyDown(screen.getByLabelText('Tables'), { key: 'Enter' })).toBe(false)
+  })
+
+  it('sends the SQL and the selector, and shows columns that differ per device', async () => {
+    serve(rawAnswer, rawKinds())
+    renderView()
+    await chooseRaw()
+    set('SQL', sql)
+    set('Devices', 'tag:edge')
+    click('Ask')
+    const table = await screen.findByRole('table', { name: 'Rows' })
+    expect(urlOf(0)).toBe(rawUrl)
+    expect(bodyOf(0)).toEqual({ sql, selector: 'tag:edge' })
+    expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual([
+      'Device',
+      'Age',
+      'name',
+      'version',
+      'arch',
+    ])
+    const [, first, second] = within(table).getAllByRole('row')
+    expect(first).toHaveTextContent(/linux12—$/)
+    expect(second).toHaveTextContent(/win—x64$/)
+    expect(group('Answered, no matching rows')).toHaveTextContent('host-c')
+    expect(screen.getByText(/Live · asked .* · raw query · tag:edge/)).toBeInTheDocument()
+  })
+
+  it.each([
+    ['Ctrl', { ctrlKey: true }],
+    ['Cmd', { metaKey: true }],
+  ])('asks with %s+Enter, and not with Enter alone', async (_, keys) => {
+    serve(() => answer([]), rawKinds())
+    renderView()
+    await chooseRaw()
+    set('SQL', sql)
+    set('Devices', 'all')
+    fireEvent.keyDown(screen.getByLabelText('SQL'), { key: 'Enter' })
+    expect(queryCalls()).toHaveLength(0)
+    fireEvent.keyDown(screen.getByLabelText('SQL'), { key: 'Enter', ...keys })
+    fireEvent.keyDown(screen.getByLabelText('SQL'), { key: 'Enter', ...keys })
+    await screen.findByText('No devices matched')
+    expect(queryCalls()).toHaveLength(1)
+    expect(bodyOf(0)).toEqual({ sql, selector: 'all' })
+  })
+
+  it('does not ask without a query', async () => {
+    serve(() => answer([]), rawKinds())
+    renderView()
+    await chooseRaw()
+    set('SQL', '  ')
+    set('Devices', 'all')
+    click('Ask')
+    expect(screen.getByRole('alert')).toHaveTextContent('A query is required')
+    expect(queryCalls()).toHaveLength(0)
+  })
+
+  it.each([
+    [400, 'QUERY_REFUSED', 'query refused: table shadow is not allowed'],
+    [403, 'RAW_NOT_ALLOWED', 'Your roles do not allow raw queries for these devices'],
+  ])('shows the message of %i %s beside the field and keeps the text', async (status, code, message) => {
+    serve(() => refused(status, code, message), rawKinds())
+    renderView()
+    await chooseRaw()
+    set('SQL', sql)
+    set('Devices', 'all')
+    click('Ask')
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(message)
+    expect(alert.parentElement).toContainElement(screen.getByLabelText('SQL'))
+    expect(screen.getByLabelText('SQL')).toHaveValue(sql)
+    chooseKinds()
+    expect(screen.queryByRole('alert')).toBeNull()
+    await chooseRaw()
+    expect(screen.getByLabelText('SQL')).toHaveValue(sql)
+  })
+
+  it('narrows a raw answer, keeps the text and asks a kind or the SQL of the same devices', async () => {
+    serve(rawAnswer, rawKinds())
+    renderView()
+    await chooseRaw()
+    set('SQL', sql)
+    set('Devices', 'all')
+    click('Ask')
+    fireEvent.click(await screen.findByRole('button', { name: 'Ask only these 2 devices' }))
+    expect(screen.getByLabelText('SQL')).toHaveValue(sql)
+    chooseKinds()
+    click('Ask')
+    await waitFor(() => expect(queryCalls()).toHaveLength(2))
+    expect(urlOf(1)).toBe(queryUrl)
+    expect(bodyOf(1)).toEqual({ kind: 'os', filters: [], devices: ['a', 'b'] })
+  })
+
+  it('narrows the answer of a kind to a raw query', async () => {
+    serve(rawAnswer, rawKinds())
+    renderView()
+    await ask()
+    fireEvent.click(await screen.findByRole('button', { name: 'Ask only these 2 devices' }))
+    await chooseRaw()
+    set('SQL', sql)
+    click('Ask')
+    await waitFor(() => expect(queryCalls()).toHaveLength(2))
+    expect(urlOf(1)).toBe(rawUrl)
+    expect(bodyOf(1)).toEqual({ sql, devices: ['a', 'b'] })
+  })
+
+  it('has only the raw query when the account has no kind', async () => {
+    serve(() => answer([]), rawKinds({ kinds: [] }))
+    renderView()
+    expect(await screen.findByLabelText('SQL')).toBeInTheDocument()
+    expect(screen.queryByRole('radio')).toBeNull()
+    expect(screen.queryByLabelText('Fact kind')).toBeNull()
+  })
+})
+
+describe('QueryView greater and less', () => {
+  const column = (name: string, order?: string) => ({ name, description: name, ...(order ? { order } : {}) })
+  const ordered = {
+    ...kinds,
+    kinds: [
+      {
+        name: 'os',
+        description: 'Operating system.',
+        source: 'stored',
+        columns: [
+          column('name'),
+          column('version', 'version'),
+          column('kernel_version', 'release'),
+          column('cores', 'number'),
+        ],
+      },
+      { name: 'uptime', description: 'Time since start.', source: 'live', columns: [column('version')] },
+    ],
+  }
+  const orderedKinds = () => jsonResponse(200, envelope(ordered))
+  const options = () =>
+    Array.from((screen.getByLabelText('Filter 1 operator') as HTMLSelectElement).options).map((o) => o.value)
+  const hint = 'a version, such as 10.0.19045'
+  async function addFilter() {
+    serve(() => answer([]), orderedKinds)
+    renderView()
+    await screen.findByLabelText('Fact kind')
+    click('Add filter')
+  }
+
+  it('offers greater and less only for a column with an order', async () => {
+    await addFilter()
+    expect(options()).toEqual(['equals', 'not_equals', 'contains', 'starts_with'])
+    set('Filter 1 column', 'version')
+    expect(options()).toContain('greater')
+    expect(options()).toContain('less')
+    set('Filter 1 column', 'cores')
+    expect(options()).toContain('greater')
+  })
+
+  it.each(['greater', 'less'])('falls back from %s on a column without an order', async (op) => {
+    await addFilter()
+    set('Filter 1 column', 'version')
+    set('Filter 1 operator', op)
+    set('Filter 1 column', 'cores')
+    expect(screen.getByLabelText('Filter 1 operator')).toHaveValue(op)
+    set('Filter 1 column', 'name')
+    expect(screen.getByLabelText('Filter 1 operator')).toHaveValue('equals')
+    await ask()
+    await screen.findByText('No devices matched')
+    expect(bodyOf(0)).toMatchObject({ filters: [{ column: 'name', op: 'equals', value: '' }] })
+  })
+
+  it('falls back when the column of the new kind has no order', async () => {
+    await addFilter()
+    set('Filter 1 column', 'version')
+    set('Filter 1 operator', 'less')
+    set('Fact kind', 'uptime')
+    expect(screen.getByLabelText('Filter 1 operator')).toHaveValue('equals')
+  })
+
+  it('says what a version looks like for greater and less on a version column', async () => {
+    await addFilter()
+    set('Filter 1 column', 'version')
+    expect(screen.queryByText(hint)).toBeNull()
+    set('Filter 1 operator', 'greater')
+    expect(screen.getByLabelText('Filter 1 value')).toHaveAccessibleDescription(hint)
+    set('Filter 1 column', 'kernel_version')
+    expect(screen.getByLabelText('Filter 1 operator')).toHaveValue('greater')
+    expect(screen.getByLabelText('Filter 1 value')).toHaveAccessibleDescription(hint)
+    set('Filter 1 column', 'cores')
+    expect(screen.queryByText(hint)).toBeNull()
+  })
+})
+
+describe('QueryView rows not compared', () => {
+  const unordered = 'version or number has no order that is known'
+
+  it('gives the sum, and the count of each device', async () => {
+    serve(() =>
+      answer(
+        [
+          device('a', 'answered', { rows: [row], not_compared: 3 }),
+          device('b', 'answered', { observed_at: '2026-12-30T13:00:00Z', not_compared: 12 }),
+          device('c', 'partial', { reason: 'cut', not_compared: 1 }),
+          device('d', 'failed', { reason: 'it broke', not_compared: 2 }),
+          device('e', 'answered'),
+        ],
+        { summary: { not_compared: 18 } },
+      ),
+    )
+    renderView()
+    await ask()
+    expect(
+      await screen.findByText(`18 rows could not be compared: their ${unordered}. They are not shown.`),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('table', { name: 'Rows' })).toHaveTextContent('3 rows could not be compared')
+    const none = group('Answered, no matching rows')
+    const [b, e] = within(none).getAllByRole('listitem')
+    expect(b).toHaveTextContent(/no matching rows; 12 rows could not be compared · facts: 1h ago/)
+    expect(e).not.toHaveTextContent('compared')
+    expect(group('Partial')).toHaveTextContent('0 rows · cut · 1 row could not be compared · facts:')
+    expect(group('Failed')).toHaveTextContent('it broke · 2 rows could not be compared')
+    // Narrowing takes the devices that have rows.
+    expect(screen.getByRole('button', { name: 'Ask only this device' })).toBeInTheDocument()
+  })
+
+  it('says one row in the singular', async () => {
+    serve(() => answer([device('a', 'answered', { not_compared: 1 })], { summary: { not_compared: 1 } }))
+    renderView()
+    await ask()
+    expect(
+      await screen.findByText(`1 row could not be compared: its ${unordered}. It is not shown.`),
+    ).toBeInTheDocument()
+    expect(group('Answered, no matching rows')).toHaveTextContent('no matching rows; 1 row could not be compared')
+  })
+
+  it.each([{}, { summary: { not_compared: 0 } }])('says nothing for %o', async (extra) => {
+    serve(() => answer([device('a', 'answered', { rows: [row] })], extra))
+    renderView()
+    await ask()
+    await screen.findByRole('table', { name: 'Rows' })
+    expect(screen.queryByText(/compared/)).toBeNull()
   })
 })

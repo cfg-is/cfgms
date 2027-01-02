@@ -583,9 +583,12 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 	if e.approvalStore == nil || e.secrets == nil {
 		return nil, fmt.Errorf("approval store is not configured")
 	}
-	if e.baseCtx.Err() != nil {
+	// Taken before the claim: once Shutdown has begun the approval stays unclaimed for another
+	// engine, and Shutdown waits for a resume that is already under way.
+	if !e.startBackground() {
 		return nil, fmt.Errorf("engine is shut down")
 	}
+	defer e.background.Done()
 	rec, err := e.approvalStore.GetApproval(ctx, tenantID, approvalID)
 	if err != nil {
 		return nil, err
@@ -637,11 +640,9 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 		return execution, nil
 	}
 
-	e.background.Add(1)
-	go func() {
-		defer e.background.Done()
+	e.background.Go(func() {
 		e.runWorkflowSteps(execution, workflow, tail, func() { e.endTail(execution, rec, release) })
-	}()
+	})
 	return execution, nil
 }
 
@@ -1155,11 +1156,13 @@ func (e *Engine) RecoverApprovals(ctx context.Context) error {
 }
 
 // StartApprovalRecovery runs RecoverApprovals once now and then every interval
-// until the engine is shut down or ctx ends.
+// until the engine is shut down or ctx ends. Shutdown waits for a sweep that is under way;
+// once it has begun no sweep starts.
 func (e *Engine) StartApprovalRecovery(ctx context.Context, interval time.Duration) {
-	if e.approvalStore == nil || interval <= 0 {
+	if e.approvalStore == nil || interval <= 0 || !e.startBackground() {
 		return
 	}
+	defer e.background.Done()
 	sweep := func() {
 		if err := e.RecoverApprovals(ctx); err != nil {
 			e.logger.Warn("Approval recovery sweep failed",
@@ -1167,9 +1170,7 @@ func (e *Engine) StartApprovalRecovery(ctx context.Context, interval time.Durati
 		}
 	}
 	sweep()
-	e.background.Add(1)
-	go func() {
-		defer e.background.Done()
+	e.background.Go(func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -1182,7 +1183,7 @@ func (e *Engine) StartApprovalRecovery(ctx context.Context, interval time.Durati
 				sweep()
 			}
 		}
-	}()
+	})
 }
 
 // Shutdown stops the approval sweep and cancels runs resumed from approvals. Their
@@ -1194,8 +1195,9 @@ func (e *Engine) Shutdown() {
 	e.background.Wait()
 }
 
-// startBackground adds a goroutine for Shutdown to wait for, which the caller then starts
-// and ends with background.Done. It returns false once Shutdown has begun.
+// startBackground adds work for Shutdown to wait for: a goroutine that the caller then starts,
+// or the call that prepares one. The caller ends it with background.Done, and until then may
+// start more with background.Go. It returns false once Shutdown has begun.
 func (e *Engine) startBackground() bool {
 	e.backgroundMu.Lock()
 	defer e.backgroundMu.Unlock()

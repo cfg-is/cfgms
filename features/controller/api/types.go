@@ -65,6 +65,10 @@ type StewardInfo struct {
 	DNA                     *DNAInfo          `json:"dna,omitempty"`
 	// Hidden is the operator-controlled fleet-view visibility flag (Issue #2918).
 	Hidden bool `json:"hidden,omitempty"`
+	// DNAUnreadable reports that the stored DNA of the steward could not be read, so a
+	// selector on DNA cannot decide it (see stewardsUndecidedHeader). Set in the steward
+	// lists.
+	DNAUnreadable bool `json:"dna_unreadable,omitempty"`
 	// Tags are the steward's operator-assigned tags (Issue #4595). Omitted when empty.
 	Tags []string `json:"tags,omitempty"`
 	// ClockOffsetMs is the steward clock minus the controller clock in

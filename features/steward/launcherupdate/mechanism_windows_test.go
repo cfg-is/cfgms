@@ -18,12 +18,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/cfgis/cfgms/features/steward/detachedjob"
-
-	"github.com/cfgis/cfgms/pkg/testutil"
 )
 
 // testTask is the guard job under the task name name, for the operations that
@@ -51,6 +50,19 @@ func TestWindowsProductionMechanismNames(t *testing.T) {
 	require.True(t, ok, "the production guard removes its task registration")
 	assert.Equal(t, `\CFGMS\LauncherGuard`, reg.job.WindowsTask)
 	assert.Equal(t, `C:\Program Files\CFGMS\launchers\guard-task.xml`, reg.job.TaskDefinitionPath)
+}
+
+// longTempDir is t.TempDir with 8.3 short names (RUNNER~1) expanded, so the
+// guard path allowlist accepts paths under it.
+func longTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	short, err := windows.UTF16FromString(dir)
+	mustNoError(t, err)
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetLongPathName(&short[0], &buf[0], uint32(len(buf)))
+	mustNoError(t, err)
+	return windows.UTF16ToString(buf[:n])
 }
 
 // TestRealWindowsStopGuard_UnregisteredTaskIsNotAnError: stopping the guard
@@ -252,7 +264,7 @@ func removeWhenNotRunning(t *testing.T, exe string, timeout time.Duration) {
 func TestRealWindowsGuardSpawner_RunsGuardAsSystem(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
-	root := filepath.Join(testutil.LongTempDir(t), "CFGMS")
+	root := filepath.Join(longTempDir(t), "CFGMS")
 	exe := filepath.Join(root, "versions", "1.0.0", guardHelperExeName)
 	copySelf(t, exe)
 	trustDirs(t, guardPaths(root))
@@ -319,7 +331,7 @@ func TestRealWindowsGuardSpawner_RunsGuardAsSystem(t *testing.T) {
 func TestRealWindowsGuardSpawner_ExePathWithSpace(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
-	root := filepath.Join(testutil.LongTempDir(t), "Program Files Test", "CFGMS")
+	root := filepath.Join(longTempDir(t), "Program Files Test", "CFGMS")
 	exe := filepath.Join(root, "versions", "1.0.0", guardHelperExeName)
 	copySelf(t, exe)
 	trustDirs(t, guardPaths(root))
@@ -347,7 +359,7 @@ func TestRealWindowsGuardSpawner_ExePathWithSpace(t *testing.T) {
 func TestRealWindowsGuardSpawner_GuardThatNeverStartsFails(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
-	root := filepath.Join(testutil.LongTempDir(t), "CFGMS")
+	root := filepath.Join(longTempDir(t), "CFGMS")
 	trustDirs(t, guardPaths(root))
 	exe := trustedGuardExe(t, root, filepath.Join("1.0.0", guardHelperExeName))
 	sp := windowsGuardSpawner{
@@ -377,7 +389,7 @@ func TestRealWindowsGuardSpawner_GuardThatNeverStartsFails(t *testing.T) {
 func TestRealWindowsGuardSpawner_UntrustedGuardExe_RegistersNothing(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
-	root := filepath.Join(testutil.LongTempDir(t), "CFGMS")
+	root := filepath.Join(longTempDir(t), "CFGMS")
 	p := guardPaths(root)
 	trustDirs(t, p)
 	exe := trustedGuardExe(t, root, filepath.Join("2.0.0", guardHelperExeName))
@@ -411,7 +423,7 @@ func TestRealWindowsGuardSpawner_UntrustedGuardExe_RegistersNothing(t *testing.T
 func TestRealWindowsGuardSpawner_UntrustedPreviousDir_RegistersNothing(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
-	root := filepath.Join(testutil.LongTempDir(t), "CFGMS")
+	root := filepath.Join(longTempDir(t), "CFGMS")
 	p := realGuardPaths(root)
 	trustDirs(t, p)
 	exe := trustedGuardExe(t, root, filepath.Join("2.0.0", guardHelperExeName))
@@ -442,7 +454,7 @@ func TestWindowsGuardSpawner_RejectsExeOutsideVersions(t *testing.T) {
 // (checkGuardExeTrusted), and changes nothing.
 func TestWindowsGuardSpawner_Preflight(t *testing.T) {
 	ciReportOnFailure(t)
-	root := filepath.Join(testutil.LongTempDir(t), "CFGMS")
+	root := filepath.Join(longTempDir(t), "CFGMS")
 	sp := windowsGuardSpawner{taskName: `\CFGMSLauncherGuardTest_preflight_never_created`, root: root}
 	require.Error(t, sp.Preflight(`C:\Windows\System32\cmd.exe`))
 	require.Error(t, sp.Preflight(root+`\versions\1.2.3\"cfgms-steward.exe`))
@@ -457,7 +469,7 @@ func TestWindowsGuardSpawner_Preflight(t *testing.T) {
 func TestRealWindowsGuardSpawner_PreflightRefusesUntrustedGuardExe(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
-	root := filepath.Join(testutil.LongTempDir(t), "CFGMS")
+	root := filepath.Join(longTempDir(t), "CFGMS")
 	p := realGuardPaths(root)
 	trustDirs(t, p)
 	exe := trustedGuardExe(t, root, filepath.Join("2.0.0", guardHelperExeName))

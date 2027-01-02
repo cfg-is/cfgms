@@ -137,8 +137,6 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 	r.phaseRollback(t)
 	r.fail.enter("full removal")
 	r.phaseFullRemoval(t, before)
-	r.fail.enter("remote removal")
-	r.phaseRemoteRemoval(t, before)
 }
 
 // setupLiveRollout checks the host (privilege, no existing install, then check
@@ -149,9 +147,14 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 func setupLiveRollout(t *testing.T, httpAddr string, check func(*liveHost)) *liveRollout {
 	t.Helper()
 	fail := newLiveFail(t)
-	// The machine's environment before any t.Setenv: install and uninstall get it.
-	// startFlowController moves ProgramData (Windows) for the in-process
-	// controller, while the steward service runs with the real one.
+	// TestMain moves ProgramData (Windows) for the in-process controllers, while the
+	// steward service runs with the machine's: the checks, install and uninstall
+	// use that one.
+	programData, set := controllerapi.MachineProgramData()
+	t.Setenv("ProgramData", programData)
+	if !set {
+		require.NoError(t, os.Unsetenv("ProgramData"))
+	}
 	h := newLiveHost(os.Environ(), fail)
 	fail.enter("check host")
 	h.requirePrivileged(t)
@@ -166,6 +169,9 @@ func setupLiveRollout(t *testing.T, httpAddr string, check func(*liveHost)) *liv
 
 	fail.enter("setup controller")
 	ctrlLog := &liveControllerLog{Logger: logging.NewNoopLogger()}
+	// The controller keeps its tree, and the rest of the test runs, under a
+	// ProgramData of its own.
+	t.Setenv("ProgramData", t.TempDir())
 	ctrl := startFlowControllerLogged(t, ctrlLog, httpAddr)
 	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)
 	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
@@ -567,19 +573,16 @@ func (r *liveRollout) phaseInstalled(t *testing.T) {
 }
 
 // waitRegistered waits until the installed steward registered in
-// LauncherFlowTenant, under another ID than that of an earlier install of this
-// test, and records its ID.
+// LauncherFlowTenant and records its ID.
 func (r *liveRollout) waitRegistered(t *testing.T) {
 	t.Helper()
-	known := r.stewardID
 	r.waitFor(t, 4*time.Minute, "the installed steward to register in tenant "+controllerapi.LauncherFlowTenant, func() (bool, string) {
-		for _, id := range r.tenantStewards() {
-			if id != known {
-				r.stewardID = id
-				return true, ""
-			}
+		ids := r.tenantStewards()
+		if len(ids) > 0 {
+			r.stewardID = ids[0]
+			return true, ""
 		}
-		return false, "no new steward in tenant " + controllerapi.LauncherFlowTenant
+		return false, "no steward in tenant " + controllerapi.LauncherFlowTenant
 	})
 	t.Logf("installed steward registered as %s", r.stewardID)
 }

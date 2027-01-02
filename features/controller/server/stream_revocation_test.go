@@ -99,12 +99,7 @@ func startGateServer(t *testing.T, interval time.Duration, configure func(*stewa
 	store := pkgtesting.SetupTestStorage(t).GetStewardStore()
 	admitStewardRecord(t, store, "steward-test", business.StewardStatusActive)
 
-	srvCert, err := mgr.GenerateServerCertificate(&cert.ServerCertConfig{
-		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"},
-		Organization: "Test", ValidityDays: 30,
-	})
-	require.NoError(t, err)
-	tlsCert, err := tls.X509KeyPair(srvCert.CertificatePEM, srvCert.PrivateKeyPEM)
+	tlsCert, err := sharedGateServerCert()
 	require.NoError(t, err)
 	caPEM, err := mgr.GetCACertificate()
 	require.NoError(t, err)

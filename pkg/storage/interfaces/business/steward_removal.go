@@ -309,8 +309,8 @@ func parseStewardRemoval(s string) *StewardRemoval {
 	return &r
 }
 
-// RegisteredStewardRemoval returns the removal RegisterSteward stores for record: a
-// copy of the one it carries (a record imported from another store), bound to the
+// RegisteredStewardRemoval returns the removal a store writes for a new record
+// (RegisterSteward, ImportSteward): a copy of the one record carries, bound to the
 // record's tenant when it names none.
 func RegisteredStewardRemoval(record *StewardRecord) *StewardRemoval {
 	out := record.Removal.Clone()
@@ -324,7 +324,7 @@ func RegisteredStewardRemoval(record *StewardRecord) *StewardRemoval {
 	return out
 }
 
-// EncodeRegisteredSteward returns the values RegisterSteward writes to the
+// EncodeRegisteredSteward returns the values that a new record gets in the
 // last_run and removal columns of the SQL providers.
 func EncodeRegisteredSteward(record *StewardRecord) (lastRun, removal string, err error) {
 	if lastRun, err = EncodeStewardRun(record.LastRun); err != nil {

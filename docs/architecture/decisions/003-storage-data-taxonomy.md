@@ -1,4 +1,4 @@
-# ADR 003: Storage Data Taxonomy
+# ADR-003: Storage Data Taxonomy
 
 **Status**: Accepted (recorded 2026-09-21; the five-type taxonomy is implemented under `pkg/storage/interfaces/` and is the decision `storage-architecture.md` walks through)
 
@@ -66,8 +66,10 @@ Storage is partitioned by data type, not by a single global backend. Each type h
 | Config storage | Flat file | PostgreSQL |
 | Config *git sync* (optional, per-scope) | Flat file ⇄ external git origin | PostgreSQL ⇄ external git origin |
 | Secrets | SOPS files | Key vault (AWS Secrets Manager / HashiCorp Vault / Azure Key Vault) |
-| Timeseries | Local log files | ClickHouse / Timescale / Influx |
+| Timeseries | Steward logs: `LogStore` on the deployment's configured storage provider. Other logs: local log files | Any `LogStore` provider, for example a time-series database |
 | Blobs | Local filesystem | S3-compatible object storage |
+
+**Steward logs use `LogStore`.** The controller stores and reads steward logs only through `LogStore` (`pkg/storage/interfaces/timeseries`) and never names a database, so the backend can be swapped or upgraded inside its provider. The SQLite and PostgreSQL providers implement it, so a cluster needs no extra database and every node answers for every steward. A time-series database is another `LogStore` provider. Every provider bounds each steward's log by entry count, total size and age.
 
 **The default column shows the zero-config default, not a limit.** Any production-scale backend is available to all deployments. Deployment topology (single root vs. multi-root) is a separate concern from backend choice — see [LICENSING.md](../../../LICENSING.md). A single-root deployment is free to run PostgreSQL for business data, a key vault for secrets, and S3 for blobs if the operator wants that.
 

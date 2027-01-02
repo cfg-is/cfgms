@@ -78,8 +78,8 @@ func left(at *time.Time, now time.Time, age time.Duration) time.Duration {
 
 // planConnect is what a connect of the steward is to do.
 //
-// The limit holds only for a command that went out: a pending removal is always
-// sent. A person's request sends whatever the count is, and starts it again.
+// The limit holds only for a command that went out, never for a pending removal. A
+// person's request sends whatever the count is, and starts it again.
 func planConnect(record *business.StewardRecord, now time.Time) step {
 	r := record.Removal
 	if !r.Open() || !record.Status.MayConnect() || untilDue(r, now) > 0 {

@@ -841,6 +841,51 @@ func TestGetConfiguration_StewardWithoutEntry_UnreadableRecordIsAnError(t *testi
 	f := newRecordOnlyFixture(t)
 	f.records.failReads()
 	assertConfigReadFails(t, f.svc)
+	_, err := f.svc.controllerSvc.StewardMatchesSelector(tenantScopeCtx("child"), "child", "dev-recorded", "os:linux")
+	assert.ErrorIs(t, err, errFleetSourcesUnreadable)
+}
+
+// A steward that the node knows only from its record matches a selector as an attached one
+// does. One with no record matches none, and the check adds no registry entry.
+func TestStewardMatchesSelector_StewardWithoutEntry(t *testing.T) {
+	node := newRecordOnlyFixture(t).svc.controllerSvc
+	tags := newTestTagStore(t)
+	node.SetTagStore(tags)
+	ctx := tenantScopeCtx("child")
+	require.NoError(t, tags.Set(ctx, "dev-recorded", []string{"kiosk"}))
+	for selector, want := range map[string]bool{
+		"os:linux":           true,
+		"os:windows":         false,
+		"tag:kiosk":          true,
+		"tag:other":          false,
+		"id:dev-recorded":    true,
+		"child/os:linux":     true,
+		"parent/os:linux":    false,
+		"os:linux tag:kiosk": true,
+		"id:dev-x os:linux":  false,
+	} {
+		matches, err := node.StewardMatchesSelector(ctx, "child", "dev-recorded", selector)
+		require.NoError(t, err, selector)
+		assert.Equal(t, want, matches, selector)
+	}
+	for name, tc := range map[string]struct {
+		tenant, steward string
+		selectors       []string
+		want, wantErr   bool
+	}{
+		"no record":                         {tenant: "child", steward: "dev-unknown", selectors: []string{"os:linux"}},
+		"a role of another tenant":          {tenant: "parent", steward: "dev-recorded", selectors: []string{"os:linux"}},
+		"no selector":                       {tenant: "child", steward: "dev-recorded"},
+		"the second selector":               {tenant: "child", steward: "dev-recorded", selectors: []string{"os:windows", "os:linux"}, want: true},
+		"after one that does not parse":     {tenant: "child", steward: "dev-recorded", selectors: []string{"os:a os:b", "os:linux"}, want: true},
+		"no match and one that cannot tell": {tenant: "child", steward: "dev-recorded", selectors: []string{"os:a os:b", "os:windows"}, wantErr: true},
+	} {
+		matches, err := node.StewardMatchesSelector(ctx, tc.tenant, tc.steward, tc.selectors...)
+		assert.Equal(t, tc.wantErr, err != nil, "%s: %v", name, err)
+		assert.Equal(t, tc.want, matches, name)
+	}
+	_, known := node.GetStewardInfo("dev-recorded")
+	assert.False(t, known)
 }
 
 // Without its DNA it is not known which roles select the steward. The cluster layer fails on
@@ -859,36 +904,35 @@ func TestGetConfiguration_StewardWithoutEntry_UnreadableDNAIsAnError(t *testing.
 	assert.ErrorIs(t, err, errFleetSourcesUnreadable)
 }
 
-// The tags of a steward that a node knows only from its record are not known when the nodes
-// hold their own tags, or when the node has no tag store. A role that selects by tag then
-// fails the reads: the steward is neither served without the role nor told that it has no
-// configuration.
+// The tags of a steward that a node knows only from its record are not known when the node
+// has no tag store. A role that selects by tag then fails the reads: the steward is neither
+// served without the role nor told that it has no configuration.
 func TestGetConfiguration_StewardWithoutEntry_UnknownTagsAreAnError(t *testing.T) {
 	for name, tc := range map[string]struct {
-		selector  string
-		tagStore  bool
-		nodeLocal bool
-		wantErr   bool
+		selector string
+		tagStore bool
+		wantErr  bool
 	}{
-		"tag term, tags of this node only":      {selector: "tag:kiosk", tagStore: true, nodeLocal: true, wantErr: true},
-		"dna.tags term, tags of this node only": {selector: "dna.tags:kiosk", tagStore: true, nodeLocal: true, wantErr: true},
-		"tag term, no tag store":                {selector: "os:linux tag:kiosk", wantErr: true},
-		"tag term, tags of every node":          {selector: "tag:kiosk", tagStore: true},
-		"no tag term, tags of this node only":   {selector: "os:linux", tagStore: true, nodeLocal: true},
-		"tag term of a role for another os":     {selector: "os:windows tag:kiosk", tagStore: true, nodeLocal: true},
+		"tag term, no tag store":            {selector: "os:linux tag:kiosk", wantErr: true},
+		"dna.tags term, no tag store":       {selector: "dna.tags:kiosk", wantErr: true},
+		"tag term, with a tag store":        {selector: "tag:kiosk", tagStore: true},
+		"no tag term, no tag store":         {selector: "os:linux"},
+		"tag term of a role for another os": {selector: "os:windows tag:kiosk"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRecordOnlyFixture(t)
 			if tc.tagStore {
 				f.svc.controllerSvc.SetTagStore(newTestTagStore(t))
 			}
-			f.svc.controllerSvc.SetTagsNodeLocal(tc.nodeLocal)
 			storeRoleConfig(t, f.svc.GetConfigStore(), "child", "added-role", tc.selector, stewardtypes.StewardConfig{})
 
 			ctx := tenantScopeCtx("child")
 			resp, err := f.svc.GetConfiguration(ctx, &controllerpb.ConfigRequest{StewardId: "dev-recorded"})
 			eff, effErr := f.svc.GetEffectiveConfiguration(ctx, "child", "dev-recorded")
+			matches, matchErr := f.svc.controllerSvc.StewardMatchesSelector(ctx, "child", "dev-recorded", tc.selector)
+			assert.Equal(t, tc.selector == "os:linux", matches, "StewardMatchesSelector")
 			if tc.wantErr {
+				assert.ErrorIs(t, matchErr, errStewardTagsUnknown)
 				assert.ErrorIs(t, err, errStewardTagsUnknown)
 				assert.Nil(t, resp)
 				assert.ErrorIs(t, effErr, errStewardTagsUnknown)
@@ -898,6 +942,7 @@ func TestGetConfiguration_StewardWithoutEntry_UnknownTagsAreAnError(t *testing.T
 			require.NoError(t, err)
 			assert.Equal(t, commonpb.Status_OK, resp.Status.Code)
 			require.NoError(t, effErr)
+			require.NoError(t, matchErr)
 			assert.NotNil(t, eff)
 		})
 	}
@@ -1091,9 +1136,12 @@ func TestMemberClusters_PeerAttachedSteward(t *testing.T) {
 	require.Empty(t, svc2.ListFleetStewards(context.WithValue(ctx, ctxkeys.TenantID, "nonexistent-tenant")),
 		"sanity check: tenant-scoping actually filters ListFleetStewards")
 
-	// ListFleetStewards reads durable storage directly (ADR-031 Decision 3, Issue
-	// #3764), so MemberClusters sees the peer's cluster membership on the very
-	// first call — no separate refresh step, no populate-lag window.
+	// MemberClusters reads the steward's durable record and stored DNA, so it sees
+	// the peer's cluster membership on the very first call.
+	records := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	require.NoError(t, records.RegisterSteward(ctx, &business.StewardRecord{
+		ID: "peer-member", TenantID: "tenant-a", Status: business.StewardStatusActive}))
+	svc2.SetStewardStore(records)
 	adapter := &clusterRegistryAdapter{controllerSvc: svc2}
 	clusters := adapter.MemberClusters("peer-member")
 	require.Contains(t, clusters, "my-peer-cluster",
@@ -1272,7 +1320,7 @@ func TestStoredRoleSelector_RepeatedTerm(t *testing.T) {
 			return strings.Contains(line, "skipping role config with unparseable selector") && strings.Contains(line, r.role)
 		})
 		assert.Equal(t, !r.applies, warned, "skip warning for %q", r.role)
-		matches, err := controllerSvc.StewardMatchesSelector(ctx, reg.StewardId, r.selector)
+		matches, err := controllerSvc.StewardMatchesSelector(ctx, "msp-a", reg.StewardId, r.selector)
 		assert.Equal(t, r.applies, matches, "StewardMatchesSelector, selector %q", r.selector)
 		assert.Equal(t, r.applies, err == nil, "StewardMatchesSelector error, selector %q: %v", r.selector, err)
 	}
@@ -1335,7 +1383,7 @@ func TestStoredRoleSelector_TenantPath(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.role, func(t *testing.T) {
 			assert.Equal(t, tc.applies, resolved[tc.role+"-file"], "resolved configuration, selector %q", tc.selector)
-			matches, err := controllerSvc.StewardMatchesSelector(ctx, stewardID, tc.selector)
+			matches, err := controllerSvc.StewardMatchesSelector(ctx, "msp-a", stewardID, tc.selector)
 			require.NoError(t, err)
 			assert.Equal(t, tc.applies, matches, "StewardMatchesSelector, selector %q", tc.selector)
 			warning := "role adapter: skipping role config whose selector names another tenant" + "name" + tc.role

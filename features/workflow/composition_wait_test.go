@@ -22,6 +22,7 @@ func TestComposition_ACancelledRunEndsBeforeItsStep(t *testing.T) {
 		return Step{Name: "start", Type: StepTypeComposite, Composite: &CompositeConfig{
 			Strategy: strategy, FailurePolicy: CompositeFailurePolicyFail, Timeout: limit, Components: comps}}
 	}
+	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	slow := WorkflowComponent{Name: "slow", WorkflowName: "slow"}
 	slowWithTimeout := WorkflowComponent{Name: "slow", WorkflowName: "slow", Timeout: timeout}
 
@@ -46,7 +47,7 @@ func TestComposition_ACancelledRunEndsBeforeItsStep(t *testing.T) {
 					time.Sleep(200 * time.Millisecond)
 				}
 			}
-			e := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db")), WithRunFinishedHook(hold))
+			e := newExecutionStoreEngine(t, store, WithRunFinishedHook(hold))
 			permitEveryStep(e)
 			resolveEdited(e, Workflow{Name: "slow", Steps: []Step{delayStep("wait", time.Minute)}},
 				Workflow{Name: "quick", Steps: []Step{delayStep("wait", timeout)}})

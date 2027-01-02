@@ -7,14 +7,18 @@ code.
 
 **What works today.** A steward opens the live query stream and answers live questions,
 when the signed osquery bundle is installed in its module cache: those over the live fact kinds, which
-`cfg query` and the web page `/query` ask, and the catalog queries of
-`POST /api/v1/osquery/query`. The path of a catalog query was run with
-the real osquery binary on Linux only; the fleet suite in the merge queue
-(`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
-is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by
-itself for a query. `POST /api/v1/query` ([REST API](../../api/rest-api.md#questions-about-the-fleet))
-asks fact kinds and enforces the fact kinds of the query sets; `POST /api/v1/osquery/query` does not
-use the sets. Free queries and the use of osquery for DNA are not implemented.
+`cfg query` and the web page `/query` ask, and the raw queries of
+`POST /api/v1/query/raw` (`cfg query raw` and the same page). The fleet suite in the merge queue
+(`make test-e2e-fleet`) runs the live tests of the query runner and of the live fact kinds with the
+pinned release, on Linux. No live test sends a query through `POST /api/v1/query/raw`, and this
+repository has no record of a raw query on a Windows host. The live fact kinds were also asked of a
+Windows Server host. The macOS code is built and unit-tested; it was not run on a live host, and
+neither was a Windows client. A steward does not
+fetch the bundle by itself for a query; an operator [gives it to the devices](../../administration/operator-credentials.md#devices-need-the-osquery-module-for-live-questions). `POST /api/v1/query` ([REST API](../../api/rest-api.md#questions-about-the-fleet))
+asks fact kinds and enforces the fact kinds of the query sets. Its kinds `software` and
+`firewall_state` answer for Windows devices from their DNA, without contacting them, and ask the
+others when the kind has a query for the platform. `POST /api/v1/query/raw` takes a raw query over
+the tables of the sets that allow one. The use of osquery for DNA is not implemented.
 
 ## The rules do not trust the controller
 
@@ -25,11 +29,13 @@ can then read what the safe tables show, and nothing else, through this path.
 
 ## The way of a query
 
-1. The controller takes a catalog id and parameters (`catalog.go`), never SQL. Before it asks a
-   steward it fills the entry with the parameters and runs `Check` once for each operating system
-   in the fleet records of the targets. A steward without a known operating system gets no query and
-   is `failed`. An entry can exist for some platforms only: `installed_packages` exists only for
-   Linux.
+1. `POST /api/v1/query` takes a fact kind and filters, never SQL. Only `POST /api/v1/query/raw`
+   takes SQL, and checks it once for each distinct pair of operating system and allowed tables
+   among the targets (`CheckRaw` in `features/controller/osquery`). For a fact kind, before the
+   controller asks a steward it builds the `SELECT` of the kind for the operating system in the
+   fleet record of each target and checks it once for each operating system (`LiveQuery`). A
+   steward without a known operating system, or with one for which the kind has no query, gets no
+   query and is `not_available`.
 2. `QuerySteward` (`features/controller/osquery`) takes only a `CheckedQuery`. It sends the SQL,
    the table names and a random request id on the stream the steward holds open. An answer
    counts only when it comes on the stream of that steward and with that request id, within 10
@@ -38,6 +44,52 @@ can then read what the safe tables show, and nothing else, through this path.
    looks up and verifies the installed bundle, and runs the query. While the stream lives, it
    gives exactly one answer for each request. When the stream ends first, the query is stopped and
    there is no answer; the controller reports a disconnected steward.
+
+### A query in a cluster
+
+A steward holds its query stream with one controller node. When another node is asked and has no
+stream of the steward, it finds the holding node in the steward-routing table and calls
+`RunLiveQuery` of the internal delivery service there
+([controller operating model](../controller-operating-model.md#cluster-command-delivery--routing-table--internal-rpc--outbox-adr-031-decision-3-issue-3764)).
+Every node needs `internal_delivery_listen_addr` for this.
+
+The holding node accepts the call only with the client certificate a controller node makes for
+itself: its name is the ID of a cluster node, it carries the cluster node marker, and the signing
+CA of the cluster issued it
+([client certificates](../../security/certificate-architecture.md#client-purposeclient--certificatetypeclient-type2)).
+The holding node trusts the asking node for who may ask (tenant, roles, query set), and itself
+checks the marker, the membership, the lockdown and the query. It runs `CheckQuery` again, sends
+the query on its own stream and never asks a third node. A query that passes and a refusal are kept
+for one minute, so the same platform, tables and SQL are checked once and not for each device. A
+check that could not be made, such as one over its time limit, is made again for the next request;
+the query is `failed` with "the query could not be checked, try again".
+
+The holding node returns the answer of the steward without decoding the rows. The asked node checks
+the answer as it checks one of its own stream, with the limits below. The 10 seconds run on the
+asked node, and a caller that goes away ends the query on both nodes.
+
+A node uses a read of the cluster membership again for 2 seconds, so a node that joins or leaves
+is seen after that time at the latest. One read takes at most 2 seconds. When it fails, the node
+finds no other node and refuses their calls until a read works.
+
+When no node is found, or the holding node has no stream, the device is not connected for the
+query. When the holding node cannot be asked or does not reply, the query is `failed` and the text
+says so. A silent device has another text, "no answer in time": the holding node ends its wait
+500 ms before the time of the request ends, so that this reply arrives.
+
+The holding node logs one line at Info for each query it runs for another node: the ID of that
+node, the steward and the operator, not the SQL. A node that cannot be asked, a refused caller, a
+refused query, a query that failed for another reason and a failed membership read are logged at
+most once a minute each.
+
+A node has at most 256 queries open on other nodes at a time, over all questions, and at most 128
+of them on one node, so one node that does not reply leaves half of the places for the others. One
+more waits for a place, and is `failed` with "too many live questions to devices of other controller
+nodes are running" when less than 1 of its 10 seconds is left. Devices that do not answer hold their
+places until their time ends, so other devices of the same node can end with this text. A holding
+node runs at most 1024 queries of other nodes at a time, 128 from each of 8 nodes, and refuses one
+more at once; the asked node reports it with the same text. The asked node pings a connection that
+is silent for 10 seconds during a call and closes it when no reply comes in 5 seconds.
 
 | Outcome of the steward | Meaning | Result in the API |
 |---|---|---|
@@ -49,10 +101,18 @@ can then read what the safe tables show, and nothing else, through this path.
 | `FAILED` | the query did not run to its end | `failed` |
 
 The rows travel as one JSON text, `{"columns":[...],"rows":[[...],...]}`, so that the column names
-are sent once (`EncodeTable` and `DecodeTable` in `rows.go`). The controller does not trust that
+are sent once (`EncodeTable` and `DecodeTable` in `rows.go`). The columns are sorted by name; they
+do not keep the order of the `SELECT`. The controller does not trust that
 text. An answer with more than 256 columns, an empty, repeated or longer than 128 bytes column name,
 a row of another length than the columns, or more than the limits below is malformed: all of it is
 refused and the steward is `failed`.
+
+The query of a question with `greater` or `less` leaves out only the rows that fail for certain: a
+cell of digits that is out of the range, or a version whose first number is. The steward sends the other
+rows, and the controller compares them and counts those that are in no order
+(`features/controller/osquery/filters.go`). Versions with another character than digits and dots come last
+in the answer, so the limit on the rows cuts them first. Rows that the controller leaves out take nothing
+of the limits for one question and for one steward in it.
 
 | Limit | Value | What happens |
 |---|---|---|
@@ -60,7 +120,7 @@ refused and the steward is `failed`.
 | Size of an answer | 4 MiB as sent | the steward cuts, `partial` |
 | Rows of all stewards for one question | 32 MiB as the API returns them | the controller keeps the rows that fit, `partial`; the reason names the whole question |
 | Rows of one steward in it | 8 MiB of the 32 | same; so one device cannot take the place of all others |
-| Questions at the same time | 8 for each controller node | one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward |
+| Questions at the same time | 8 for each controller node, raw queries at most 4 of them | one more gets 503 `QUERY_BUSY` and reaches no steward |
 | Queries of one steward | one at a time, 30 in a minute | one more gets `BUSY` |
 | Requests to one steward | 120 in a minute, refused ones too | one more ends the stream; the steward opens it again at its slowest pace |
 
@@ -77,6 +137,31 @@ only how many bytes it was.
 When the certificate of a steward is revoked, the controller ends its open stream at the next check
 (every 30 seconds). When a steward goes into report-only mode it closes the stream itself, so no
 operator can query a locked host this way.
+
+## A question of a workflow run
+
+`AskForRun` (`osquery.RunAsker` in `features/controller/osquery`, implemented by the controller's
+API server) answers a question for a workflow run or an agent run as `POST /api/v1/query` answers a
+person. It has no HTTP route, and no workflow step calls it. Controller code that starts or carries
+the run fills in the run, workflow, tenant and query set ids; only the question and its targets may
+come from the input of the workflow. A run asks fact kinds only: there is no field for raw SQL.
+
+- The query set is named by the run, with no default. It is a shipped set or one that a role of the
+  run's tenant could name; a set that is not shipped is read from the store for each question.
+- Only the devices of the run's own tenant are asked, never those of a tenant below it. A selector
+  that names another tenant is refused, and a device id of another tenant counts as unknown.
+- When the controller cannot read the stored DNA of a device, or the tags it keeps for a device, a
+  selector that needs them cannot tell whether it matches. The answer then has a note with the
+  number of these devices, one note for each of the two causes that occurs. A person gets at most 50
+  ids for each cause in the headers
+  [`X-Stewards-Undecided` and `X-Stewards-Undecided-Tags`](../../api/rest-api.md#undecided-stewards).
+- Each workflow may ask 600 questions a minute in a tenant, the limit that the shipped role for
+  agent accounts starts with. A changed role does not change it. It is counted apart from accounts,
+  on all controller nodes that share a rate counter store, else on each node by itself. The alarm on
+  unusual use names it as a workflow.
+- The audit record, stored in the run's tenant before anything is asked, names the workflow, the run
+  and the query set.
+- A refusal is one of the errors of `runs.go`, told apart with `errors.Is`.
 
 ## Safe-table review
 
@@ -148,6 +233,13 @@ that path. The review lists such columns as `NoName` (a query may not name them)
 reason of the table covers what they do). A test compares the review with
 the table definitions of the release and fails when a table, or a column that the release marks as steering, has no entry. A column
 that may not even be read is `NoRead`: a query may not name it, and may not use `*` over its table.
+A column that holds a number, but that osquery uses as text, is `Number`: `pid` in `processes`,
+`process_open_files`, `process_open_sockets`, `process_memory_map` and `process_namespaces`. A query
+may name it only as a whole function argument, alone as a column of the result or of a subquery in `FROM`,
+in `GROUP BY`, `ORDER BY` and `USING`, and in a comparison that stands where a condition starts, for example after `WHERE`, `ON`, `AND` or `(`: `=`, `<>`, `<` and the like with 1 to 18 digits
+or another `pid`, `IN` with a list of such numbers, `IS NULL`, `IS NOT NULL`, and `GLOB` with a text. In a query with
+`UNION`, `EXCEPT` or `INTERSECT` it may not be a column of the result, stand in `USING` or be compared with
+another `pid`, and `*` is not allowed. `CAST(pid AS INTEGER)` is allowed wherever a value is.
 
 A query set holds tables without a platform. It can hold a table that is safe on one platform and
 risky or closed on another; the query check of the platform refuses it there.

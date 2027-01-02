@@ -78,10 +78,10 @@ func TestFullRemovalOrder(t *testing.T) {
 	r := newRemovalRun(t)
 	hooked := []error{errors.New("not called")}
 
-	require.NoError(t, r.f.run(func(err error) error {
+	require.NoError(t, r.f.run(func(err error) {
 		hooked = []error{err}
+		_ = r.call("hook")
 		assert.Equal(t, []string{"identity"}, r.left(), "the identity is still there for the report")
-		return r.call("hook")
 	}))
 
 	assert.Equal(t, fullOrder, r.calls)
@@ -94,16 +94,6 @@ func TestFullRemovalOfACleanDeviceDoesNotStopAnything(t *testing.T) {
 	r.state = service.ServiceStatus{}
 	require.NoError(t, r.f.run(nil))
 	assert.NotContains(t, r.calls, "stop")
-}
-
-func TestFullRemovalHookKeepsTheIdentity(t *testing.T) {
-	r := newRemovalRun(t)
-	stop := errors.New("shutting down")
-
-	err := r.f.run(func(error) error { return stop })
-
-	assert.ErrorIs(t, err, stop)
-	assert.Equal(t, []string{"identity"}, r.left())
 }
 
 func TestFullRemovalFailures(t *testing.T) {
@@ -129,9 +119,9 @@ func TestFullRemovalFailures(t *testing.T) {
 			r.fail[step] = boom
 			var reported error
 
-			err := r.f.run(func(e error) error {
+			err := r.f.run(func(e error) {
 				reported = e
-				return r.call("hook")
+				_ = r.call("hook")
 			})
 
 			assert.ErrorIs(t, err, boom)
@@ -218,16 +208,12 @@ func TestWaitForNoAgent(t *testing.T) {
 }
 
 func TestRefuseToRunFromTheInstallFolder(t *testing.T) {
-	install, job := `C:\Program Files\CFGMS`, `C:\Program Files\CFGMS-Removal`
-	err := refuseInstalledExe(install+`\cfgms-steward.exe`, install, job)
+	install := `C:\Program Files\CFGMS`
+	err := refuseInstalledExe(install+`\cfgms-steward.exe`, install)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "run a copy from another folder")
-	err = refuseInstalledExe(job+`\cfgms-steward.exe`, install, job)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "use another copy")
-	assert.NoError(t, refuseInstalledExe(`C:\Temp\cfgms-steward.exe`, install, job))
-	// Elsewhere a running program can be deleted.
-	assert.NoError(t, refuseInstalledExe("/opt/cfgms-removal/cfgms-steward", "", "/opt/cfgms-removal"))
+	assert.NoError(t, refuseInstalledExe(`C:\Temp\cfgms-steward.exe`, install))
+	assert.NoError(t, refuseInstalledExe("/usr/local/bin/cfgms-steward", ""))
 }
 
 func TestAllNeedsPurge(t *testing.T) {

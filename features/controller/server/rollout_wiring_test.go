@@ -89,9 +89,7 @@ func TestWireRolloutStore_StorePresentWiresServerAndEndpoint(t *testing.T) {
 
 func TestWireRolloutStore_NilArgumentsAreNoops(t *testing.T) {
 	t.Parallel()
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/rollout-wiring-nil.db")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	sm := interfaces.NewStorageManagerFromStores(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	sm.SetRolloutStore(newMemoryRolloutStore())
 
 	assert.NotPanics(t, func() { wireRolloutStore(nil, sm, logging.NewNoopLogger()) })
@@ -120,9 +118,7 @@ func TestWireRolloutStore_SweepsOrphanedRollouts(t *testing.T) {
 	seed("peer-active", "node-b-0002", business.RolloutStatusInProgress)
 	seed("local-done", "", business.RolloutStatusCompleted)
 
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/rollout-sweep.db")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	sm := interfaces.NewStorageManagerFromStores(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	sm.SetRolloutStore(store)
 	httpServer := newBareAPIServer(t)
 
@@ -157,9 +153,7 @@ func (rolloutListFailStore) ListInProgressRollouts(context.Context) ([]*business
 // warning: the store is still wired and wireRolloutStore returns.
 func TestWireRolloutStore_FailedSweepDoesNotBlockWiring(t *testing.T) {
 	t.Parallel()
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/rollout-sweep-fail.db")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	sm := interfaces.NewStorageManagerFromStores(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	store := rolloutListFailStore{newMemoryRolloutStore()}
 	sm.SetRolloutStore(store)
 	httpServer := newBareAPIServer(t)
@@ -175,7 +169,7 @@ func TestWireRolloutStore_FailedSweepDoesNotBlockWiring(t *testing.T) {
 // binary approval store over the config store and sets it on the API server, so the
 // approval checks on dispatch, rollout start and self-fetch have a store to read.
 func TestStewardBinaryApprovalStoreWiredAtStartup(t *testing.T) {
-	srv, _ := rolloutWiringServer(t)
+	srv, _ := sharedServer(t, plainShape)
 	assert.NotNil(t, srv.httpServer.StewardBinaryApprovalStore())
 
 	// Without a config store nothing is wired: the approval checks stay closed.

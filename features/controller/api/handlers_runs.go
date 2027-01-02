@@ -440,7 +440,7 @@ func (s *Server) searchAuthorizedRunTargets(w http.ResponseWriter, r *http.Reque
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
 		return nil, false
 	}
-	devices, err := s.fleetQuery.Search(r.Context(), filter)
+	devices, err := s.searchFleetForAction(w, r, filter, "POST /api/v1/runs/command")
 	if err != nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
 		return nil, false
@@ -1643,9 +1643,8 @@ func (s *Server) payloadAuditDetails(ctx context.Context, tenantID string, paylo
 }
 
 // emitOperatorPayloadDispatchAudit records an operator payload dispatch attempt —
-// accepted or rejected, either credential path — via audit.NewEventBuilder, mirroring
-// emitOsqueryAudit's field shape (handlers_osquery.go). It is a no-op when auditManager
-// is nil.
+// accepted or rejected, either credential path — via audit.NewEventBuilder. It is a no-op
+// when auditManager is nil.
 //
 // The payload is recorded as a digest keyed with a controller secret, never as literal
 // text (payloadAuditDetails). An operator payload is arbitrary operator-authored script
@@ -1656,8 +1655,7 @@ func (s *Server) payloadAuditDetails(ctx context.Context, tenantID string, paylo
 //
 // Every steward reference in targets is already a cfg-declared resource id (steward ID),
 // never a live hostname. Target entries beyond the first 10 are counted but not
-// individually recorded, to keep audit record size bounded — the same cap
-// emitOsqueryAudit applies.
+// individually recorded, to keep audit record size bounded.
 func (s *Server) emitOperatorPayloadDispatchAudit(ctx context.Context, tenantID, callerID string, payload auditedPayload, credentialID string, targets []string, runID string, result business.AuditResult, rejectionReason string, extra ...auditDetail) {
 	if s.auditManager == nil {
 		return

@@ -111,26 +111,10 @@ func liveScanRoots([]string) []string {
 }
 
 // liveLeftovers names what a full removal left that is not a path: a daemon
-// or a removal job that is still loaded.
+// that is still loaded.
 func liveLeftovers() []string {
-	var left []string
-	for _, label := range []string{liveStewardLabel, liveRemovalLabel} {
-		if err := exec.Command("launchctl", "print", "system/"+label).Run(); err == nil { // #nosec G204 -- test: fixed launchctl verb and labels
-			left = append(left, "launchd job "+label)
-		}
+	if err := exec.Command("launchctl", "print", "system/"+liveStewardLabel).Run(); err == nil { // #nosec G204 -- test: fixed launchctl verb and label
+		return []string{"launchd job " + liveStewardLabel}
 	}
-	return left
-}
-
-// liveRemovalFolder is the folder of the detached removal job, and liveRemovalRemainder
-// the folder that a remote removal may leave until the next restart: none on macOS.
-const (
-	liveRemovalFolder    = "/opt/cfgms-removal"
-	liveRemovalRemainder = ""
-	liveRemovalLabel     = "com.cfgms.agent-removal"
-)
-
-// liveRemovalJobDiagnostics is launchd's view of the removal job.
-func liveRemovalJobDiagnostics() [][2]string {
-	return [][2]string{{"removal job", liveCommandOutput("launchctl", "print", "system/"+liveRemovalLabel)}}
+	return nil
 }

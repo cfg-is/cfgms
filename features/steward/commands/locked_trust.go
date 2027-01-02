@@ -606,7 +606,6 @@ func (h *Handler) stepOuterSignature(c *lockedCall) (string, error) {
 	// A digits-only script_id would otherwise arrive decoded as a number; the run
 	// signature binds it as the string the controller sent.
 	restoreRawStringParams(c.signed, []string{"script_id"})
-	restoreRemovalExecutionID(c.signed)
 	return "", nil
 }
 

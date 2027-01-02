@@ -353,27 +353,21 @@ func (s *Server) reportingSteward(w http.ResponseWriter, r *http.Request) (strin
 		s.writeErrorResponse(w, http.StatusUnauthorized, "A steward mTLS certificate is required", "AUTHENTICATION_REQUIRED")
 		return "", false
 	}
-	peer := r.TLS.PeerCertificates[0]
-	stewardID := peer.Subject.CommonName
-	if _, err := s.certManager.IsRevoked(peer.SerialNumber.String()); err != nil {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Certificate status unavailable", "SERVICE_UNAVAILABLE")
-		return "", false
-	}
-	if _, err := s.readStewardRecord(r.Context(), stewardID); err != nil {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet store unavailable", "SERVICE_UNAVAILABLE")
-		return "", false
-	}
-	if _, ok := s.stewardTenantFromPeerCertificate(r); !ok {
+	if _, err := s.stewardTenantFromPeerCertificate(r); errors.Is(err, errNotRegisteredSteward) {
 		s.writeErrorResponse(w, http.StatusForbidden, "A registered steward mTLS certificate is required", "FORBIDDEN")
 		return "", false
+	} else if err != nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Steward certificate could not be checked", "SERVICE_UNAVAILABLE")
+		return "", false
 	}
-	return stewardID, true
+	return r.TLS.PeerCertificates[0].Subject.CommonName, true
 }
 
 // retireRemovedSteward retires the identity of a steward whose agent is removed and
 // audits it under the person who asked for the removal. Only a steward that may
 // still connect is retired, so that a ban or an earlier retirement stays as it is. An
-// identity that moves to another device at the same time keeps its status.
+// identity that moved to another device before the last read here keeps its status. When
+// that read fails the status goes back too, so that the same report retires it again.
 func (s *Server) retireRemovedSteward(ctx context.Context, stewardID string, removal *business.StewardRemoval) error {
 	// A device that hangs up must not leave the retirement half done.
 	ctx = context.WithoutCancel(ctx)
@@ -390,13 +384,9 @@ func (s *Server) retireRemovedSteward(ctx context.Context, stewardID string, rem
 		return err
 	}
 	after, err := s.stewardStore.GetSteward(ctx, stewardID)
-	if err != nil {
-		return err
-	}
-	if !holdsFinished(after, removal.ID) {
-		// The identity was moved between the read and the retirement.
-		_, err = s.stewardStore.TransitionStewardStatus(ctx, stewardID, record.Status, business.StewardStatusDeregistered)
-		return err
+	if err != nil || !holdsFinished(after, removal.ID) {
+		_, backErr := s.stewardStore.TransitionStewardStatus(ctx, stewardID, record.Status, business.StewardStatusDeregistered)
+		return errors.Join(err, backErr)
 	}
 	s.releaseRetiredSteward(ctx, stewardID, record)
 	actor := agentremoval.Person(removal.RequestedBy)

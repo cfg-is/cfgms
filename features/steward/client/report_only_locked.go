@@ -121,7 +121,6 @@ func (c *TransportClient) EnableLockedTools(cfg LockedToolsConfig) error {
 	handler.RegisterExecuteScriptHandler()
 	handler.RegisterOpenTerminalHandler(&terminalDialer{c: c})
 	handler.RegisterStewardActionHandler()
-	c.wireRemoval(handler)
 	if cfg.DisableRemoteTerminal || c.remoteTerminalDisabled {
 		handler.DisableRemoteTerminal()
 	}
@@ -136,12 +135,6 @@ func (c *TransportClient) EnableLockedTools(cfg LockedToolsConfig) error {
 	})
 	trust.ReportBakedState()
 	return nil
-}
-
-// wireRemoval gives handler what steward.remove runs with.
-func (c *TransportClient) wireRemoval(handler *commands.Handler) {
-	handler.SetRemover(c.remover)
-	handler.SetRemovalHost(commands.RemovalHost{Locked: c.IsReportOnly, Lifetime: c.untilDisconnect})
 }
 
 // setLockedToolsReason records (or, for "", clears) the locked-tools health reason.
@@ -163,7 +156,7 @@ func (c *TransportClient) refreshLockedRevocation(ctx context.Context, trust *co
 	if err != nil {
 		return err
 	}
-	httpClient, err := c.buildHTTPClientForUpgrade()
+	httpClient, err := c.buildControllerHTTPClient()
 	if err != nil {
 		return err
 	}
@@ -187,7 +180,7 @@ func (c *TransportClient) startLockedRevocationRefresh(ctx context.Context) {
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
-	httpClient, err := c.buildHTTPClientForUpgrade()
+	httpClient, err := c.buildControllerHTTPClient()
 	if err != nil {
 		c.logger.Warn("Revocation manifest fetch disabled: cannot build mTLS HTTP client",
 			"error", logging.SanitizeLogValue(err.Error()))

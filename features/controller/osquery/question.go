@@ -4,6 +4,7 @@
 package osquery
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -94,8 +95,26 @@ func (f Filter) validate(kind FactKind) error {
 		return questionError("the value of column %s is not valid UTF-8", f.Column)
 	case strings.ContainsFunc(f.Value, unicode.IsControl):
 		return questionError("the value of column %s holds a control character", f.Column)
-	case f.Op.numeric() && !isNumber(f.Value):
+	case f.Op.numeric():
+		return f.validateOrdered(kind.order(f.Column))
+	}
+	return nil
+}
+
+// validateOrdered checks a filter with greater or less on a column with the order.
+func (f Filter) validateOrdered(order ColumnOrder) error {
+	switch {
+	case order == "":
+		return questionError("the operators greater and less need a column of numbers or versions, and %s holds text", f.Column)
+	case order == OrderNumber && !isNumber(f.Value):
 		return questionError("the operator %s needs a number", f.Op)
+	case order == OrderVersion && !isVersion(f.Value):
+		return questionError("the operator %s needs a version for the column %s: whole numbers of at most %d digits "+
+			"with dots between them, such as 10.0.19045", f.Op, f.Column, maxPartDigits)
+	case order == OrderRelease && !isRelease(f.Value):
+		return questionError("the operator %s needs a version for the column %s: whole numbers of at most %d digits "+
+			"with dots between them, such as 10.0.19045, and after them nothing or a space, -, + or _ and more text",
+			f.Op, f.Column, maxPartDigits)
 	}
 	return nil
 }
@@ -123,7 +142,7 @@ func (q Question) LiveQuery(platform string) (*osquerymodule.CheckedQuery, error
 	// The value is the cause when the same filter passes with another value.
 	for _, filter := range q.Filters {
 		_, refusal := check([]Filter{filter})
-		if refusal == nil {
+		if !errors.Is(refusal, osquerymodule.ErrQueryRefused) {
 			continue
 		}
 		plain := filter
@@ -136,13 +155,35 @@ func (q Question) LiveQuery(platform string) (*osquerymodule.CheckedQuery, error
 }
 
 // questionSQL is the text a device gets: the SELECT of the kind with the filters. A row
-// that says the device cannot tell the fact passes every filter.
+// that says the device cannot tell the fact passes every filter. Rows that are the same in
+// all columns come once: osquery can have a row for each of several things that no column
+// tells apart, such as a socket in two network namespaces. Versions with another character
+// than digits and dots come last, so that a limit on the rows cuts them first.
 func questionSQL(kind FactKind, live LiveQuery, filters []Filter) string {
-	if live.Unable == "" || len(filters) == 0 {
-		return filteredSQL(kind, live.SQL, filters)
+	names := columnNames(kind)
+	var conditions, last []string
+	for _, filter := range filters {
+		order := kind.order(filter.Column)
+		conditions = append(conditions, filter.conditionSQL(order))
+		if filter.Op.numeric() && order == OrderVersion {
+			last = append(last, filter.cellSQL()+" GLOB '*[^0-9.]*'")
+		}
 	}
-	return "SELECT " + unableColumn + ", " + strings.Join(columnNames(kind), ", ") + " FROM (" + live.SQL + ") WHERE " +
-		unableColumn + " <> '' OR (" + conditionsSQL(filters) + ")"
+	condition := strings.Join(conditions, " AND ")
+	if live.Unable != "" {
+		names = append([]string{unableColumn}, names...)
+		if condition != "" {
+			condition = unableColumn + " <> '' OR (" + condition + ")"
+		}
+	}
+	text := "SELECT DISTINCT " + strings.Join(names, ", ") + " FROM (" + live.SQL + ")"
+	if condition != "" {
+		text += " WHERE " + condition
+	}
+	if last = slices.Compact(last); len(last) > 0 {
+		text += " ORDER BY " + strings.Join(last, ", ")
+	}
+	return text
 }
 
 // takeUnable takes unableColumn out of the table and returns the reason why the device
@@ -163,6 +204,16 @@ func takeUnable(table *Table) string {
 	return reason
 }
 
+// order returns the order of the column of the kind.
+func (k FactKind) order(column string) ColumnOrder {
+	for _, c := range k.Columns {
+		if c.Name == column {
+			return c.Order
+		}
+	}
+	return ""
+}
+
 // unableReasons holds the Unable texts of all kinds.
 var unableReasons = func() map[string]bool {
 	reasons := map[string]bool{}
@@ -176,14 +227,6 @@ var unableReasons = func() map[string]bool {
 	return reasons
 }()
 
-// filteredSQL selects the columns of the kind from its SELECT, with the filters.
-func filteredSQL(kind FactKind, sql string, filters []Filter) string {
-	if len(filters) == 0 {
-		return sql
-	}
-	return "SELECT " + strings.Join(columnNames(kind), ", ") + " FROM (" + sql + ") WHERE " + conditionsSQL(filters)
-}
-
 func columnNames(kind FactKind) []string {
 	names := make([]string, len(kind.Columns))
 	for i, column := range kind.Columns {
@@ -192,10 +235,24 @@ func columnNames(kind FactKind) []string {
 	return names
 }
 
-func conditionsSQL(filters []Filter) string {
-	conditions := make([]string, len(filters))
-	for i, filter := range filters {
-		conditions[i] = filter.condition()
+// keepPassing leaves the rows that pass the filters of q, and returns the number of those
+// that were not compared, when q has greater or less: the query of a device leaves rows to
+// the controller then. The table has a list of its own after that, so the rows that are
+// left out take no memory.
+func keepPassing(q Question, table *Table) int {
+	judge := q.rowJudge()
+	if judge == nil {
+		return 0
 	}
-	return strings.Join(conditions, " AND ")
+	notCompared, passing := 0, [][]string{}
+	for _, row := range table.Rows {
+		switch judge(table.Columns, row) {
+		case passes:
+			passing = append(passing, row)
+		case undecided:
+			notCompared++
+		}
+	}
+	table.Rows = passing
+	return notCompared
 }

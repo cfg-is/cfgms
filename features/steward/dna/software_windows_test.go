@@ -54,13 +54,12 @@ func TestWindowsSoftwareCollector_CollectOS(t *testing.T) {
 	assert.Greater(t, build, 0, "windows_build_number must be a positive build number")
 
 	// CurrentMajorVersionNumber / CurrentMinorVersionNumber exist on Windows 10 /
-	// Server 2016 and later, so the composed version string must be present.
+	// Server 2016 and later, and the update revision (UBR) too, so
+	// the composed version must be present and end in the revision.
 	version, ok := attrs["windows_version"]
 	require.True(t, ok, "windows_version must be set")
-	assert.Regexp(t, regexp.MustCompile(`^\d+\.\d+\.\d+$`), version,
-		"windows_version must be major.minor.build")
-	assert.True(t, strings.HasSuffix(version, "."+attrs["windows_build_number"]),
-		"windows_version %q must end in the build number %q", version, attrs["windows_build_number"])
+	assert.Regexp(t, regexp.MustCompile(`^\d+\.\d+\.`+attrs["windows_build_number"]+`\.\d+$`), version,
+		"windows_version must be major.minor.build.revision")
 
 	// Always set: "0" when no service pack is recorded (Windows 10+).
 	assert.NotEmpty(t, attrs["windows_service_pack"], "windows_service_pack must always be set")
@@ -514,4 +513,28 @@ func TestParseWindowsFeaturesCSV(t *testing.T) {
 			assert.Empty(t, parseWindowsFeaturesCSV(in), name)
 		}
 	})
+}
+
+func TestWindowsCollectOSVersion(t *testing.T) {
+	col := &WindowsSoftwareCollector{}
+	attrs := make(map[string]string)
+	require.NoError(t, col.CollectOSVersion(context.Background(), attrs))
+	for _, key := range []string{"windows_caption", "windows_build_number", "windows_version"} {
+		assert.NotEmpty(t, attrs[key], key)
+	}
+	assert.Len(t, attrs, 3, "the light read gives only the version")
+
+	full := make(map[string]string)
+	col.collectOSVersion(full)
+	for key, value := range attrs {
+		assert.Equal(t, value, full[key], key)
+	}
+}
+
+func TestWindowsCollectCPU_CountsActiveProcessors(t *testing.T) {
+	attrs := make(map[string]string)
+	require.NoError(t, (&WindowsHardwareCollector{}).CollectCPU(context.Background(), attrs))
+	count, err := strconv.Atoi(attrs["cpu_count"])
+	require.NoError(t, err)
+	assert.Positive(t, count)
 }

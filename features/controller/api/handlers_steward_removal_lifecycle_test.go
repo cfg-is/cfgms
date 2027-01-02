@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -230,6 +229,7 @@ func TestBanTamperedSteward_EndsTheRemoval(t *testing.T) {
 	env := newTamperEnv(t)
 	wireRemovalEnding(env.cloneEnv)
 	env.addTampered(t, "s-rm-ban", cloneTenant, cloneDeviceA, time.Minute)
+	env.issueClientCerts(t, "s-rm-ban", 1)
 	putRemoval(t, env.steward, "s-rm-ban", business.StewardRemovalSigning)
 
 	rec := env.post(env.server.handleBanTamperedSteward, "ban", "s-rm-ban", cloneTenant, nil)
@@ -241,10 +241,26 @@ func TestBanTamperedSteward_EndsTheRemoval(t *testing.T) {
 	requireRemovalAudit(t, env.auditActions(t, "steward.removal_cancelled"), "s-rm-ban", "operator")
 }
 
+// A ban whose current certificate is not known is in force too.
+func TestBanTamperedSteward_EndsTheRemovalWhenItsCertificateIsNotKnown(t *testing.T) {
+	env := newTamperEnv(t)
+	wireRemovalEnding(env.cloneEnv)
+	env.addSteward(t, "s-rm-ban-u", cloneTenant, cloneDeviceA, business.StewardStatusTampered)
+	putRemoval(t, env.steward, "s-rm-ban-u", business.StewardRemovalSigning)
+
+	rec := env.post(env.server.handleBanTamperedSteward, "ban", "s-rm-ban-u", cloneTenant, nil)
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), stewardCertificatesNotFoundCode)
+
+	assert.Equal(t, business.StewardRemovalCancelled, removalOf(t, env.steward, "s-rm-ban-u").State)
+	requireRemovalAudit(t, env.auditActions(t, "steward.removal_cancelled"), "s-rm-ban-u", "operator")
+}
+
 func TestRotateCredentials_EndsTheRemoval(t *testing.T) {
 	env := newCloneEnv(t)
 	wireRemovalEnding(env)
 	env.addSteward(t, "steward-rm-rot", cloneTenant, cloneDeviceA, business.StewardStatusActive)
+	env.issueClientCerts(t, "steward-rm-rot", 1)
 	putRemoval(t, env.steward, "steward-rm-rot", business.StewardRemovalStarted)
 
 	rec := callClone(env.server.handleRotateCredentials, http.MethodPost, "/", map[string]string{"id": "steward-rm-rot"}, cloneTenant, nil)
@@ -254,6 +270,45 @@ func TestRotateCredentials_EndsTheRemoval(t *testing.T) {
 	assert.Equal(t, business.StewardRemovalFailed, removal.State)
 	assert.Contains(t, removal.Reason, "the steward's credentials were rotated")
 	requireRemovalAudit(t, env.auditActions(t, "steward.removal_failed"), "steward-rm-rot", "operator")
+}
+
+// The certificates are revoked also when the record cannot be archived afterwards.
+func TestRotateCredentials_EndsTheRemovalWhenTheArchiveIsRefused(t *testing.T) {
+	f := newRevocationCluster(t)
+	addActive(t, f)
+	serial := provisionedSerial(t, f.first, revSubject)
+	env := f.env(f.second).cloneEnv
+	wireRemovalEnding(env)
+	putRemoval(t, env.steward, revSubject, business.StewardRemovalSent)
+	store := f.second.failRecords()
+	store.prefixes = []string{}
+	store.beforeList = func() {
+		require.NoError(t, env.steward.UpdateStewardStatus(context.Background(), revSubject, business.StewardStatusRevoked))
+	}
+
+	rec := rotateOn(f.second, cloneTenant, revSubject)
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+
+	f.requireRevocation(t, true, serial)
+	assert.Equal(t, business.StewardRemovalFailed, removalOf(t, env.steward, revSubject).State)
+	requireRemovalAudit(t, env.auditActions(t, "steward.removal_failed"), revSubject, "operator")
+}
+
+// A retirement that could not be checked is taken back, and the next report does all of it.
+func TestStewardRemovalReport_RepeatedAfterTheRetirementWasNotRead(t *testing.T) {
+	n := newRemovalX509Node(t)
+	id := n.request(removalSteward).ID
+	status := n.record(removalSteward).Status
+	n.store.beforeRetire = func() { n.store.failRead = true }
+
+	require.Equal(t, http.StatusServiceUnavailable, n.report(n.stewardCert(removalSteward), finishedReport(id)).Code)
+	n.store.failRead = false
+	assert.Equal(t, status, n.record(removalSteward).Status)
+	assert.Empty(t, n.auditEntries("steward.decommissioned"))
+
+	require.Equal(t, http.StatusNoContent, n.report(n.stewardCert(removalSteward), finishedReport(id)).Code)
+	assert.Equal(t, business.StewardStatusDeregistered, n.record(removalSteward).Status)
+	assert.Len(t, n.auditEntries("steward.decommissioned"), 1)
 }
 
 // An identity that moves to another device while a report retires the steward keeps
@@ -316,6 +371,7 @@ func TestMoveIdentity_AuditsTheEndedRemoval(t *testing.T) {
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-rm-mv", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	env.addPending(t, "pending-rm-mv", cloneTenant, "steward-rm-mv", cloneDeviceB)
+	env.issueClientCerts(t, "steward-rm-mv", 1)
 	putRemoval(t, env.steward, "steward-rm-mv", business.StewardRemovalStarted)
 
 	rec := callClone(env.server.handleMoveIdentity, http.MethodPost, "/", map[string]string{"id": "steward-rm-mv"},
@@ -347,24 +403,19 @@ func TestMoveIdentity_UndoneAfterTheCallerHungUp(t *testing.T) {
 			env.addSteward(t, id, cloneTenant, cloneDeviceA, business.StewardStatusActive)
 			env.addPending(t, "pending-rm-un", cloneTenant, id, cloneDeviceB)
 			putRemoval(t, env.steward, id, state)
-			ctx, hangUp := context.WithCancel(context.Background())
-			defer hangUp()
-			env.server.pendingStore = changingPendingStore{env.server.pendingStore, hangUp}
-			record, err := env.steward.GetSteward(ctx, id)
-			require.NoError(t, err)
-			entry, err := env.server.pendingStore.GetPendingByID(ctx, "pending-rm-un")
-			require.NoError(t, err)
+			rec := callClone(func(w http.ResponseWriter, r *http.Request) {
+				ctx, hangUp := context.WithCancel(r.Context())
+				defer hangUp()
+				env.server.pendingStore = changingPendingStore{env.server.pendingStore, hangUp}
+				env.server.handleMoveIdentity(w, r.WithContext(ctx))
+			}, http.MethodPost, "/", map[string]string{"id": id}, cloneTenant, map[string]string{"pending_id": "pending-rm-un"})
 
-			rec := httptest.NewRecorder()
-			_, ok := env.server.rebindAndApproveMove(ctx, rec, "person-1", record, entry)
-
-			require.False(t, ok)
 			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 			after, err := env.steward.GetSteward(context.Background(), id)
 			require.NoError(t, err)
 			assert.Equal(t, cloneDeviceA, after.DeviceID)
 			assert.Equal(t, business.StewardRemovalCancelled, after.Removal.State)
-			requireRemovalAudit(t, env.auditActions(t, "steward.removal_cancelled"), id, "person-1")
+			requireRemovalAudit(t, env.auditActions(t, "steward.removal_cancelled"), id, "operator")
 		})
 	}
 }

@@ -422,11 +422,11 @@ func (h *WorkflowHandler) publishedVersionToShare(ctx context.Context, w http.Re
 }
 
 // refuseUnverifiedShare answers a share whose version, or a version it binds, does not
-// verify: 409 WORKFLOW_PUBLICATION_NOT_VERIFIED with message, or 503 when the versions it
-// binds could not be read (workflow.ErrBoundWorkflowsUnavailable), which finds nothing
-// wrong with the version.
+// verify: 409 WORKFLOW_PUBLICATION_NOT_VERIFIED with message, or 503 when the check could not
+// be made (workflow.ErrPublicationCheckUnavailable, workflow.ErrBoundWorkflowsUnavailable),
+// which finds nothing wrong with the version.
 func (h *WorkflowHandler) refuseUnverifiedShare(w http.ResponseWriter, err error, message string) {
-	if errors.Is(err, workflow.ErrBoundWorkflowsUnavailable) {
+	if errors.Is(err, workflow.ErrPublicationCheckUnavailable) || errors.Is(err, workflow.ErrBoundWorkflowsUnavailable) {
 		h.sendError(w, http.StatusServiceUnavailable, "workflow sharing not available")
 		return
 	}

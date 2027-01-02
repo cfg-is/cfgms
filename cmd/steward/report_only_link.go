@@ -48,12 +48,6 @@ var (
 //
 // It reads, and never writes, the installer CA file.
 func reportOnlyAnchor(id *StewardIdentity, trustSrc TrustSource, logger logging.Logger) (string, error) {
-	return reportOnlyAnchorFrom(id, trustSrc, func() string { return resolveRegistrationCACertPath(logger) })
-}
-
-// reportOnlyAnchorFrom is reportOnlyAnchor with the installer CA file that
-// installerCA names.
-func reportOnlyAnchorFrom(id *StewardIdentity, trustSrc TrustSource, installerCA func() string) (string, error) {
 	identityCA, err := verifyPersistedCA(id.CACertPEM, id.CAPinFingerprint)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errReportOnlyAnchor, err)
@@ -62,12 +56,12 @@ func reportOnlyAnchorFrom(id *StewardIdentity, trustSrc TrustSource, installerCA
 		return identityCA, nil
 	}
 
-	path := installerCA()
+	path := resolveRegistrationCACertPath(logger)
 	if path == "" {
 		return "", fmt.Errorf("%w: install-pinned steward has no installer CA", errReportOnlyAnchor)
 	}
-	// #nosec G304 -- the installer CA option or the fixed service CA path, as
-	// resolveRegistrationCACertPath gives it.
+	// #nosec G304 -- path comes from resolveRegistrationCACertPath: the explicit
+	// installer CA option or the fixed service CA path.
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("%w: installer CA unreadable", errReportOnlyAnchor)
@@ -130,9 +124,7 @@ func connectReportOnlyLink(ctx context.Context, certStoreDir string, trustSrc Tr
 		return nil, err
 	}
 
-	httpsBase := resolveControllerHTTPSBaseURL(opts.controllerURL, logger)
-
-	tc, err := client.NewTransportClient(&client.TransportConfig{
+	tc, err := newTransportClient(&client.TransportConfig{
 		ReportOnly:            true,
 		ControllerURL:         id.TransportAddress,
 		CACertPEM:             anchorPEM,
@@ -145,9 +137,7 @@ func connectReportOnlyLink(ctx context.Context, certStoreDir string, trustSrc Tr
 		Logger:       logger,
 		// The revocation manifest for locked operator actions is fetched from
 		// here and verified against the baked root alone.
-		ControllerHTTPSBaseURL: httpsBase,
-		// Locked, it runs only with a person's signature (features/steward/commands).
-		Remover: newAgentRemover(httpsBase, certStoreDir, logger),
+		ControllerHTTPSBaseURL: resolveControllerHTTPSBaseURL(opts.controllerURL, logger),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("report-only link: failed to create client: %w", err)

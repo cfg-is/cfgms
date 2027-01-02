@@ -58,8 +58,7 @@ func newApprovalFixtureOver(t *testing.T, wrap func(business.ApprovalStore) busi
 	sm := pkgtesting.SetupTestStorage(t)
 	require.NotNil(t, sm.GetApprovalStore())
 	store := wrap(sm.GetApprovalStore())
-	setTestSecretsEnv(t)
-	secrets := newGrantSecretStore(t)
+	secrets := newGrantSecretStore(t, testConfig(t))
 
 	logger := logging.NewNoopLogger()
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, secrets, nil, nil, nil, nil,

@@ -24,6 +24,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	DeliveryService_DeliverCommand_FullMethodName      = "/cfgms.clusterdelivery.DeliveryService/DeliverCommand"
 	DeliveryService_ReportCommandEvents_FullMethodName = "/cfgms.clusterdelivery.DeliveryService/ReportCommandEvents"
+	DeliveryService_RunLiveQuery_FullMethodName        = "/cfgms.clusterdelivery.DeliveryService/RunLiveQuery"
 )
 
 // DeliveryServiceClient is the client API for DeliveryService service.
@@ -36,7 +37,8 @@ const (
 // steward's control-plane connection ask the node that does to deliver a
 // command immediately, without waiting for the steward to poll or reconnect.
 // It also carries a steward's terminal command event from the node the steward
-// reported to back to the node that delivered the command.
+// reported to back to the node that delivered the command, and a live query to
+// the node that holds the steward's query stream.
 //
 // mTLS-secured on the internal listener using the same certificate
 // infrastructure as the Raft transport (pkg/cert.Manager); this service mints
@@ -46,7 +48,9 @@ const (
 // application-layer check — the caller must present a client certificate whose
 // CommonName is a known cluster node ID (internaldelivery.PeerAuthorizer),
 // mirroring the CN allowlist the Raft transport applies on its own listener.
-// Steward and admin certificates are refused with PERMISSION_DENIED.
+// Steward and admin certificates are refused with PERMISSION_DENIED. RunLiveQuery
+// also needs the cluster node marker (cert.SetClusterNodeMarker) in the
+// certificate, and so does the operator origin of a command.
 type DeliveryServiceClient interface {
 	// DeliverCommand asks the receiving node to deliver command to the steward
 	// named by steward_id using ITS OWN local control-plane connection. The
@@ -63,6 +67,15 @@ type DeliveryServiceClient interface {
 	// It only feeds the receiving node's command tracking: it never causes a
 	// delivery and is never relayed onward.
 	ReportCommandEvents(ctx context.Context, in *ReportCommandEventsRequest, opts ...grpc.CallOption) (*ReportCommandEventsResponse, error)
+	// RunLiveQuery asks the receiving node to run one live query on the steward
+	// over ITS OWN query stream and to return the steward's answer. It is never
+	// forwarded onward. The receiving node checks the query again before it sends
+	// it and does not decode the rows. Errors: INVALID_ARGUMENT when that check
+	// refuses the query, FAILED_PRECONDITION when the steward is locked down,
+	// ABORTED when the steward disconnected during the query, DEADLINE_EXCEEDED
+	// when it did not answer in time and RESOURCE_EXHAUSTED when the receiving node
+	// runs too many live queries.
+	RunLiveQuery(ctx context.Context, in *RunLiveQueryRequest, opts ...grpc.CallOption) (*RunLiveQueryResponse, error)
 }
 
 type deliveryServiceClient struct {
@@ -93,6 +106,16 @@ func (c *deliveryServiceClient) ReportCommandEvents(ctx context.Context, in *Rep
 	return out, nil
 }
 
+func (c *deliveryServiceClient) RunLiveQuery(ctx context.Context, in *RunLiveQueryRequest, opts ...grpc.CallOption) (*RunLiveQueryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RunLiveQueryResponse)
+	err := c.cc.Invoke(ctx, DeliveryService_RunLiveQuery_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DeliveryServiceServer is the server API for DeliveryService service.
 // All implementations must embed UnimplementedDeliveryServiceServer
 // for forward compatibility.
@@ -103,7 +126,8 @@ func (c *deliveryServiceClient) ReportCommandEvents(ctx context.Context, in *Rep
 // steward's control-plane connection ask the node that does to deliver a
 // command immediately, without waiting for the steward to poll or reconnect.
 // It also carries a steward's terminal command event from the node the steward
-// reported to back to the node that delivered the command.
+// reported to back to the node that delivered the command, and a live query to
+// the node that holds the steward's query stream.
 //
 // mTLS-secured on the internal listener using the same certificate
 // infrastructure as the Raft transport (pkg/cert.Manager); this service mints
@@ -113,7 +137,9 @@ func (c *deliveryServiceClient) ReportCommandEvents(ctx context.Context, in *Rep
 // application-layer check — the caller must present a client certificate whose
 // CommonName is a known cluster node ID (internaldelivery.PeerAuthorizer),
 // mirroring the CN allowlist the Raft transport applies on its own listener.
-// Steward and admin certificates are refused with PERMISSION_DENIED.
+// Steward and admin certificates are refused with PERMISSION_DENIED. RunLiveQuery
+// also needs the cluster node marker (cert.SetClusterNodeMarker) in the
+// certificate, and so does the operator origin of a command.
 type DeliveryServiceServer interface {
 	// DeliverCommand asks the receiving node to deliver command to the steward
 	// named by steward_id using ITS OWN local control-plane connection. The
@@ -130,6 +156,15 @@ type DeliveryServiceServer interface {
 	// It only feeds the receiving node's command tracking: it never causes a
 	// delivery and is never relayed onward.
 	ReportCommandEvents(context.Context, *ReportCommandEventsRequest) (*ReportCommandEventsResponse, error)
+	// RunLiveQuery asks the receiving node to run one live query on the steward
+	// over ITS OWN query stream and to return the steward's answer. It is never
+	// forwarded onward. The receiving node checks the query again before it sends
+	// it and does not decode the rows. Errors: INVALID_ARGUMENT when that check
+	// refuses the query, FAILED_PRECONDITION when the steward is locked down,
+	// ABORTED when the steward disconnected during the query, DEADLINE_EXCEEDED
+	// when it did not answer in time and RESOURCE_EXHAUSTED when the receiving node
+	// runs too many live queries.
+	RunLiveQuery(context.Context, *RunLiveQueryRequest) (*RunLiveQueryResponse, error)
 	mustEmbedUnimplementedDeliveryServiceServer()
 }
 
@@ -145,6 +180,9 @@ func (UnimplementedDeliveryServiceServer) DeliverCommand(context.Context, *Deliv
 }
 func (UnimplementedDeliveryServiceServer) ReportCommandEvents(context.Context, *ReportCommandEventsRequest) (*ReportCommandEventsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReportCommandEvents not implemented")
+}
+func (UnimplementedDeliveryServiceServer) RunLiveQuery(context.Context, *RunLiveQueryRequest) (*RunLiveQueryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RunLiveQuery not implemented")
 }
 func (UnimplementedDeliveryServiceServer) mustEmbedUnimplementedDeliveryServiceServer() {}
 func (UnimplementedDeliveryServiceServer) testEmbeddedByValue()                         {}
@@ -203,6 +241,24 @@ func _DeliveryService_ReportCommandEvents_Handler(srv interface{}, ctx context.C
 	return interceptor(ctx, in, info, handler)
 }
 
+func _DeliveryService_RunLiveQuery_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RunLiveQueryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DeliveryServiceServer).RunLiveQuery(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DeliveryService_RunLiveQuery_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DeliveryServiceServer).RunLiveQuery(ctx, req.(*RunLiveQueryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // DeliveryService_ServiceDesc is the grpc.ServiceDesc for DeliveryService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -217,6 +273,10 @@ var DeliveryService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReportCommandEvents",
 			Handler:    _DeliveryService_ReportCommandEvents_Handler,
+		},
+		{
+			MethodName: "RunLiveQuery",
+			Handler:    _DeliveryService_RunLiveQuery_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -159,6 +161,7 @@ type fqAnswer struct {
 	AskedAt time.Time                   `json:"asked_at"`
 	Summary stewardosquery.FleetSummary `json:"summary"`
 	Devices []fqDeviceAnswer            `json:"devices"`
+	Notes   []string                    `json:"notes"`
 }
 
 func (a fqAnswer) ids() []string {
@@ -322,7 +325,7 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 	})
 	streams.connect(t, "l-part", &transportpb.OsqueryQueryResponse{
 		Outcome: transportpb.OsqueryOutcome_OSQUERY_OUTCOME_PARTIAL, Reason: "row limit",
-		TableJson: []byte(`{"columns":["days"],"rows":[["1"]]}`),
+		TableJson: []byte(`{"columns":["days"],"rows":[["4"]]}`),
 	})
 	streams.connect(t, "l-busy", &transportpb.OsqueryQueryResponse{Outcome: transportpb.OsqueryOutcome_OSQUERY_OUTCOME_BUSY})
 
@@ -337,12 +340,12 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 		assert.Equal(t, d.DeviceID == "l-ok" || d.DeviceID == "l-part", d.ObservedAt != nil, d.DeviceID)
 		assert.Equal(t, d.DeviceID == "l-ok", d.Reason == "", d.DeviceID)
 		if d.DeviceID == "l-off" {
-			assert.Equal(t, "the device has no connection for live questions to this controller", d.Reason)
+			assert.Equal(t, "no connection of the device for live questions was found", d.Reason)
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Contains(t, sql, "CAST ( days AS REAL ) > CAST ( '2' AS REAL )")
+	assert.Contains(t, sql, "CAST ( coalesce ( days , '' ) AS REAL ) > CAST ( '2' AS REAL )")
 	assert.Equal(t, []int{2}, auditedFirst, "one record for the asker's tenant and one for the client")
 	assert.Zero(t, server.osqueryQuestions.Load())
 
@@ -527,7 +530,7 @@ func TestFleetQuery_ATenantWhereTheKindIsNotGrantedIsRefused(t *testing.T) {
 	fqStored(t, server, nil, nil)
 	set, ok := stewardosquery.ShippedQuerySet(stewardosquery.AllSetID)
 	require.True(t, ok)
-	asker := &queryAsker{person.ID, asMSPA, stewardosquery.NewReach(asMSPA,
+	asker := &queryAsker{accountID: person.ID, tenantID: asMSPA, reach: stewardosquery.NewReach(asMSPA,
 		[]stewardosquery.RoleReach{{TenantID: qaClient, Set: set, QueryLimit: 1}})}
 	question, err := stewardosquery.NewQuestion("os", nil)
 	require.NoError(t, err)
@@ -621,6 +624,23 @@ func TestFleetQuery_TheLimitOfTheRole(t *testing.T) {
 	assert.NotEmpty(t, rec.Header().Get("Retry-After"))
 }
 
+// fleetKindsOf returns the answer of GET /api/v1/query/kinds by name.
+func fleetKindsOf(t *testing.T, server *Server, person *Principal) map[string]fleetQueryKind {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	server.handleFleetQueryKinds(rec, withPrincipal(httptest.NewRequest(http.MethodGet, "/api/v1/query/kinds", nil), person))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var body struct {
+		Data fleetQueryKinds `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	kinds := map[string]fleetQueryKind{}
+	for _, kind := range body.Data.Kinds {
+		kinds[kind.Name] = kind
+	}
+	return kinds
+}
+
 func TestFleetQuery_KindsRoute(t *testing.T) {
 	server, person := fqServer(t)
 	rec := httptest.NewRecorder()
@@ -639,12 +659,29 @@ func TestFleetQuery_KindsRoute(t *testing.T) {
 	assert.Nil(t, platforms["os"])
 	assert.Equal(t, []string{"windows"}, platforms["patches"])
 	assert.Equal(t, stewardosquery.Operators(), body.Data.Operators)
+	assert.NotContains(t, strings.ToUpper(rec.Body.String()), "SELECT", "never the text of a query")
 
 	key := *person
 	key.Channel = AuthChannelAPIKey
 	rec = httptest.NewRecorder()
 	server.handleFleetQueryKinds(rec, withPrincipal(httptest.NewRequest(http.MethodGet, "/api/v1/query/kinds", nil), &key))
 	refusedWith(t, rec, http.StatusForbidden, "CALLER_CANNOT_ASK")
+}
+
+// GET /api/v1/query/kinds takes osquery:list-catalog. A key that holds it passes the
+// permission gate and is refused as a caller that is no person.
+func TestFleetQuery_KindsRouteRequiresPermission(t *testing.T) {
+	server, _ := fqServer(t)
+	for permission, code := range map[string]string{
+		"steward:read": "INSUFFICIENT_PERMISSIONS", "osquery:list-catalog": "CALLER_CANNOT_ASK",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/query/kinds", nil)
+		req.Header.Set("X-API-Key", NewTestKey(t, server, []string{permission}))
+		rec := httptest.NewRecorder()
+		server.router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", permission, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), code, permission)
+	}
 }
 
 func TestFleetQuery_TheAuditRecordsNameEveryDevice(t *testing.T) {
@@ -701,4 +738,40 @@ func TestTenantRecords_AskedAndRefusedShareARecord(t *testing.T) {
 	assert.Empty(t, records[1].asked)
 	assert.Len(t, records[1].refused, 2)
 	assert.Len(t, tenantRecords("t", nil, nil), 1)
+}
+
+// unlistedStewards is a steward store that cannot list its records.
+type unlistedStewards struct{ business.StewardStore }
+
+func (unlistedStewards) ListStewards(context.Context) ([]*business.StewardRecord, error) {
+	return nil, errors.New("forced steward list failure")
+}
+
+// TestFleetQuery_DecidesByTheRecordedTenant: a device is asked as one of the tenant that
+// its record names, and nothing is asked when the records cannot be read.
+func TestFleetQuery_DecidesByTheRecordedTenant(t *testing.T) {
+	server, person := fqServer(t)
+	svc := service.NewControllerService(logging.NewNoopLogger())
+	server.controllerService = svc
+	server.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: svc})
+	records := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	svc.SetStewardStore(records)
+	for id, recorded := range map[string]string{"stays": asMSPA, "moved": asMSPB} {
+		require.NoError(t, svc.RegisterSteward(id, asMSPA, "addr-"+id, "online"))
+		require.NoError(t, records.RegisterSteward(context.Background(),
+			&business.StewardRecord{ID: id, TenantID: recorded, Status: business.StewardStatusActive}))
+	}
+	ask := func() *httptest.ResponseRecorder {
+		return postFleetQuery(t, server, person, byIDs("os", []string{"stays", "moved", "never-seen"}))
+	}
+
+	answer := answered(t, ask())
+	assert.Equal(t, map[string]string{"stays": "no_data"}, answer.outcomes())
+	entries := auditEntriesByAction(t, server, fleetQuestionAction)
+	require.Len(t, entries, 1)
+	assert.EqualValues(t, 2, entries[0].Details["unknown_ids"])
+
+	svc.SetStewardStore(unlistedStewards{records})
+	refusedWith(t, ask(), http.StatusInternalServerError, "INTERNAL_ERROR")
+	assert.Len(t, auditEntriesByAction(t, server, fleetQuestionAction), 1)
 }

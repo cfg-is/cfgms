@@ -4,7 +4,8 @@
 // Package agentremoval removes the agent from a steward's device on a person's
 // request. The request is a field of the steward's durable record
 // (business.StewardRemoval): it is sent to a connected steward at once and to
-// any other one when it connects, and it holds the outcome the device reports.
+// any other one when it connects, and it holds the outcome the device reports. A
+// locked steward gets it only at a person's request, with that person's proof.
 package agentremoval
 
 import (
@@ -23,7 +24,8 @@ var (
 	ErrRetired = errors.New("agentremoval: the steward may not connect")
 	// ErrUnknownRemoval means a report does not name the steward's removal.
 	ErrUnknownRemoval = errors.New("agentremoval: no such removal")
-	// ErrConflict means the stored removal kept changing under this write.
+	// ErrConflict means the stored removal kept changing under this write, or the
+	// steward moved to another tenant.
 	ErrConflict = errors.New("agentremoval: the removal changed at the same time")
 )
 

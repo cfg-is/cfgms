@@ -26,8 +26,6 @@ import (
 	"golang.org/x/sys/windows/svc"
 
 	"github.com/cfgis/cfgms/pkg/atomicfile"
-
-	"github.com/cfgis/cfgms/pkg/testutil"
 )
 
 // The real-mechanism tests run copies of this test binary as the programs the
@@ -128,7 +126,7 @@ func guardRunLine() string {
 // removes the rest.
 func realMechanismRoot(t *testing.T) string {
 	t.Helper()
-	root := filepath.Join(testutil.LongTempDir(t), "CFGMS")
+	root := filepath.Join(longTempDir(t), "CFGMS")
 	mustNoError(t, os.Mkdir(root, 0o755))
 	t.Cleanup(func() { removeAllRetrying(t, root, time.Minute) })
 	mustNoError(t, validateWindowsGuardExe(root, filepath.Join(root, "versions", "test", testStewardFile)),

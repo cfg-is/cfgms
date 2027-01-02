@@ -2348,8 +2348,8 @@ func (d *Dispatcher) completionIdentity(event *controlplaneTypes.Event) (deviceI
 	return deviceID, executionID, true
 }
 
-// answersUnqueuedRemoval reports whether event answers a steward.remove that
-// never went through the queue: the removal service sends it and records it.
+// answersUnqueuedRemoval reports whether event names steward.remove as the command it
+// answers and that command never went through the queue: the removal service sends it and records it.
 func (d *Dispatcher) answersUnqueuedRemoval(event *controlplaneTypes.Event, deviceID, executionID string) bool {
 	if verb, _ := event.Details["verb"].(string); verb != "steward.remove" {
 		return false

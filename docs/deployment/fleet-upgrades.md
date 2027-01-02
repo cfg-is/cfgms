@@ -917,66 +917,6 @@ launcher's own files there (`versions/`, `launchers/`, `state.json` and the othe
 and then the root when nothing else is in it. On Windows it always removes only these files and
 keeps the root.
 
-## Removal job: names for allowlisting
-
-A steward that accepts `steward.remove` starts a job that the OS runs outside the steward
-service. The [steward operating model](../architecture/steward-operating-model.md#remote-removal-stewardremove)
-describes the flow; this section lists what endpoint security tools see.
-
-| | Linux | macOS | Windows |
-|---|---|---|---|
-| Registration | unit `cfgms-agent-removal.service` | LaunchDaemon `com.cfgms.agent-removal` | scheduled task `\CFGMS-AgentRemoval` (at the task root) |
-| Registration file | `/etc/systemd/system/cfgms-agent-removal.service` and its link in `multi-user.target.wants/` | `/Library/LaunchDaemons/com.cfgms.agent-removal.plist` | `task.xml` in the job folder, registered with `schtasks.exe` |
-| Folder | `/opt/cfgms-removal` | `/opt/cfgms-removal` | `C:\Program Files\CFGMS-Removal` |
-| Program and argument | `/opt/cfgms-removal/cfgms-steward agent-removal` | `/opt/cfgms-removal/cfgms-steward agent-removal` | `C:\Program Files\CFGMS-Removal\cfgms-steward.exe agent-removal` |
-| Account | root | root | SYSTEM |
-
-The program takes no flags and no other argument. It is a byte-identical copy of the steward that
-started the job (the steward compares the SHA-256 of what it wrote with what it read), so a rule
-for the steward's hash or publisher signature covers it. Only root, or SYSTEM and
-Administrators, can write to the folder.
-
-Files in the folder: the program, `removal.json` (the state of the removal: execution id,
-controller address, identity folder, steward ID, installer CA path, attempts, outcome, and the
-reason and leftovers of the last recorded failure; no secret), `removal.json.tmp-*`
-while it is rewritten, `go`, `job.lock` and, on Windows, `task.xml`. A unit file or plist is
-written through a temp file whose name starts with `.cfgms-agent-removal-`.
-
-The job reads its folder, the steward's identity file and certificate store, on an
-install-pinned steward the installer CA file, and what `uninstall --purge --all` reads to find
-what to remove. It removes what that command removes, and its own registration and folder. Its
-one network call is an HTTPS `POST` to `/api/v1/public/steward-removal-report` on the
-controller, with the steward's client certificate (TLS 1.3).
-
-Lifetime:
-
-- The job is registered when the removal starts and also starts at boot while it is registered.
-- Linux: `Restart=on-failure` after 10 seconds, at most 10 starts in 600 seconds, ordered after
-  `cfgms-steward.service`; exit status 78 is not restarted.
-- macOS: `RunAtLoad`, restarted after an unsuccessful exit, no sooner than 60 seconds later.
-  The job exits with status 0 on every error that starting it again cannot fix, among them a
-  marker that cannot be read or saved, a lock that cannot be taken and a registration that
-  cannot be removed.
-- Windows: one boot trigger, a time limit of 2 hours (`PT2H`), no restart on failure, one
-  instance at a time, readable and changeable only by SYSTEM and Administrators.
-- A removal that fails after the steward service is removed, and an identity that cannot be
-  removed, keep the job registered: it runs again at the next boot. The first 10 starts may
-  remove something; a later one removes nothing of the agent and removes the job.
-- Within one run it waits: up to 1 minute for `go`, 30 seconds between tries of the removal,
-  5 seconds between tries of the identity, and up to 1 hour while it sends the `finished`
-  report, which it does at most once in a run (10 minutes for a `failed` one).
-- When the job ends, it removes its registration and folder. On Windows the running program
-  cannot be deleted: the job deletes its state files and removes the task last. After a finished
-  removal it schedules the program, `job.lock` and the folder for deletion at the next restart.
-  After a failed one the program stays until a later removal replaces it or
-  `uninstall --purge --all` is run.
-
-`cfgms-steward uninstall --purge --all` removes the job's registration, folder and temp files,
-and refuses, changing nothing, while a job runs. On Windows it does not run from the job's
-folder. `cfgms-steward install` also refuses while a job runs, and otherwise removes the job's
-registration and folder before it installs. `uninstall` and `uninstall --purge` do not touch
-them.
-
 ## Upgrade state machine
 
 Each steward tracks upgrade state independently:

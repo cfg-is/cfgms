@@ -421,21 +421,15 @@ func trustSourceProven(id *StewardIdentity, compiledURL, installURL string, fact
 // would normally use does not verify. It returns "" when there is none. An
 // identity without a pin has nothing to verify against.
 func reconstructPinnedCA(id *StewardIdentity, logger logging.Logger) string {
-	return reconstructPinnedCAFrom(id, func() string { return resolveRegistrationCACertPath(logger) })
-}
-
-// reconstructPinnedCAFrom is reconstructPinnedCA with the installer CA file that
-// installerCA names.
-func reconstructPinnedCAFrom(id *StewardIdentity, installerCA func() string) string {
 	if id.CAPinFingerprint == "" {
 		return ""
 	}
-	path := installerCA()
+	path := resolveRegistrationCACertPath(logger)
 	if path == "" {
 		return ""
 	}
-	// #nosec G304 -- the installer CA option or the fixed service CA path, as
-	// resolveRegistrationCACertPath gives it.
+	// #nosec G304 -- path comes from resolveRegistrationCACertPath: the explicit
+	// installer CA option or the fixed service CA path.
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return ""
@@ -531,6 +525,7 @@ func (a *tamperAlarm) run(ctx context.Context) (bool, error) {
 				return false, nil
 			}
 			a.reportQuarantined(tc)
+			reportRetiredConfigKeys(tc, a.logger)
 			a.repair.republish(tc)
 			// The reason is sent on the link that has just opened, not on the next
 			// wake: with the periodic re-check an hour apart, that wake can be a

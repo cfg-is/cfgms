@@ -48,7 +48,7 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 | `listen_addr` | string | `"127.0.0.1:8080"` | optional | REST API (HTTPS) listen address |
 | `metrics_listen_addr` | string | `""` | **required** | Dedicated HTTPS listener for product metrics. Deliberately has no default: must be an explicit loopback or private IP literal plus a fixed numeric port (`ValidatePrivateListenerAddress`). Startup fails when absent. |
 | `internal_listen_addr` | string | `""` | required for `ha.mode: cluster` | Private HTTPS listener for controller-to-controller Raft traffic. Same loopback-or-private rule as `metrics_listen_addr`; never Internet-published. Ignored outside cluster mode. |
-| `internal_delivery_listen_addr` | string | `""` | required for cross-node delivery in `ha.mode: cluster` | Private mTLS gRPC listener for the internal controller-to-controller delivery service (ADR-031 Decision 3). Separate port from `internal_listen_addr`, same loopback-or-private rule. Peers are dialled at their cluster address on this node's port, so the port must be identical on every node. Unset leaves the listener unstarted and the node delivers only to stewards connected to itself; the controller logs a startup warning in cluster mode. |
+| `internal_delivery_listen_addr` | string | `""` | required for cross-node delivery in `ha.mode: cluster` | Private mTLS gRPC listener for the internal controller-to-controller delivery service (ADR-031 Decision 3). Separate port from `internal_listen_addr`, same loopback-or-private rule. Peers are dialled at their cluster address on this node's port, so the port must be identical on every node. It also carries [live queries](../architecture/modules/osquery.md#a-query-in-a-cluster) between nodes. Unset leaves the listener unstarted, and commands and live queries reach only stewards connected to the node that has them; the controller logs a startup warning in cluster mode. |
 | `external_url` | string | `""` | **required** | Externally reachable HTTPS address used in admin bundles and upgrade URLs (e.g. `https://controller.acme-corp.example:8080`); admin bundle issuance fails if unset |
 | `cert_path` | string | `"certs/"` | optional | Legacy TLS certificate directory holding `server.crt` / `server.key` (superseded by the `certificate` block). **A relative value is resolved against the directory containing the config file, not the process working directory**, so the default `certs/` means `<config-file-dir>/certs`. An absolute value is used unchanged. See the note below for the `CFGMS_CERT_PATH` exception. |
 | `data_dir` | string | `"data/"` | optional | Data storage root directory |
@@ -570,7 +570,7 @@ acts on each key.
 | `logging` | object | see [`steward.logging`](#stewardlogging) | optional | steward | Log verbosity |
 | `error_handling` | object | see [`steward.error_handling`](#stewarderror_handling) | optional | steward | Per-condition error response policies |
 | `secrets` | object | see [`steward.secrets`](#stewardsecrets) | optional | steward | Secret store configuration |
-| `converge_interval` | duration string | `"30m"` | optional | steward | How often the steward re-converges desired state (`GetConvergeInterval`) |
+| `converge_interval` | duration string | `"30m"` | optional | steward | How often the steward re-converges desired state (`GetConvergeInterval`). It is also the clock of the stored facts: a connected steward reads what can change on the device at the end of each run and sends its facts when one changed (see the [Steward Operating Model](../architecture/steward-operating-model.md#the-clock-of-the-stored-facts)). |
 | `script_signing` | object | see [`steward.script_signing`](#stewardscript_signing) | optional | steward, controller | Script signature policy and trusted key allowlist. The controller merges parent and child tenant values (`MergeScriptSigningConfig`). |
 | `module_trust` | object | see [`steward.module_trust`](#stewardmodule_trust) | optional | steward | Module bundle trust policy. **Security control:** bounds what a compromised controller or admin can push to the endpoint. |
 | `signed_command_replay_window` | duration | `5m` (zero applies `features/steward/commands/handler.go` `defaultReplayWindow`) | optional | steward | Max age of an accepted signed command timestamp; shorter is stricter replay protection |
@@ -578,7 +578,6 @@ acts on each key.
 | `drift_mode` | string | `"apply"` | optional | steward (controller-delivered only) | How the steward responds to detected drift: `apply` (re-converge) or `monitor` (report only). `loadFromPath` clears any value found in the local file; only the controller-delivered cfg sets it (`features/steward/client/client_transport.go` `applyDriftModeDefault`). |
 | `upgrade` | object | see [`steward.upgrade`](#stewardupgrade) | optional | steward | Steward binary upgrade policy |
 | `registration_poll_timeout` | duration | `24h` | optional | steward | Max time to wait for manual registration approval when the controller uses `registration.workflow: manual-review`. Zero applies the default. |
-| `dna_refresh_interval` | duration string | `"30m"` | optional | steward | How often a connected steward re-collects and publishes DNA attribute deltas (`GetDNARefreshInterval`). Must be a positive duration. |
 | `observe_sweep_n` | integer | `10` (`DefaultObserveSweepN`) | optional | steward | Run the whole-domain observe sweep on every Nth convergence tick (ADR-024 Amendment 1). `0` disables the sweep; `1` runs it every tick; negative is rejected. Absent and `0` are distinguished. |
 | `tenant_default_timezone` | string | `""` | optional | steward, controller | IANA timezone applied when a `reboot_window` declares none. Set on a tenant path through the controller reboot-window API (`features/controller/api/handlers_reboot_window.go`). |
 | `reboot_window` | object | absent | optional | steward, controller | Maintenance window during which reboots are permitted, see [`steward.reboot_window`](#stewardreboot_window). Cascades MSP to Client to Group to Cluster to Role to Device with free override in either direction. |
@@ -817,6 +816,25 @@ Run later, at server start:
 | `CertificateConfig.ValidateCertificateArchitecture` | `certificate.architecture` is not `unified` |
 | `tenant.EnforceRealmGuard` | `realm_id` well-formed; set when `ha.mode: cluster` in production |
 
+### Retired keys
+
+A retired key is a setting that no longer exists (`features/config/stewardtypes/retired_keys.go`).
+
+| Key | Replaced by |
+|---|---|
+| `steward.dna_refresh_interval` | `steward.converge_interval`, the clock of the stored facts |
+
+A steward whose local file still has the key loads the file as if the key were not there: the
+value has no effect whatever it is, and a variable that only the value uses need not be set.
+The steward never changes the file. When it has a link to a controller, it reports the key once
+per start: one log entry to the controller and one in its own log, with the key and the path of
+the file. A standalone steward ignores the key without a report. Nobody has to act; the setting
+can be deleted at any time, unless another setting refers to an anchor in its value. Only the exact path is retired: the same name in another place
+is refused like any unknown key.
+
+The controller accepts an uploaded configuration that has the key, does not store the key, and
+logs one line.
+
 ### Steward validation
 
 `features/config/stewardtypes/validation.go` `ValidateConfiguration`, called from `loadFromPath`
@@ -827,7 +845,6 @@ after `applyDefaults`.
 | `steward.id` | Must not be empty after applying defaults |
 | `steward.logging.level` | Must be `debug`, `info`, `warn`, or `error` |
 | `steward.converge_interval` | When set, must be a valid Go duration string and greater than zero |
-| `steward.dna_refresh_interval` | When set, must be a valid Go duration string and greater than zero |
 | `steward.observe_sweep_n` | Must be `0` or positive |
 | `steward.script_signing.policy` | Must be `none`, `optional`, `required`, or empty |
 | `steward.script_signing.trust_mode` | Must be `any_valid`, `trusted_keys`, `trusted_keys_and_public`, or empty |

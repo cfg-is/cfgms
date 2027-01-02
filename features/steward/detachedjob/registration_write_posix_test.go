@@ -77,6 +77,6 @@ func TestRemoveRegistrationTemps(t *testing.T) {
 
 // TestSyncDir: the registration directory is synced after the rename.
 func TestSyncDir(t *testing.T) {
-	require.NoError(t, SyncDir(t.TempDir()))
-	require.Error(t, SyncDir(filepath.Join(t.TempDir(), "missing")))
+	require.NoError(t, syncDir(t.TempDir()))
+	require.Error(t, syncDir(filepath.Join(t.TempDir(), "missing")))
 }

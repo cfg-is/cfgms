@@ -448,3 +448,36 @@ func TestStartScriptStep_RecordsTheSignatureKindOfAPersonsSignedRun(t *testing.T
 		})
 	}
 }
+
+// Issue #7477: a parameter whose DNA source cannot be read for one device, its stored DNA or
+// its tags, refuses the step before any run, job or queue entry is created.
+func TestStartScriptStep_ParameterFromUnreadDNAOrTagsQueuesNothing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		dnaPath string
+		mark    func(*fleet.StewardResult)
+	}{
+		"DNA":  {"network.site_code", func(d *fleet.StewardResult) { d.DNAUnread = true }},
+		"tags": {"tags", func(d *fleet.StewardResult) { d.TagsUnread = true }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager := newTestSynthesisManager(t)
+			queue := newTestExecutionQueue()
+			step := workflowStep()
+			tc.mark(&step.Devices[len(step.Devices)-1])
+			step.ScriptMeta = &scriptmodule.ScriptMetadata{Parameters: []scriptmodule.ScriptParameter{
+				{Name: "site", Type: "string", DNAPath: tc.dnaPath, Default: "default-site"},
+			}}
+
+			_, err := StartScriptStep(context.Background(), manager, queue, step)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), name+" of the device, which cannot be read")
+			runs, err := manager.store.ListRuns(step.TenantID, 10, 0)
+			require.NoError(t, err)
+			assert.Empty(t, runs)
+			for _, device := range step.Devices {
+				assert.Zero(t, queue.GetQueueDepth(device.ID), device.ID)
+			}
+		})
+	}
+}

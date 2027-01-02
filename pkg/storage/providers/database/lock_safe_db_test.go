@@ -116,6 +116,7 @@ func allSchemaMethods(s DatabaseSchemas) []namedSchemaMethod {
 		{"CreateLeaseTable", s.CreateLeaseTable},
 		{"CreateRoutingTable", s.CreateRoutingTable},
 		{"CreateScriptRunTables", s.CreateScriptRunTables},
+		{"CreateStewardTagTables", s.CreateStewardTagTables},
 		{"CreateExecutionQueueTable", s.CreateExecutionQueueTable},
 		{"CreateNodeRegistryTable", s.CreateNodeRegistryTable},
 		{"CreateCertRevocationsTable", s.CreateCertRevocationsTable},
@@ -538,6 +539,7 @@ func addColumnLockCases() []struct {
 		table string
 		run   func(context.Context, schemaExecutor) error
 	}{
+		{"audit_entries", s.CreateAuditEntriesTable},
 		{"cases", s.CreateCaseTables},
 		{"cfgms_batch_jobs", s.CreateBatchJobTables},
 		{"cfgms_execution_grants", s.CreateScriptRunTables},

@@ -50,7 +50,7 @@ var ordinaryQueries = []struct {
 	{"linux", "SELECT u.username, group_concat(p.name, ', ') FROM process_open_files f, users u, processes p WHERE f.pid = p.pid AND p.uid = u.uid GROUP BY u.uid", []string{"process_open_files", "processes", "users"}},
 	{"linux", "SELECT round(100.0 * sum(blocks_available) / sum(blocks), 1) || ' %' AS free FROM mounts WHERE blocks > 0", []string{"mounts"}},
 	{"linux", "SELECT DISTINCT cast(major AS text) || '.' || coalesce(minor, 0) FROM os_version", []string{"os_version"}},
-	{"linux", "SELECT a.pid, b.pid FROM processes a JOIN processes b ON a.pid = b.parent WHERE a.pid IS NOT NULL LIMIT 5 OFFSET 10", []string{"processes"}},
+	{"linux", "SELECT a.pid, b.pid FROM processes a JOIN processes b ON CAST(a.pid AS INTEGER) = b.parent WHERE a.pid IS NOT NULL LIMIT 5 OFFSET 10", []string{"processes"}},
 	{"linux", "SELECT n FROM (SELECT name AS n, count(*) AS c FROM processes GROUP BY name) AS t WHERE t.c BETWEEN 2 AND 9", []string{"processes"}},
 	{"linux", "SELECT name FROM processes WHERE cmdline = 'it''s; -- not /* a \"comment\" ?'", []string{"processes"}},
 	{"linux", "SELECT name FROM processes WHERE name = 'Prüfung'", []string{"processes"}},
@@ -83,7 +83,8 @@ func TestCheckQuery_OrdinaryQueries(t *testing.T) {
 
 func TestCheckQuery_HostFactQueries(t *testing.T) {
 	for _, platform := range testPlatforms {
-		for kind, query := range kindToQuery {
+		for kind := range kindToQuery {
+			query, _ := factQuery(platform, kind)
 			checked, err := CheckQuery(platform, SafeTables(), query)
 			require.NoError(t, err, "%s on %s", kind, platform)
 			assert.NotContains(t, checked.SQL(), "\n")
@@ -92,9 +93,9 @@ func TestCheckQuery_HostFactQueries(t *testing.T) {
 }
 
 func TestCheckQuery_ResultText(t *testing.T) {
-	checked, err := CheckQuery("linux", []string{"PROCESSES"}, "Select\r\n\tcount(*),'a''b'\nFROM Processes\n WHERE pid>=1.50")
+	checked, err := CheckQuery("linux", []string{"PROCESSES"}, "Select\r\n\tcount(*),'a''b'\nFROM Processes\n WHERE parent>=1.50")
 	require.NoError(t, err)
-	assert.Equal(t, "Select count ( * ) , 'a''b' FROM Processes WHERE pid >= 1.50", checked.SQL())
+	assert.Equal(t, "Select count ( * ) , 'a''b' FROM Processes WHERE parent >= 1.50", checked.SQL())
 	assert.Equal(t, []string{"processes"}, checked.Tables())
 }
 
@@ -277,6 +278,12 @@ func TestCheckQuery_Platforms(t *testing.T) {
 	assert.Contains(t, requireRefused(t, "linux", SafeTables(), "SELECT elevated_token FROM processes"), "no column elevated_token on this platform")
 	_, err := CheckQuery("windows", SafeTables(), "SELECT elevated_token FROM processes")
 	assert.NoError(t, err)
+}
+
+func TestCheckQuery_KeepsThePlatform(t *testing.T) {
+	q, err := CheckQuery("windows", SafeTables(), "SELECT elevated_token FROM processes")
+	require.NoError(t, err)
+	assert.Equal(t, "windows", q.Platform())
 }
 
 // eachSafeTable runs f for each safe table on each platform it exists on.
@@ -789,4 +796,21 @@ func BenchmarkCheckQuery(b *testing.B) {
 			}
 		})
 	}
+}
+
+// A check whose time ends says nothing about the query, whether the query is good or not.
+func TestCompileQuery_WithoutTimeIsNoRefusal(t *testing.T) {
+	tables := map[string]schemaTable{"uptime": testSchema(t)["uptime"]}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, query := range []string{"SELECT days FROM uptime", "SELECT nothing FROM uptime"} {
+		_, err := compileQuery(ctx, "linux", query, tables)
+		require.ErrorIs(t, err, ErrCheckFailed, query)
+		require.NotErrorIs(t, err, ErrQueryRefused, query)
+	}
+	db, err := openEmptyTables(context.Background(), "linux", tables)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	_, err = explainInTime(ctx, db, "SELECT days FROM uptime")
+	require.ErrorIs(t, err, ErrCheckFailed)
 }

@@ -47,7 +47,6 @@ import (
 	"github.com/cfgis/cfgms/features/steward/dna"
 	"github.com/cfgis/cfgms/features/steward/factory"
 	"github.com/cfgis/cfgms/features/steward/registration"
-	"github.com/cfgis/cfgms/features/steward/removaljob"
 	"github.com/cfgis/cfgms/pkg/cert"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -585,7 +584,6 @@ Entry paths:
 		buildPrepareImageCommand(),
 		buildDexSpikeCommand(),
 		buildLauncherGuardCommand(),
-		buildAgentRemovalCommand(),
 	)
 
 	return root
@@ -935,6 +933,7 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 		"operation", "registration_complete",
 		"steward_id", transportCl.GetStewardID(),
 		"tenant_id", transportCl.GetTenantID())
+	reportRetiredConfigKeys(transportCl, logger)
 
 	logger.Info("Running in gRPC controller-connected mode",
 		"operation", "steward_mode",
@@ -956,17 +955,13 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 	// publish here runs after config apply and would delta-clobber the module
 	// DNA (cluster:*, vm:*) the config-apply publish just sent (#2520).
 	if pubErr := transportCl.PublishCurrentDNA(runCtx); pubErr != nil {
-		// DNA subsystem stays degraded; the refresh loop retries on each tick.
+		// DNA subsystem stays degraded; the end of the next convergence run retries.
 		logger.Warn("Initial DNA publish failed; controller selectors may match no stewards until the next convergence-driven publish",
 			"error", logging.SanitizeLogValue(pubErr.Error()))
 	} else {
 		subsysState.markHealthy("dna")
 		logger.Info("Initial DNA snapshot published")
 	}
-	// The snapshot above can lack the facts of the slow collection, which the
-	// first collection starts in the background. Send the DNA again when it ends.
-	transportCl.StartCompleteDNAPublish(runCtx)
-
 	// Check for launcher-written upgrade flag files and emit lifecycle events.
 	// Must run before the heartbeat loop so the controller learns commit/rollback
 	// status on the first heartbeat after a restart. (Issue #1943)
@@ -977,12 +972,10 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 	// converge_interval from it and resets the ticker accordingly.
 	// sync_config commands from the controller also trigger immediate
 	// convergence as an out-of-band optimization on top of the schedule.
+	// With the loop starts the fact sender, which reads the facts of the device after
+	// each run, and when the background read ends that the publish above has started:
+	// the snapshot published there can lack its facts.
 	transportCl.StartConvergenceLoop(runCtx)
-
-	// Start periodic DNA refresh loop. Re-collects system attributes on
-	// the configured interval and publishes delta updates so the controller
-	// fleet view stays current without requiring a full reconnect. (Issue #1915)
-	transportCl.StartDNARefreshLoop(runCtx)
 
 	// Keep the client certificate current for as long as the process runs:
 	// renew inside the renewal window and re-dial on this same client.
@@ -1240,8 +1233,6 @@ Platforms:
 
 Requires elevated privileges (Administrator on Windows, root on Linux/macOS).
 Install is idempotent: running it again updates the binary and restarts the service.
-It refuses while a remote removal of the agent is running, and removes what an
-earlier removal left.
 
 --regtoken-file is required. The token file is checked (root-only on
 Linux/macOS, SYSTEM and Administrators only on Windows) and its content is
@@ -1358,20 +1349,12 @@ func installWithToken(regToken, controllerURL, caCertPath, fingerprint string) e
 		caCertPEM = string(data)
 	}
 
-	mgr := newServiceManager(exe)
+	mgr := service.New(exe)
 
 	if !mgr.IsElevated() {
 		return fmt.Errorf("install requires elevated privileges\n" +
 			"  Windows: right-click the binary and select 'Run as administrator'\n" +
 			"  Linux/macOS: re-run with sudo")
-	}
-
-	// The job of an earlier removal would remove the new installation.
-	if err := withdrawRemovalJob(); err != nil {
-		if errors.Is(err, removaljob.ErrRemovalRunning) {
-			return fmt.Errorf("%w on this device: wait until it ends, then install again", err)
-		}
-		return fmt.Errorf("failed to remove what an earlier removal left: %w", err)
 	}
 
 	return mgr.Install(regToken, controllerURL, caCertPEM, fingerprint)
@@ -1395,11 +1378,6 @@ func runUninstall(purge, all bool) error {
 			"  Linux/macOS: re-run with sudo")
 	}
 
-	return uninstallWith(mgr, exe, purge, all)
-}
-
-// uninstallWith is runUninstall once the caller's rights are checked.
-func uninstallWith(mgr service.Manager, exe string, purge, all bool) error {
 	if all {
 		return runFullRemoval(exe, mgr)
 	}
@@ -2339,19 +2317,17 @@ func connectPersistedRegistration(
 	logger logging.Logger,
 ) (*client.TransportClient, error) {
 	// Optionally load the local steward config to apply custom replay window,
-	// params-size limits, upgrade policy, and DNA refresh interval.
+	// params-size limits and upgrade policy.
 	// If no config file is found (the common case when the steward is purely
 	// controller-managed), defaults apply.
 	var commandReplayWindow time.Duration
 	var commandMaxParamsBytes int
 	var scriptSigning stewardconfig.ScriptSigningConfig
 	var upgradeAllowDowngrade bool
-	var dnaRefreshInterval time.Duration
 	commandReplayWindow = runtimeCfg.Steward.SignedCommandReplayWindow
 	commandMaxParamsBytes = runtimeCfg.Steward.SignedCommandMaxParamsBytes
 	scriptSigning = runtimeCfg.Steward.ScriptSigning
 	upgradeAllowDowngrade = runtimeCfg.Steward.Upgrade.AllowDowngrade
-	dnaRefreshInterval = stewardconfig.GetDNARefreshInterval(runtimeCfg)
 	observeSweepN := stewardconfig.GetObserveSweepN(runtimeCfg)
 
 	// Build cert.Manager and SecretStore for on-demand TLS cert loading and
@@ -2362,12 +2338,9 @@ func connectPersistedRegistration(
 	// after InitializeConfigExecutor creates it (Issue #2435).
 	dnaAdapter := newDNACollectorAdapter(logger, nil)
 
-	httpsBase := resolveControllerHTTPSBaseURL(controllerURL, logger)
-
-	transportClient, err := client.NewTransportClient(&client.TransportConfig{
+	transportClient, err := newTransportClient(&client.TransportConfig{
 		ControllerURL:                   reg.TransportAddress,
-		ControllerHTTPSBaseURL:          httpsBase,
-		Remover:                         newAgentRemover(httpsBase, certStoreDir, logger),
+		ControllerHTTPSBaseURL:          resolveControllerHTTPSBaseURL(controllerURL, logger),
 		RegistrationToken:               token,
 		CACertPEM:                       reg.CACert,
 		ClientCertPEM:                   reg.ClientCert,
@@ -2386,7 +2359,6 @@ func connectPersistedRegistration(
 		HostAttributes:                  hostAttributes,
 		UpgradeAllowDowngrade:           upgradeAllowDowngrade,
 		UpgradePublisherTrustStore:      buildTestPublisherTrustStore(logger),
-		DNARefreshInterval:              dnaRefreshInterval,
 		DNACollector:                    dnaAdapter,
 		ObserveSweepN:                   observeSweepN,
 		ObserveModuleLoader: newObserveModuleLoader(
@@ -2749,7 +2721,7 @@ type storedIdentityDialer struct {
 func (d storedIdentityDialer) connect(ctx context.Context, id *StewardIdentity, addr string) (*client.TransportClient, error) {
 	cfg := d.baseConfig(id, addr)
 	d.applyRuntimeConfig(cfg, id)
-	transportClient, err := client.NewTransportClient(cfg)
+	transportClient, err := newTransportClient(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create transport client: %w", err)
 	}
@@ -2778,11 +2750,9 @@ func (d storedIdentityDialer) connect(ctx context.Context, id *StewardIdentity, 
 // baseConfig returns the transport config for addr built from the stored identity
 // and the process-level dependencies.
 func (d storedIdentityDialer) baseConfig(id *StewardIdentity, addr string) *client.TransportConfig {
-	httpsBase := resolveControllerHTTPSBaseURL(d.controllerURL, d.logger)
 	return &client.TransportConfig{
 		ControllerURL:          addr,
-		ControllerHTTPSBaseURL: httpsBase,
-		Remover:                newAgentRemover(httpsBase, d.certStoreDir, d.logger),
+		ControllerHTTPSBaseURL: resolveControllerHTTPSBaseURL(d.controllerURL, d.logger),
 		RegistrationToken:      d.token,
 		CACertPEM:              id.CACertPEM,
 		ServerCertPEM:          id.ServerCertPEM,
@@ -2817,7 +2787,6 @@ func (d storedIdentityDialer) applyRuntimeConfig(cfg *client.TransportConfig, id
 	cfg.ModuleTrustAdditionalPublishers = st.ModuleTrust.AdditionalPublishers
 	cfg.UpgradeAllowDowngrade = st.Upgrade.AllowDowngrade
 	cfg.UpgradePublisherTrustStore = buildTestPublisherTrustStore(d.logger)
-	cfg.DNARefreshInterval = stewardconfig.GetDNARefreshInterval(d.runtimeCfg)
 	cfg.ObserveSweepN = stewardconfig.GetObserveSweepN(d.runtimeCfg)
 	cfg.ObserveModuleLoader = newObserveModuleLoader(id.StewardID, d.secretStore, st.ModuleTrust.Mode, st.ModuleTrust.AdditionalPublishers, d.logger)
 }
@@ -3828,15 +3797,18 @@ func (a *dnaCollectorAdapter) stop() {
 	a.collector.Stop()
 }
 
-// WaitForBackground waits for the collector's first slow collection, until ctx is
-// done. It reports whether that run's facts were kept.
-func (a *dnaCollectorAdapter) WaitForBackground(ctx context.Context) bool {
-	a.collector.WaitForBackground(ctx)
-	return !a.collector.SlowCollectedAt().IsZero()
+// BackgroundRuns reports on the collector's background runs (dna.Collector.BackgroundRuns).
+func (a *dnaCollectorAdapter) BackgroundRuns() (ended uint64, running bool, next <-chan struct{}) {
+	return a.collector.BackgroundRuns()
+}
+
+// StartBackgroundRun starts a background run that is due (dna.Collector.StartBackgroundRun).
+func (a *dnaCollectorAdapter) StartBackgroundRun(scheduled time.Time) {
+	a.collector.StartBackgroundRun(scheduled)
 }
 
 // setModuleDNASource wires the module DNA producer after construction. Thread-safe:
-// the DNA refresh loop may be reading modules concurrently. Called once, right after
+// the fact sender may be reading modules concurrently. Called once, right after
 // InitializeConfigExecutor succeeds, at both registration and reconnect call sites
 // (Issue #2435).
 func (a *dnaCollectorAdapter) setModuleDNASource(src moduleDNASource) {

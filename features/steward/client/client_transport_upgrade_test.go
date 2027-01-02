@@ -1637,7 +1637,7 @@ func TestPushDownloadRetryWait(t *testing.T) {
 func TestBuildHTTPClientForUpgrade_WithoutClientCertMaterial(t *testing.T) {
 	c := minimalClientForUpgradeTest(t, t.TempDir(), "127.0.0.1", nil, noopSwap)
 
-	httpClient, err := c.buildHTTPClientForUpgrade()
+	httpClient, err := c.buildControllerHTTPClient()
 	require.NoError(t, err)
 
 	transport, ok := httpClient.Transport.(*http.Transport)

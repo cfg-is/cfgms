@@ -34,6 +34,9 @@ type TableReview struct {
 	// NoRead lists the columns a query over this table may neither name nor get
 	// with a *.
 	NoRead []string
+	// Number lists the columns that osquery uses as text although they hold
+	// a number. check_numbers.go has the places where a query may name them.
+	Number []string
 	// Accepted lists the steering columns a query over this table may name.
 	Accepted []string
 }
@@ -41,9 +44,14 @@ type TableReview struct {
 // CheckedQuery is a query that passed CheckQuery. Its fields are private, so a
 // query reaches the osquery binary only after the check.
 type CheckedQuery struct {
-	sql    string
-	tables []string
+	// platform is the GOOS value the query was checked for.
+	platform string
+	sql      string
+	tables   []string
 }
+
+// Platform returns the platform the query was checked for.
+func (q *CheckedQuery) Platform() string { return q.platform }
 
 // SQL returns the checked query text: the tokens of the query on one line.
 func (q *CheckedQuery) SQL() string { return q.sql }
@@ -54,3 +62,8 @@ func (q *CheckedQuery) Tables() []string { return append([]string(nil), q.tables
 // ErrQueryRefused is wrapped by every refusal of CheckQuery. The text of a
 // refusal is safe to show to the caller.
 var ErrQueryRefused = errors.New("query refused")
+
+// ErrCheckFailed is wrapped by the errors of CheckQuery that say nothing about the query:
+// the check did not end in its time, or its empty tables could not be made. The same query
+// can pass the next check.
+var ErrCheckFailed = errors.New("the query could not be checked, try again")

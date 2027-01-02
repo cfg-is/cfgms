@@ -31,7 +31,6 @@ func TestStewardConfig_JSONKeysAreSnakeCase(t *testing.T) {
 			DriftMode:                   DriftModeApply,
 			Upgrade:                     UpgradeConfig{DesiredVersion: "v0.9.7", DesiredLauncherVersion: "v1.2.0", AllowLauncherDowngrade: true},
 			RegistrationPollTimeout:     time.Hour,
-			DNARefreshInterval:          "30m",
 			ObserveSweepN:               intPtr(10),
 		},
 		Resources: []ResourceConfig{{Name: "r1", Module: "file", Config: map[string]interface{}{"path": "/tmp/x"}}},
@@ -51,7 +50,7 @@ func TestStewardConfig_JSONKeysAreSnakeCase(t *testing.T) {
 		`"script_signing"`, `"policy"`, `"trust_mode"`, `"trusted_keys"`, `"public_key_ref"`,
 		`"allow_public_ca"`, `"require_signed_adhoc"`, `"module_trust"`, `"additional_publishers"`,
 		`"signed_command_replay_window"`, `"signed_command_max_params_bytes"`, `"drift_mode"`,
-		`"upgrade"`, `"desired_version"`, `"desired_launcher_version"`, `"allow_launcher_downgrade"`, `"registration_poll_timeout"`, `"dna_refresh_interval"`,
+		`"upgrade"`, `"desired_version"`, `"desired_launcher_version"`, `"allow_launcher_downgrade"`, `"registration_poll_timeout"`,
 		`"observe_sweep_n"`,
 	}
 	for _, k := range wantKeys {
@@ -65,7 +64,7 @@ func TestStewardConfig_JSONKeysAreSnakeCase(t *testing.T) {
 		`"ConvergeInterval"`, `"DriftMode"`, `"Mode"`, `"ModulePaths"`, `"ErrorHandling"`,
 		`"ModuleLoadFailure"`, `"ResourceFailure"`, `"ConfigurationError"`, `"ScriptSigning"`,
 		`"ModuleTrust"`, `"SecretsDir"`, `"DesiredVersion"`, `"DesiredLauncherVersion"`, `"AllowLauncherDowngrade"`, `"RegistrationPollTimeout"`,
-		`"DNARefreshInterval"`, `"AllowPublicCA"`, `"TrustMode"`, `"PublicKeyRef"`,
+		`"AllowPublicCA"`, `"TrustMode"`, `"PublicKeyRef"`,
 		`"ObserveSweepN"`,
 	}
 	for _, k := range leaked {

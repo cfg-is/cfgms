@@ -49,7 +49,9 @@ type WorkflowBindingLookup struct {
 // name. A version that calls no workflow returns nil and reads nothing. A call that
 // cannot be bound (calledWorkflowNames), more than MaxBoundWorkflowCalls distinct called
 // names (refused before any store read) or a name with no version that verifies fails
-// with ErrWorkflowReferenceUnresolved; a store read that fails is returned as it is.
+// with ErrWorkflowReferenceUnresolved; a store read that fails is returned as it is. When
+// it could not be checked whether a version higher than every one that verifies does, it
+// fails with an *UncheckedVersionError: an older version is not bound in its place.
 func ResolveWorkflowBindings(ctx context.Context, tenantID string, vw *VersionedWorkflow, lookup WorkflowBindingLookup) ([]WorkflowBinding, error) {
 	if vw == nil {
 		return nil, errors.New("workflow version is nil")
@@ -78,28 +80,65 @@ func ResolveWorkflowBindings(ctx context.Context, tenantID string, vw *Versioned
 }
 
 // resolveWorkflowBinding binds name to the highest version store holds of it that is not
-// deprecated and whose Publication verifies now.
+// deprecated and whose Publication verifies now. When the Publication of a higher one could
+// not be checked (ErrPublicationCheckUnavailable) that is not known, and it fails rather
+// than bind an older version.
 func resolveWorkflowBinding(ctx context.Context, store *WorkflowStore, name string, verify CalledVersionVerifier) (WorkflowBinding, error) {
 	versions, err := store.ListWorkflowVersions(ctx, name) // highest semantic version first
 	if err != nil {
 		return WorkflowBinding{}, fmt.Errorf("read versions of called workflow %q: %w", name, err)
 	}
 	for _, v := range versions {
-		if v == nil || v.Name != name || v.Deprecated || v.Publication == nil || verify(ctx, store.TenantID(), v) != nil {
+		if v == nil || v.Name != name || v.Deprecated || v.Publication == nil {
 			continue
 		}
-		hash, err := CanonicalWorkflowHash(v)
+		verifies, err := publicationVerifies(ctx, store.TenantID(), v, verify)
 		if err != nil {
-			return WorkflowBinding{}, fmt.Errorf("hash called workflow %q: %w", name, err)
+			return WorkflowBinding{}, err
 		}
-		own, err := ownBindingsHash(v)
-		if err != nil {
-			return WorkflowBinding{}, fmt.Errorf("hash the workflow bindings of called workflow %q: %w", name, err)
+		if !verifies {
+			continue
 		}
-		return WorkflowBinding{Name: name, Version: v.SemanticVersion.String(), ContentHash: hash, BindingsHash: own}, nil
+		return bindingTo(name, v)
 	}
 	return WorkflowBinding{}, fmt.Errorf("%w: workflow %q has no published version that verifies",
 		ErrWorkflowReferenceUnresolved, name)
+}
+
+// UncheckedVersionError is a called workflow's version whose Publication could not be
+// checked, so that the version to bind is not known. It wraps the cause, an
+// ErrPublicationCheckUnavailable.
+type UncheckedVersionError struct {
+	Name, Version string
+	err           error
+}
+
+func (e *UncheckedVersionError) Error() string {
+	return fmt.Sprintf("check called workflow %q version %s: %v", e.Name, e.Version, e.err)
+}
+func (e *UncheckedVersionError) Unwrap() error { return e.err }
+
+// publicationVerifies reports whether v's Publication verifies now in tenantID; an
+// *UncheckedVersionError means that it could not be checked.
+func publicationVerifies(ctx context.Context, tenantID string, v *VersionedWorkflow, verify CalledVersionVerifier) (bool, error) {
+	err := verify(ctx, tenantID, v)
+	if errors.Is(err, ErrPublicationCheckUnavailable) {
+		return false, &UncheckedVersionError{Name: v.Name, Version: v.SemanticVersion.String(), err: err}
+	}
+	return err == nil, nil
+}
+
+// bindingTo is the binding of v, a version of name.
+func bindingTo(name string, v *VersionedWorkflow) (WorkflowBinding, error) {
+	hash, err := CanonicalWorkflowHash(v)
+	if err != nil {
+		return WorkflowBinding{}, fmt.Errorf("hash called workflow %q: %w", name, err)
+	}
+	own, err := ownBindingsHash(v)
+	if err != nil {
+		return WorkflowBinding{}, fmt.Errorf("hash the workflow bindings of called workflow %q: %w", name, err)
+	}
+	return WorkflowBinding{Name: name, Version: v.SemanticVersion.String(), ContentHash: hash, BindingsHash: own}, nil
 }
 
 // calledWorkflowNames returns the distinct names w calls (workflowCalls), sorted. A
@@ -157,8 +196,9 @@ func workflowBindingsMatchCalls(vw *VersionedWorkflow, bindings []WorkflowBindin
 var ErrBoundWorkflowNotVerified = errors.New("a workflow the version calls is not a published version that verifies at the version its publication binds")
 
 // ErrBoundWorkflowsUnavailable is returned, wrapped, when VerifyBoundWorkflows cannot
-// make its check: no workflow store or verifier, or a store read that failed for a reason
-// other than an absent version. The check could not be made; nothing was found wrong.
+// make its check: no workflow store or verifier, a store read that failed for a reason
+// other than an absent version, or a bound version that matches its binding and whose own
+// Publication could not be checked (ErrPublicationCheckUnavailable).
 var ErrBoundWorkflowsUnavailable = errors.New("the workflows the version calls could not be read")
 
 // VerifyBoundWorkflows checks every workflow vw's Publication binds, at every depth, in
@@ -174,7 +214,9 @@ var ErrBoundWorkflowsUnavailable = errors.New("the workflows the version calls c
 // *BoundWorkflowError, which wraps ErrBoundWorkflowNotVerified and names the binding at
 // fault, the path to it and the reason (a PublicationReason*), except a check that could
 // not be made (no store or verifier, a store read that failed other than for an absent
-// version), which wraps ErrBoundWorkflowsUnavailable. A version with no Publication, or
+// version), which wraps ErrBoundWorkflowsUnavailable; a *BoundWorkflowError for a bound
+// version that matches its binding and whose Publication could not be checked wraps both. A
+// version with no Publication, or
 // whose Publication binds nothing, passes: it is not asked to bind anything here. The
 // caller verifies vw's own Publication.
 func VerifyBoundWorkflows(ctx context.Context, tenantID string, vw *VersionedWorkflow, lookup WorkflowBindingLookup) error {
@@ -192,7 +234,8 @@ func VerifyBoundWorkflows(ctx context.Context, tenantID string, vw *VersionedWor
 // held by the calling version itself when Path is empty, else by the version the last
 // binding of Path names; Path is the bindings from the calling version down to that
 // holder, outermost first. Reason is the PublicationReason* that says why. Its text is
-// the wrapped detail, which wraps ErrBoundWorkflowNotVerified.
+// the wrapped detail, which wraps ErrBoundWorkflowNotVerified and, when only the Publication
+// of the bound version could not be checked, ErrBoundWorkflowsUnavailable.
 type BoundWorkflowError struct {
 	Reason  string
 	Binding WorkflowBinding
@@ -264,12 +307,12 @@ func (w *boundWalk) load(ctx context.Context, b WorkflowBinding, path []Workflow
 	if err := matchesBinding(callee, b); err != nil {
 		return nil, fault(bindingMismatchReason(callee, b, check), b, path, "%v", err)
 	}
-	if check != calleeVerified {
-		reason := PublicationReasonCalledNotVerified
-		if check == calleeUnchecked {
-			reason = PublicationReasonUnavailable
-		}
-		return nil, fault(reason, b, path,
+	switch check {
+	case calleeUnchecked:
+		return nil, fault(PublicationReasonUnavailable, b, path,
+			"%w: the publication of workflow %q version %s could not be checked", ErrBoundWorkflowsUnavailable, b.Name, b.Version)
+	case calleeNotVerified:
+		return nil, fault(PublicationReasonCalledNotVerified, b, path,
 			"workflow %q version %s is not published or its publication does not verify", b.Name, b.Version)
 	}
 	return callee, nil
@@ -280,8 +323,8 @@ const (
 	calleeVerified = iota
 	calleeNotVerified
 	// calleeUnchecked: the check could not be made (ErrPublicationCheckUnavailable).
-	// The walk still fails, as for a Publication that does not verify; only the reason
-	// it gives is unavailable.
+	// The walk still fails, as for a Publication that does not verify, with the reason
+	// unavailable.
 	calleeUnchecked
 )
 
