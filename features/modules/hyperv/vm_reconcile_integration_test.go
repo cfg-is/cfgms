@@ -1508,20 +1508,83 @@ func TestStartedDisk_IsNeverHalfMade(t *testing.T) {
 }
 
 // TestFailedStart_VMOffIsRetried: when Start-VM fails and the VM is off, the
-// bounded retry rebuilds the seed disk as before, and the disk is still half-made.
+// bounded retry rebuilds the seed media and starts the VM, with each drive connected
+// once. The disk is still half-made until then.
 func TestFailedStart_VMOffIsRetried(t *testing.T) {
+	media := map[string]struct{ disks, dvds []string }{
+		"cloud image": {[]string{diskPath, diskSeed}, nil},
+		"linux iso":   {[]string{diskPath, diskSeed}, []string{`C:\iso\debian.iso`}},
+		"windows iso": {[]string{diskPath}, []string{`C:\VMs\cfgms-answer-web-01.iso`, `C:\iso\server.iso`}},
+	}
 	for _, c := range diskCases() {
 		t.Run(c.name, func(t *testing.T) {
 			host := newDiskHost()
 			m := diskModule(t, host)
-			host.fail[psStartVM] = errors.New("step failed")
-			require.ErrorContains(t, setDiskVM(m, c.config(nil)), "step failed")
-			assert.True(t, claims(diskRecord(t, m, diskVM), diskPath))
+			host.fail[psStartVM] = errors.New("not enough memory")
+			for range 2 {
+				require.ErrorContains(t, setDiskVM(m, c.config(nil)), "not enough memory")
+				assert.Contains(t, diskRecord(t, m, diskVM).LastError, "not enough memory")
+				assert.True(t, claims(diskRecord(t, m, diskVM), diskPath))
+			}
 			delete(host.fail, psStartVM)
 			require.NoError(t, setDiskVM(m, c.config(nil)))
+			vm := host.vms[diskVM]
+			assert.Equal(t, "Running", vm.state)
+			assert.Equal(t, media[c.name].disks, vm.disks)
+			assert.Equal(t, media[c.name].dvds, vm.dvds)
+		})
+	}
+}
+
+// TestFailedStart_TriesUsedUp: the operator sees why the VM did not start.
+func TestFailedStart_TriesUsedUp(t *testing.T) {
+	for _, c := range diskCases() {
+		t.Run(c.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			host.fail[psStartVM] = errors.New("not enough memory")
+			for range defaultSeedPhaseRetryMax {
+				require.ErrorContains(t, setDiskVM(m, c.config(nil)), "not enough memory")
+			}
+			host.forgetCalls()
+			var exhausted *modules.RetryExhaustedError
+			require.ErrorAs(t, setDiskVM(m, c.config(nil)), &exhausted)
+			assert.Contains(t, exhausted.Error(), "not enough memory")
+			assert.Zero(t, host.count(psStartVM))
+		})
+	}
+}
+
+// TestExistingDisk_VHDPathOfTheSeedDisk: the disk and the seed disk cannot be one
+// file. The VM that a recreate would replace is kept.
+func TestExistingDisk_VHDPathOfTheSeedDisk(t *testing.T) {
+	for _, c := range diskCases() {
+		t.Run(c.name, func(t *testing.T) {
+			host := newDiskHost()
+			m := diskModule(t, host)
+			atSeed := map[string]interface{}{"vhd_path": strings.ToUpper(diskSeed[:1]) + strings.ToLower(diskSeed[1:])}
+			require.ErrorContains(t, setDiskVM(m, c.config(atSeed)), "use another vhd_path")
+			requireNothingMade(t, host)
+
+			require.NoError(t, setDiskVM(m, c.config(nil)))
+			atSeed["on_existing"] = "recreate"
+			require.ErrorContains(t, setDiskVM(m, c.config(atSeed)), "use another vhd_path")
 			assert.Equal(t, "Running", host.vms[diskVM].state)
 		})
 	}
+}
+
+// TestSeed_ConnectedToAnotherVM: the drive of another VM is not touched. When the host
+// refuses the seed disk because of it, the operator sees that error.
+func TestSeed_ConnectedToAnotherVM(t *testing.T) {
+	c := diskCases()[0]
+	host := newDiskHost()
+	m := diskModule(t, host)
+	host.vms["other"] = &hostVM{disks: []string{diskSeed}, state: "Off"}
+	require.ErrorContains(t, setDiskVM(m, c.config(nil)), `already connected to the virtual machine "other"`)
+	assert.Equal(t, []string{diskSeed}, host.vms["other"].disks)
+	assert.Equal(t, []string{diskPath}, host.vms[diskVM].disks)
+	assert.Zero(t, host.count(psStartVM))
 }
 
 // writeFailStore is a provision store that cannot write the records that match.

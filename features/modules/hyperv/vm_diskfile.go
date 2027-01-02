@@ -272,6 +272,10 @@ func (m *hypervModule) statDiskFile(ctx context.Context, path string) (diskFileS
 // that can hold data. It changes nothing on the host and nothing in the store.
 // existing is the VM that on_existing: recreate is about to remove, or nil.
 func (m *hypervModule) planDiskFiles(ctx context.Context, cfg *VMConfig, vmName string, existing *VMConfig) (*diskPlan, error) {
+	if sameWindowsPath(cfg.VHDPath, seedVHDPath(vmName, cfg.VHDPath, m.seedDir)) {
+		// The seed disk would take the place of the disk that the same create made.
+		return nil, fmt.Errorf("hyperv: create VM %q: vhd_path %q is the path of the VM's seed disk; use another vhd_path", vmName, cfg.VHDPath)
+	}
 	record, err := m.loadOrInitProvision(ctx, cfg, vmName)
 	if err != nil {
 		return nil, fmt.Errorf("hyperv: read the provisioning record of VM %q: %w", vmName, err)

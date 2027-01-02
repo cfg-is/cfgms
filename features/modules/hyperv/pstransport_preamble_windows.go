@@ -22,7 +22,8 @@ package hyperv
 //     Two deliberate exceptions: Cfgms-GetVM (multi-query JSON shaping) and
 //     Cfgms-RemoveVM (stop-then-remove is a single host-atomic delete, not
 //     Go orchestration — Hyper-V cannot delete a running VM). Both mirror
-//     their psXxx const exactly.
+//     their psXxx const exactly. Cfgms-AttachSeedDisk and Cfgms-AttachDVD
+//     replace a drive in the same way, so that a retry can run them again.
 //   - All parameters are typed and explicit. Get-Help on each function
 //     would produce a sensible signature.
 //   - Get-X functions return JSON via ConvertTo-Json -Compress so the Go
@@ -479,17 +480,24 @@ function Cfgms-DeleteSeedMedia {
 }
 
 # Cfgms-AttachSeedDisk attaches the seed VHDX to the VM as a secondary hard
-# disk. $SeedPath travels via ArgumentList.
+# disk. $SeedPath travels via ArgumentList. A retry after a failed Start-VM finds
+# the drive of the earlier try still on the VM, and has made the file anew. That
+# drive is removed first: Add-VMHardDiskDrive refuses a path that this VM has already,
+# and a kept drive would not go through Add-VMHardDiskDrive for the new file. A drive
+# of another VM is not touched.
 function Cfgms-AttachSeedDisk {
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$SeedPath)
+    Get-VMHardDiskDrive -VMName $Name | Where-Object { $_.Path -eq $SeedPath } | Remove-VMHardDiskDrive
     Add-VMHardDiskDrive -VMName $Name -Path $SeedPath
 }
 
 # Cfgms-AttachDVD attaches the install ISO (host path) to the VM as a DVD
 # drive. The ISO is never repacked or re-signed (ADR-009 §5). $ISOPath
-# travels via ArgumentList.
+# travels via ArgumentList. A drive of an earlier try with the same ISO is replaced,
+# so a retry leaves no second one.
 function Cfgms-AttachDVD {
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$ISOPath)
+    Get-VMDvdDrive -VMName $Name | Where-Object { $_.Path -eq $ISOPath } | Remove-VMDvdDrive
     Add-VMDvdDrive -VMName $Name -Path $ISOPath
 }
 
