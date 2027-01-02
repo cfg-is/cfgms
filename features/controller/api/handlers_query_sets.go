@@ -718,7 +718,7 @@ func (s *Server) saveQuerySet(w http.ResponseWriter, r *http.Request, store busi
 		s.writeErrorResponse(w, http.StatusConflict, "The tenant has another query set with this name", "QUERY_SET_NAME_TAKEN")
 	case errors.Is(err, business.ErrQuerySetLimit):
 		s.writeErrorResponse(w, http.StatusConflict,
-			"A tenant holds at most "+strconv.Itoa(business.MaxQuerySetsPerTenant)+" query sets; delete one that no role uses", "QUERY_SET_LIMIT")
+			"A tenant holds at most "+strconv.Itoa(business.MaxQuerySetsPerTenant)+" query sets; delete one that no role and no account uses", "QUERY_SET_LIMIT")
 	case err != nil:
 		s.querySetFailure(w, "Failed to save query set", err)
 	default:

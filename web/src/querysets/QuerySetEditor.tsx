@@ -202,7 +202,7 @@ function RiskyTables({ catalog }: { catalog: Catalog }) {
   return (
     <section className="qs-box" aria-label="Risky tables">
       <span className="wf-form-label">Risky tables</span>
-      <span className="mut">These tables cannot be in a set.</span>
+      <span className="mut">A set holds one of these only after a person opens it for that set.</span>
       <ul className="qs-list">
         {never.map((table) => (
           <li key={table.name}>
@@ -321,7 +321,8 @@ export default function QuerySetEditor({
           <span>Allow raw queries</span>
         </label>
         <span className="mut">
-          An account whose role has this set may write raw queries over the tables of the set.
+          An account that has this set as its own, or through a role when it has no own set, may write raw queries over
+          the tables of the set.
         </span>
         <KindPicker catalog={catalog} draft={draft} ownTables={ownTables} onChange={change} />
         <TablePicker catalog={catalog} draft={draft} onPick={pickTable} />

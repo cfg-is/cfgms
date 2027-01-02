@@ -298,8 +298,8 @@ type questionTarget struct {
 
 // Refusals of answerFleetQuestion, for errors.Is.
 var (
-	errQuestionKindNotAllowed = errors.New("your roles do not allow this kind of question for these devices")
-	errRawNotAllowed          = errors.New("your roles do not allow raw queries for these devices")
+	errQuestionKindNotAllowed = errors.New("your query sets do not allow this kind of question for these devices")
+	errRawNotAllowed          = errors.New("your query sets do not allow raw queries for these devices")
 	errQuestionUnavailable    = errors.New("the source of this kind of fact is not available on this controller")
 	errQuestionBusy           = errors.New("too many questions are running")
 	errOwnRawQueriesRunning   = errors.New("the account runs all the raw queries it may run at one time")
@@ -982,7 +982,7 @@ func (s *Server) handleFleetRawQuery(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveFleetQuestion answers the question of a request whose body is read. Each step
-// refuses before the next runs: the asker, its limit, the devices, what its roles allow,
+// refuses before the next runs: the asker, its limit, the devices, what its query sets allow,
 // the audit record. It fills in what q does not have yet.
 func (s *Server) serveFleetQuestion(w http.ResponseWriter, r *http.Request, target questionTarget, q fleetQuestion) {
 	principal, ok := s.askingPrincipal(w, r)
@@ -1023,8 +1023,8 @@ var fleetQueryRefusals = []struct {
 }{
 	// Only a raw query ends with the first of them.
 	{osquerymodule.ErrCheckFailed, http.StatusServiceUnavailable, "The query could not be checked, try again", "QUERY_NOT_CHECKED"},
-	{errRawNotAllowed, http.StatusForbidden, "Your roles do not allow raw queries for these devices", "RAW_NOT_ALLOWED"},
-	{errQuestionKindNotAllowed, http.StatusForbidden, "Your roles do not allow this kind of question for these devices", "KIND_NOT_ALLOWED"},
+	{errRawNotAllowed, http.StatusForbidden, "Your query sets do not allow raw queries for these devices", "RAW_NOT_ALLOWED"},
+	{errQuestionKindNotAllowed, http.StatusForbidden, "Your query sets do not allow this kind of question for these devices", "KIND_NOT_ALLOWED"},
 	{errOwnRawQueriesRunning, http.StatusServiceUnavailable, fmt.Sprintf(
 		"You already have %d raw queries running on this controller, the most for one account; wait until one of them has ended, then try again",
 		stewardosquery.MaxRawPlacesOfAccount), "QUERY_BUSY"},

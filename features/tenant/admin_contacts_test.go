@@ -5,7 +5,9 @@ package tenant
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -133,39 +135,95 @@ func TestManager_SetAdminContacts_ConcurrentChangesEachGetTheirListBefore(t *tes
 	assert.Equal(t, last, strings.Join(stored, ","))
 }
 
-// readHookStore is the real store. It calls afterRead once, after the next read that
-// happens outside changeRecord, as another request would be served at that moment.
+// readHookStore is the real store. At the read number at of the record of id it starts
+// other, as another request would be served at that moment: other is done before the read
+// returns, or, when the reader holds the lock of changeRecord, as soon as that lock is free.
 type readHookStore struct {
 	Store
-	m         *Manager
-	afterRead func()
+	m     *Manager
+	id    string
+	other func() error
+
+	mu   sync.Mutex
+	at   int
+	done chan error // not nil once other has started
 }
 
-func (s *readHookStore) hook() {
-	if s.afterRead == nil || !s.m.recordMu.TryLock() {
+func (s *readHookStore) hook(read ...*business.TenantData) {
+	if !slices.ContainsFunc(read, func(td *business.TenantData) bool { return td != nil && td.ID == s.id }) {
 		return
 	}
-	s.m.recordMu.Unlock()
-	f := s.afterRead
-	s.afterRead = nil
-	f()
+	s.mu.Lock()
+	s.at--
+	start := s.at == 0
+	if start {
+		s.done = make(chan error, 1)
+	}
+	s.mu.Unlock()
+	if !start {
+		return
+	}
+	if s.m.recordMu.TryLock() {
+		s.m.recordMu.Unlock()
+		s.done <- s.other()
+		return
+	}
+	go func() { s.done <- s.other() }()
 }
 
 func (s *readHookStore) GetTenant(ctx context.Context, id string) (*business.TenantData, error) {
 	td, err := s.Store.GetTenant(ctx, id)
-	s.hook()
+	s.hook(td)
 	return td, err
 }
 
 func (s *readHookStore) GetChildTenants(ctx context.Context, id string) ([]*business.TenantData, error) {
 	children, err := s.Store.GetChildTenants(ctx, id)
-	s.hook()
+	s.hook(children...)
 	return children, err
+}
+
+// atEachRead runs change once for each time that it reads the record of client-1, with
+// other at that read, and then check. client-1 is below msp-a.
+func atEachRead(t *testing.T, setUp, change, other func(*Manager) error, check func(*testing.T, *business.TenantData)) {
+	t.Helper()
+	ctx := context.Background()
+	for at := 1; ; at++ {
+		m := newTestTenantManager(t)
+		for _, r := range []*TenantRequest{{ID: "msp-a", ParentID: testRootTenantID}, {ID: "client-1", ParentID: "msp-a"}} {
+			_, err := m.CreateTenant(ctx, r)
+			require.NoError(t, err)
+		}
+		require.NoError(t, setUp(m))
+
+		inner := m.store
+		store := &readHookStore{Store: inner, m: m, id: "client-1", other: func() error { return other(m) }, at: at}
+		m.store = store
+		require.NoError(t, change(m))
+		if store.done == nil {
+			require.Greater(t, at, 1, "the change reads the record of client-1")
+			return
+		}
+		select {
+		case err := <-store.done:
+			require.NoError(t, err)
+		case <-time.After(30 * time.Second):
+			t.Fatal("the other change did not finish")
+		}
+		stored, err := inner.GetTenant(ctx, "client-1")
+		require.NoError(t, err)
+		t.Logf("the other change came at read %d", at)
+		check(t, stored)
+	}
 }
 
 // No other change of a tenant puts back contacts that were replaced while it ran.
 func TestManager_OtherChangesKeepTheNewestAdminContacts(t *testing.T) {
 	ctx := context.Background()
+	setContacts := func(m *Manager, address string) error {
+		_, _, err := m.SetAdminContacts(ctx, "client-1", []string{address})
+		return err
+	}
 	for name, change := range map[string]func(*Manager) error{
 		"update": func(m *Manager) error {
 			_, err := m.UpdateTenant(ctx, "client-1", &TenantRequest{Name: "renamed"})
@@ -175,52 +233,52 @@ func TestManager_OtherChangesKeepTheNewestAdminContacts(t *testing.T) {
 			_, err := m.RestoreTenant(ctx, "msp-a")
 			return err
 		},
+		"restore": func(m *Manager) error {
+			_, err := m.RestoreTenant(ctx, "client-1")
+			return err
+		},
 		"suspension of the parent": func(m *Manager) error {
 			_, err := m.SuspendTenant(ctx, "msp-a")
 			return err
 		},
+		"suspension": func(m *Manager) error {
+			_, err := m.SuspendTenant(ctx, "client-1")
+			return err
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			m := newTestTenantManager(t)
-			for _, r := range []*TenantRequest{{ID: "msp-a", ParentID: testRootTenantID}, {ID: "client-1", ParentID: "msp-a"}} {
-				_, err := m.CreateTenant(ctx, r)
-				require.NoError(t, err)
-			}
-			_, err := m.SuspendTenant(ctx, "msp-a")
-			require.NoError(t, err)
-			_, _, err = m.SetAdminContacts(ctx, "client-1", []string{"old@example.com"})
-			require.NoError(t, err)
-
-			store := &readHookStore{Store: m.store, m: m}
-			m.store = store
-			store.afterRead = func() {
-				_, _, err := m.SetAdminContacts(ctx, "client-1", []string{"new@example.com"})
-				assert.NoError(t, err)
-			}
-			require.NoError(t, change(m))
-			require.Nil(t, store.afterRead, "the contacts changed while the other change ran")
-			stored, err := m.GetAdminContacts(ctx, "client-1")
-			require.NoError(t, err)
-			assert.Equal(t, []string{"new@example.com"}, stored)
+			atEachRead(t,
+				func(m *Manager) error {
+					if _, err := m.SuspendTenant(ctx, "msp-a"); err != nil {
+						return err
+					}
+					return setContacts(m, "old@example.com")
+				},
+				change,
+				func(m *Manager) error { return setContacts(m, "new@example.com") },
+				func(t *testing.T, stored *business.TenantData) {
+					assert.Equal(t, []string{"new@example.com"}, AdminContactsFromMetadata(stored.Metadata))
+				})
 		})
 	}
 }
 
 // An update that waits, for example for a git host, does not undo a suspension.
 func TestManager_UpdateTenantKeepsASuspensionThatCameMeanwhile(t *testing.T) {
-	m := newTestTenantManager(t)
 	ctx := context.Background()
-	_, err := m.CreateTenant(ctx, &TenantRequest{ID: "msp-a", ParentID: testRootTenantID})
-	require.NoError(t, err)
-	store := &readHookStore{Store: m.store, m: m}
-	m.store = store
-	store.afterRead = func() {
-		_, err := m.SuspendTenant(ctx, "msp-a")
-		assert.NoError(t, err)
-	}
-	updated, err := m.UpdateTenant(ctx, "msp-a", &TenantRequest{Name: "renamed"})
-	require.NoError(t, err)
-	assert.Equal(t, "renamed", updated.Name)
-	assert.Equal(t, business.TenantStatusSuspended, updated.Status)
-	assert.True(t, updated.DirectlySuspended)
+	atEachRead(t,
+		func(*Manager) error { return nil },
+		func(m *Manager) error {
+			_, err := m.UpdateTenant(ctx, "client-1", &TenantRequest{Name: "renamed"})
+			return err
+		},
+		func(m *Manager) error {
+			_, err := m.SuspendTenant(ctx, "client-1")
+			return err
+		},
+		func(t *testing.T, stored *business.TenantData) {
+			assert.Equal(t, "renamed", stored.Name)
+			assert.Equal(t, business.TenantStatusSuspended, stored.Status)
+			assert.True(t, stored.DirectlySuspended)
+		})
 }

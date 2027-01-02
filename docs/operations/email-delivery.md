@@ -174,7 +174,8 @@ Five audit entries record which sender carried the notice they describe. Read th
 
 Read it with the entry's outcome field (`notification` on the first two entries, `outcome` on the break-glass
 and administrator contacts entries): `sent`, `partial` (some recipients refused), `failed`, `not_configured` (`sender` is `none`),
-`no_contacts` (the tenant has no administrator contacts), or `cooldown` (an earlier notice for the same
+`no_contacts` (the tenant has no administrator contacts; on the administrator contacts entry, the list before
+the change was empty), or `cooldown` (an earlier notice for the same
 steward was sent recently).
 
 The pending script change notice and the steward repair-contested notice write no audit entry for the send.

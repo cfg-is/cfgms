@@ -325,7 +325,7 @@ func TestTriggerScopeFire_OneFailedStartDoesNotStopTheOthers(t *testing.T) {
 
 // TestTriggerScopeFire_AuditPerTargetAndDropped: trigger.fire under the trigger's tenant
 // and under each target, each with the fan-out id; a dropped tenant gets a denied
-// trigger.fire under the trigger's tenant only; each client run reports
+// trigger.fire under the trigger's tenant and under its own; each client run reports
 // workflow.run.finished under its own tenant.
 func TestTriggerScopeFire_AuditPerTargetAndDropped(t *testing.T) {
 	f := newTriggerFireFixture(t)
@@ -367,7 +367,10 @@ func TestTriggerScopeFire_AuditPerTargetAndDropped(t *testing.T) {
 	assert.Equal(t, business.AuditResultDenied, droppedEvent.Result)
 	assert.Equal(t, scClient3, droppedEvent.Details["tenant"])
 	assert.Equal(t, trigger.FireReasonTenantUnavailable, droppedEvent.Details["reason"])
-	assert.Empty(t, entries(scClient3, "trigger.fire"), "nothing is filed under a dropped tenant")
+	left := entries(scClient3, "trigger.fire")
+	require.Len(t, left, 1, "the dropped tenant sees that the trigger left it out")
+	assert.Equal(t, business.AuditResultDenied, left[0].Result)
+	assert.Equal(t, trigger.FireReasonTenantUnavailable, left[0].Details["reason"])
 
 	for _, client := range []string{scClient1, scClient2} {
 		events := entries(client, "trigger.fire")

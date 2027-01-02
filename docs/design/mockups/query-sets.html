@@ -353,7 +353,7 @@ body.s-account .flexs[data-s~="account"]{display:flex;}
   <div class="main">
     <div class="appbar"><span class="chipbtn">Tenant <b>acme-corp</b></span><span class="searchbox">Search…</span><span class="abspacer"></span><span class="avatar">JR</span></div>
     <div class="content">
-      <div class="htitle"><div><h1>Query sets</h1><p>A query set names what a role may ask the fleet for. Each role has one set.</p></div></div>
+      <div class="htitle"><div><h1>Query sets</h1><p>A query set names what an account may ask the fleet for. Each role has one set. An account can have a set of its own, which counts alone in place of the sets of its roles.</p></div></div>
 
       <section class="panel" data-s="ready shipped new conflict delete inuse readonly role loading error empty forbidden">
         <div class="pbody row flexs" data-s="ready shipped new conflict delete inuse"><button class="btn-sec">+ New set</button><span class="hint">3 sets</span></div>
@@ -377,12 +377,12 @@ body.s-account .flexs[data-s~="account"]{display:flex;}
           <div class="field"><label for="desc">Description</label><input id="desc" type="text"></div>
           <div class="field" data-s="new"><label for="tenant">Tenant (empty: your own)</label><input id="tenant" type="text"></div>
           <label><input type="checkbox"> Allow raw queries</label>
-          <span class="hint">An account whose role has this set may write raw queries over the tables of the set.</span>
+          <span class="hint">An account that has this set as its own, or through a role when it has no own set, may write raw queries over the tables of the set.</span>
           <fieldset class="box"><legend class="lbl">Fact kinds</legend><span class="hint">Picking a fact kind also picks the tables it needs. Removing it removes them too, except a table that another picked kind needs or that was picked before without a kind.</span>
             <ul class="list"><li><label><input type="checkbox" checked> uptime</label><span class="hint">Time since start.</span></li><li><label><input type="checkbox"> running_processes</label><span class="pill pill-warn">private</span></li></ul></fieldset>
           <fieldset class="box"><legend class="lbl">Tables</legend><input type="text" aria-label="Filter tables" placeholder="Filter tables"><span class="hint">1 of 60 tables picked</span>
             <ul class="list"><li><label><input type="checkbox" checked disabled> uptime</label><span class="hint">needed by uptime</span></li><li><label><input type="checkbox"> processes</label><span class="pill pill-warn">command lines</span></li><li><label><input type="checkbox"> shell_history</label><span class="pill pill-warn">private</span></li></ul></fieldset>
-          <section class="box" aria-label="Risky tables"><span class="lbl">Risky tables</span><span class="hint">These tables cannot be in a set.</span>
+          <section class="box" aria-label="Risky tables"><span class="lbl">Risky tables</span><span class="hint">A set holds one of these only after a person opens it for that set.</span>
             <ul class="list"><li><span class="mono">curl</span><span class="hint">linux, darwin, windows: &lt;reason of the catalog&gt;</span></li></ul></section>
           <div class="msg msg-crit" data-s="conflict">Query set was changed; read it again. Load the set again before you save. What you typed is kept until you do.</div>
           <div class="row"><button class="btn">Save set</button><span data-s="conflict"><button class="btn-sec">Load the set again (replaces what you typed)</button></span><button class="btn-sec">Cancel</button><span class="hint">You confirm with your passkey.</span></div>

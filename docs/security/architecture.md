@@ -354,7 +354,7 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `refresh:approve` | `POST /api/v1/stewards/refresh/{pending_id}/approve` |
 | `refresh:reject` | `POST /api/v1/stewards/refresh/{pending_id}/reject` |
 | `steward:move` | `POST /api/v1/stewards/{id}/move` |
-| `steward:decommission` | `DELETE /api/v1/stewards/{id}`; `POST /api/v1/stewards/{id}/removal`; `POST /api/v1/stewards/{id}/actions/prepare` when the request body targets the steward |
+| `steward:decommission` | `DELETE /api/v1/stewards/{id}`; `POST /api/v1/stewards/{id}/removal`; `POST /api/v1/stewards/removals`; `POST /api/v1/stewards/removals/prepare`; `POST /api/v1/stewards/{id}/actions/prepare` when the request body targets the steward |
 | `steward:rotate-credentials` | `POST /api/v1/stewards/{id}/credentials/rotate` |
 | `steward:move-identity` | `POST /api/v1/stewards/{id}/identity/move` |
 | `steward:tamper-restore` | `POST /api/v1/stewards/{id}/tamper/restore` |

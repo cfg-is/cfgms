@@ -235,7 +235,7 @@ describe('QuerySetsView create, copy and edit', () => {
     show()
     await startNew()
     const risky = screen.getByRole('region', { name: 'Risky tables' })
-    expect(risky).toHaveTextContent('These tables cannot be in a set.')
+    expect(risky).toHaveTextContent('A set holds one of these only after a person opens it for that set.')
     expect(risky).toHaveTextContent('curllinux, darwin: It sends a request from the device.')
     expect(screen.queryByRole('checkbox', { name: 'curl' })).not.toBeInTheDocument()
     // A table that is safe on another platform can be picked, with its risk beside it.
@@ -500,7 +500,9 @@ describe('QuerySetsView after a change or a refusal', () => {
     show()
     await startNew()
     expect(
-      screen.getByText('An account whose role has this set may write raw queries over the tables of the set.'),
+      screen.getByText(
+        'An account that has this set as its own, or through a role when it has no own set, may write raw queries over the tables of the set.',
+      ),
     ).toBeInTheDocument()
   })
 

@@ -84,13 +84,13 @@ var (
 
 var querySetCmd = &cobra.Command{
 	Use:   "query-set",
-	Short: "Manage the query sets of RBAC roles",
+	Short: "Manage query sets",
 	Long: `Manage query sets. A query set names the fact kinds and osquery tables a caller may
 ask for, and whether it allows raw queries. With a set that allows them, a person and an
 agent account alike may write a raw query; API keys and scripts may not. Every RBAC role
-has one set;
-'cfg role set-query-set' changes it. The sets minimal-technician, agent-default and all
-are shipped and read-only.
+has one set, and 'cfg role set-query-set' changes it. An account can have a set of its own,
+which counts alone in place of the sets of its roles: 'cfg account set-query-set' sets it.
+The sets minimal-technician, agent-default and all are shipped and read-only.
 
 'cfg query' (POST /api/v1/query) enforces the fact kinds of a set, and 'cfg query raw'
 (POST /api/v1/query/raw) its tables when it allows raw queries.
@@ -119,8 +119,9 @@ var querySetKindsCmd = &cobra.Command{
 that is not private but shows command lines or script text, where people put passwords: a
 set with raw queries (--allow-raw) opens them with the table.
 
-The risky tables are listed with their reasons. A query over a risky table is refused on the
-platforms shown for it, and a set cannot hold a table that is safe on no platform.`,
+The risky tables are listed with their reasons. A raw query over a risky table is refused on
+the platforms shown for it unless an opening serves it: a person opened the table for a set of
+the caller. A table that is safe on no platform is in a set only when it was opened for it.`,
 	Args: cobra.NoArgs,
 	RunE: runQuerySetKinds,
 }
@@ -155,7 +156,7 @@ Examples:
 
 var querySetDeleteCmd = &cobra.Command{
 	Use:   "delete <id>",
-	Short: "Delete a query set that no role uses",
+	Short: "Delete a query set that no role and no account uses",
 	Args:  cobra.ExactArgs(1),
 	RunE:  runQuerySetDelete,
 }
@@ -405,7 +406,7 @@ func runQuerySetKinds(cmd *cobra.Command, _ []string) error {
 				triggerText(risk.Reason))
 		}
 	}
-	_, _ = fmt.Fprintln(w, "A query over a risky table is refused on these platforms; a set cannot hold one that is safe nowhere.")
+	_, _ = fmt.Fprintln(w, "A raw query over a risky table is refused on the RISKY ON platforms unless a usable opening serves it (see --help).")
 	return w.Flush()
 }
 
