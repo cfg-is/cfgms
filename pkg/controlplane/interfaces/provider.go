@@ -19,6 +19,16 @@ import (
 	"github.com/cfgis/cfgms/pkg/controlplane/types"
 )
 
+// MaxMessageBytes is the largest control message that the controller takes: its gRPC
+// server ends the whole stream of a steward that sends a larger one. It has the value
+// of the receive limit in pkg/dataplane/providers/grpc/limits.go.
+const MaxMessageBytes = 8 * 1024 * 1024
+
+// ErrMessageTooLarge is returned, wrapped, for a message above MaxMessageBytes. The
+// message was not sent and the connection stays as it is. Sending it again gives the
+// same error.
+var ErrMessageTooLarge = errors.New("control message is too large to send")
+
 // ErrStewardNotConnected is wrapped into the error SendCommand returns when
 // the target steward has no live connection in the provider's local registry.
 // A caller checks this with errors.Is rather than matching the error string,
@@ -187,7 +197,8 @@ type ControlPlaneProvider interface {
 	// PublishEvent publishes an event from steward to controller
 	//
 	// Events notify the controller of significant occurrences (command
-	// completion, errors, state changes, etc.).
+	// completion, errors, state changes, etc.). An implementation that sends over a
+	// connection with a message limit returns ErrMessageTooLarge for an event above it.
 	PublishEvent(ctx context.Context, event *types.Event) error
 
 	// SubscribeEvents subscribes to events matching a filter (controller-side)

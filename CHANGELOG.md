@@ -731,6 +731,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the whole configuration fail. A block with the key `<<` was merged into the block around it, or
   made the configuration fail. The controller still writes a stored configuration in the old way, so
   it can change such a text, or fail to read it, before it delivers it.
+- A steward whose managed state is larger than one message to the controller (8 MiB) stays connected
+  (Epic #7423). Such a message ended the connection, and the steward sent it again after each
+  reconnect, for example with 24 managed files of 400 KB. The steward now leaves the largest
+  resources out of the state that it reports until the rest fits. It logs how many, and sends the
+  controller a log entry with the number.
 - `cfgms-steward uninstall` on Windows accepts a steward service that is stopped and already
   marked for deletion, and `status` shows it as not installed (Epic #7516). `install` over such a
   service waits up to 30 seconds for Windows to remove it. A service that exists but cannot be
