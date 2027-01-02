@@ -1197,8 +1197,8 @@ paths:
       responses:
         '204':
           description: >-
-            The outcome is recorded, or the removal is finished already and a failed
-            report changes nothing
+            The outcome is recorded, or the removal is finished already. It stays so after
+            a failed report, and the steward is retired when it was not yet
         '400':
           description: INVALID_REPORT
         '401':

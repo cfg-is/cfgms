@@ -153,14 +153,26 @@ func certificateRecordRequest(secretType, key, description string, fields map[st
 }
 
 // listCertificateRecords returns the records of one type whose key starts with keyPrefix, read
-// from the shared store.
+// from the shared store. A record that cannot be read is left out.
 func (s *Server) listCertificateRecords(ctx context.Context, secretType, keyPrefix string) ([]*secretsif.SecretMetadata, error) {
-	return s.secretStore.ListSecrets(ctx, &secretsif.SecretFilter{
+	return s.secretStore.ListSecrets(ctx, certificateRecordFilter(secretType, keyPrefix))
+}
+
+// listWithUnreadable is listCertificateRecords with the records that cannot be read, marked
+// Unreadable. It selects by tag and key prefix only, so a record is listed whatever its content is.
+func (s *Server) listWithUnreadable(ctx context.Context, secretType, keyPrefix string) ([]*secretsif.SecretMetadata, error) {
+	filter := certificateRecordFilter(secretType, keyPrefix)
+	filter.IncludeUnreadable, filter.Metadata = true, nil
+	return s.secretStore.ListSecrets(ctx, filter)
+}
+
+func certificateRecordFilter(secretType, keyPrefix string) *secretsif.SecretFilter {
+	return &secretsif.SecretFilter{
 		TenantID:  signingCertificateRecordTenant,
 		KeyPrefix: keyPrefix,
 		Tags:      []string{secretType},
 		Metadata:  map[string]string{secretsif.MetadataKeySecretType: secretType},
-	})
+	}
 }
 
 // isBoundSigningCertificate reports whether certPEM carries both the payload-signing marker and
@@ -457,6 +469,13 @@ func stewardCertificateRecordPrefix(stewardID string) string {
 
 // recordStewardCertificate writes the record of c. Writing it again stores the same content.
 func (s *Server) recordStewardCertificate(ctx context.Context, c stewardCertificate) error {
+	if err := s.secretStore.StoreSecret(ctx, c.recordRequest()); err != nil {
+		return fmt.Errorf("record steward certificate: %w", err)
+	}
+	return nil
+}
+
+func (c stewardCertificate) recordRequest() *secretsif.SecretRequest {
 	fields := map[string]string{
 		signingCertificateMetaSerial:     c.Serial,
 		stewardCertificateMetaCommonName: c.StewardID,
@@ -470,11 +489,7 @@ func (s *Server) recordStewardCertificate(ctx context.Context, c stewardCertific
 	if !c.ExpiresAt.IsZero() {
 		fields[stewardCertificateMetaExpiresAt] = c.ExpiresAt.UTC().Format(time.RFC3339)
 	}
-	if err := s.secretStore.StoreSecret(ctx, certificateRecordRequest(
-		stewardCertificateSecretType, c.recordKey(), "issued steward certificate", fields)); err != nil {
-		return fmt.Errorf("record steward certificate: %w", err)
-	}
-	return nil
+	return certificateRecordRequest(stewardCertificateSecretType, c.recordKey(), "issued steward certificate", fields)
 }
 
 // recordIssuedStewardCertificate records a certificate this node has just issued to a steward and
@@ -563,7 +578,8 @@ type currentStewardCertificate struct {
 	// StatusBefore is the status the steward had before the rotations that are open. It is empty
 	// while none is.
 	StatusBefore business.StewardStatus
-	// ApprovalRequired is set by a rotation that succeeds: the next refresh waits for an approval.
+	// ApprovalRequired is set by a rotation that succeeds, and in an entry that replaces one that
+	// could not be read: the next refresh waits for an approval.
 	ApprovalRequired bool
 }
 
@@ -581,6 +597,11 @@ func (c currentStewardCertificate) metadata(stewardID string) map[string]string 
 		fields[currentStewardCertificateMetaApproval] = strconv.FormatBool(c.ApprovalRequired)
 	}
 	return fields
+}
+
+func (c currentStewardCertificate) request(stewardID string) *secretsif.SecretRequest {
+	return certificateRecordRequest(currentStewardCertificateSecretType,
+		currentStewardCertificateKeyPrefix+stewardID, "current certificate of a steward", c.metadata(stewardID))
 }
 
 // currentStewardCertificate reads the entry of stewardID and its version. A steward with no entry
@@ -639,8 +660,7 @@ func (s *Server) updateCurrentStewardCertificate(ctx context.Context, stewardID 
 		if err := change(&next); err != nil || next == stored {
 			return err
 		}
-		req := certificateRecordRequest(currentStewardCertificateSecretType,
-			currentStewardCertificateKeyPrefix+stewardID, "current certificate of a steward", next.metadata(stewardID))
+		req := next.request(stewardID)
 		_, swapped, err := s.secretStore.CompareAndSwapSecret(ctx, keyRecordRef(req.TenantID, req.Key), version, req)
 		if err != nil {
 			return fmt.Errorf("write the entry on the steward's current certificate: %w", err)
@@ -650,6 +670,36 @@ func (s *Server) updateCurrentStewardCertificate(ctx context.Context, stewardID 
 		}
 	}
 	return errCurrentStewardCertificateContended
+}
+
+// replaceUnreadableEntry replaces the entry of stewardID when it cannot be decrypted or parsed. The
+// new one names no certificate and has the mark that the next refresh needs an approval. Its rotation
+// count is one more than the stored version, because a write raises the version by one and the count by
+// one at most: a refresh or rotation that is under way has noted a lower count. An entry that another
+// node has replaced meanwhile stays as it is.
+func (s *Server) replaceUnreadableEntry(ctx context.Context, stewardID string) error {
+	key := currentStewardCertificateKeyPrefix + stewardID
+	metas, err := s.listWithUnreadable(ctx, currentStewardCertificateSecretType, key)
+	if err != nil {
+		return fmt.Errorf("list the entry on the steward's current certificate: %w", err)
+	}
+	for _, meta := range metas {
+		if meta.Key == key && meta.Unreadable {
+			entry := currentStewardCertificate{Rotation: meta.Version + 1, ApprovalRequired: true}
+			return s.replaceUnreadableRecord(ctx, entry.request(stewardID), meta.Version)
+		}
+	}
+	return nil
+}
+
+// replaceUnreadableRecord writes req in the place of a record that cannot be decrypted or parsed.
+// It writes nothing when the record is not at version any more, because another node has replaced it.
+func (s *Server) replaceUnreadableRecord(ctx context.Context, req *secretsif.SecretRequest, version int) error {
+	req.ReplaceUnreadable = true
+	if _, _, err := s.secretStore.CompareAndSwapSecret(ctx, keyRecordRef(req.TenantID, req.Key), version, req); err != nil {
+		return fmt.Errorf("replace a record that cannot be read: %w", err)
+	}
+	return nil
 }
 
 // recordPresentedStewardCertificate records the certificate a steward presents when it has no
@@ -897,6 +947,9 @@ func (e *currentCertificateUnknownError) repeatAdvice() string {
 // recorded or that this node's directory holds, and says which ones it revoked, which ones were
 // revoked before and which one is current. Success means that the current certificate is known
 // and revoked. When none is known to be current, the error is a *currentCertificateUnknownError.
+// When a record or the entry of the steward cannot be decrypted or parsed, every serial that is
+// known is revoked, the record is replaced (replaceUnreadable) and the error is
+// errCertificateRecordUnreadable.
 // A revocation reaches the control plane through the admission gate (checkPeerRevocation), which
 // open streams repeat. A caller that goes away does not stop it.
 func (s *Server) revokeStewardCertificates(ctx context.Context, stewardID string) (StewardRevocation, error) {
@@ -923,6 +976,9 @@ func (r *stewardRevocationRun) execute(ctx context.Context) (StewardRevocation, 
 	if err != nil {
 		return r.result, err
 	}
+	if r.unreadable {
+		return r.result, errors.Join(errCertificateRecordUnreadable, r.replaceUnreadable(ctx))
+	}
 	if len(current) == 0 {
 		return r.result, &currentCertificateUnknownError{revocation: r.result}
 	}
@@ -942,6 +998,77 @@ type stewardRevocationRun struct {
 	done      map[string]bool // the serials looked at
 	result    StewardRevocation
 	listedFor currentStewardCertificate // the entry as it was before the last listing
+
+	unreadable        bool           // a record or the entry could not be read, so the run cannot succeed
+	replaceEntry      bool           // the entry is to be replaced
+	unreadableRecords map[string]int // the serials in the names of the records to be replaced, with the version of each
+}
+
+// errCertificateRecordUnreadable is returned when the store holds a record on a steward's
+// certificates that cannot be decrypted or parsed.
+var errCertificateRecordUnreadable = errors.New("a record on the steward's certificates could not be read")
+
+// readEntry reads the entry of the steward. One that cannot be decrypted or parsed counts as an
+// entry that names no certificate, and the run cannot succeed.
+func (r *stewardRevocationRun) readEntry(ctx context.Context) (currentStewardCertificate, error) {
+	entry, _, err := r.server.currentStewardCertificate(ctx, r.stewardID)
+	if errors.Is(err, secretsif.ErrSecretUndecryptable) {
+		r.unreadable, r.replaceEntry = true, true
+		return currentStewardCertificate{}, nil
+	}
+	return entry, err
+}
+
+// recordedSerials returns the serials of the steward's records. The serial of a record that does not
+// say it comes from the name of the record. When a record cannot be read, the run cannot succeed.
+func (r *stewardRevocationRun) recordedSerials(ctx context.Context) ([]string, error) {
+	prefix := stewardCertificateRecordPrefix(r.stewardID)
+	metas, err := r.server.listWithUnreadable(ctx, stewardCertificateSecretType, prefix)
+	if err != nil {
+		return nil, fmt.Errorf("list steward certificate records: %w", err)
+	}
+	var serials []string
+	r.unreadableRecords = map[string]int{}
+	for _, meta := range metas {
+		serial := meta.Metadata[signingCertificateMetaSerial]
+		if serial == "" {
+			serial = strings.TrimPrefix(meta.Key, prefix)
+		}
+		if !certSerialRE.MatchString(serial) {
+			r.unreadable = true
+			r.server.logger.Error("A record on a steward's certificates has no serial in its content or its name",
+				"steward_id", logging.SanitizeLogValue(r.stewardID), "key", logging.SanitizeLogValue(meta.Key))
+			continue
+		}
+		serials = append(serials, serial)
+		if meta.Unreadable {
+			r.unreadable = true
+			r.unreadableRecords[serial] = meta.Version
+		}
+	}
+	return serials, nil
+}
+
+// replaceUnreadable replaces what this run could not read, after every known certificate is revoked:
+// a record by one made from the serial in its name, and the entry by one that names no certificate.
+// Once the new one is written, the next action does not meet it again. A record whose name has no
+// serial stays.
+func (r *stewardRevocationRun) replaceUnreadable(ctx context.Context) error {
+	if !r.replaceEntry && len(r.unreadableRecords) == 0 {
+		return nil
+	}
+	r.server.logger.Error("Records on a steward's certificates cannot be read; they are replaced",
+		"steward_id", logging.SanitizeLogValue(r.stewardID),
+		"records", len(r.unreadableRecords), "current_certificate_entry", r.replaceEntry)
+	var errs []error
+	if r.replaceEntry {
+		errs = append(errs, r.server.replaceUnreadableEntry(ctx, r.stewardID))
+	}
+	for serial, version := range r.unreadableRecords {
+		record := stewardCertificate{StewardID: r.stewardID, Serial: serial}
+		errs = append(errs, r.server.replaceUnreadableRecord(ctx, record.recordRequest(), version))
+	}
+	return errors.Join(errs...)
 }
 
 // revokeAll revokes every known certificate and returns the current ones. The entry on the current
@@ -956,7 +1083,7 @@ func (r *stewardRevocationRun) revokeAll(ctx context.Context) ([]string, error) 
 		if err := r.revoke(known); err != nil {
 			return nil, err
 		}
-		entry, _, err := r.server.currentStewardCertificate(ctx, r.stewardID)
+		entry, err := r.readEntry(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -968,14 +1095,14 @@ func (r *stewardRevocationRun) revokeAll(ctx context.Context) ([]string, error) 
 }
 
 // currentStewardCertificateKnown reports whether revokeStewardCertificates would find the current
-// certificate of stewardID.
+// certificate of stewardID and could read every record.
 func (s *Server) currentStewardCertificateKnown(ctx context.Context, stewardID string) (bool, error) {
 	run := &stewardRevocationRun{server: s, stewardID: stewardID}
 	_, newestLocal, err := run.knownSerials(ctx)
 	if err != nil {
 		return false, err
 	}
-	return len(run.current(run.listedFor, newestLocal)) > 0, nil
+	return !run.unreadable && len(run.current(run.listedFor, newestLocal)) > 0, nil
 }
 
 // covers reports whether entry names the certificates it named before the records were listed.
@@ -1010,19 +1137,16 @@ func (c currentStewardCertificate) serials() []string {
 // knownSerials returns the serials of the steward from its entry, its records and this node's
 // certificate directory, and the newest serial of the directory.
 func (r *stewardRevocationRun) knownSerials(ctx context.Context) (serials []string, newestLocal string, err error) {
-	entry, _, err := r.server.currentStewardCertificate(ctx, r.stewardID)
+	entry, err := r.readEntry(ctx)
 	if err != nil {
 		return nil, "", err
 	}
 	r.listedFor = entry
-	serials = entry.serials()
-	metas, err := r.server.listCertificateRecords(ctx, stewardCertificateSecretType, stewardCertificateRecordPrefix(r.stewardID))
+	recorded, err := r.recordedSerials(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("list steward certificate records: %w", err)
+		return nil, "", err
 	}
-	for _, meta := range metas {
-		serials = append(serials, meta.Metadata[signingCertificateMetaSerial])
-	}
+	serials = append(entry.serials(), recorded...)
 	local, err := r.server.certManager.GetCertificateByCommonName(r.stewardID)
 	if err != nil {
 		return nil, "", fmt.Errorf("list certificates: %w", err)

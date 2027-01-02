@@ -364,10 +364,11 @@ func (s *Server) reportingSteward(w http.ResponseWriter, r *http.Request) (strin
 }
 
 // retireRemovedSteward retires the identity of a steward whose agent is removed and
-// audits it under the person who asked for the removal. Only a steward that may
+// audits it under the person who asked for the removal (system when a tenant move cleared
+// that name). Only a steward that may
 // still connect is retired, so that a ban or an earlier retirement stays as it is. An
 // identity that moved to another device before the last read here keeps its status. When
-// that read fails the status goes back too, so that the same report retires it again.
+// that read fails the status is written back too, so that the same report can retire it again.
 func (s *Server) retireRemovedSteward(ctx context.Context, stewardID string, removal *business.StewardRemoval) error {
 	// A device that hangs up must not leave the retirement half done.
 	ctx = context.WithoutCancel(ctx)

@@ -713,6 +713,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cpu_count` and `generation` and failed, so a VM that somebody switched off stayed off until the
   next normal run. A whole number of one million or more now reaches a module as an integer in
   every run.
+- The steward no longer changes a delivered text when it writes the configuration as YAML (Issue
+  #7755). A text that starts with a line break before an indented line could lose that line break. A
+  text of several lines that starts with a tab, and in a list also one with such a line break, made
+  the whole configuration fail. A block with the key `<<` was merged into the block around it, or
+  made the configuration fail. The controller still writes a stored configuration in the old way, so
+  it can change such a text, or fail to read it, before it delivers it.
 - `cfgms-steward uninstall` on Windows accepts a steward service that is stopped and already
   marked for deletion, and `status` shows it as not installed (Epic #7516). `install` over such a
   service waits up to 30 seconds for Windows to remove it. A service that exists but cannot be
